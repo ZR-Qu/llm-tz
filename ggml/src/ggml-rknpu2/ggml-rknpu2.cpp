@@ -7,6 +7,10 @@
 #include "rknpu2-calibration.h"
 #include "rknpu2-configuration.h"
 
+#ifdef GGML_RKNPU2_LLM_TZ
+#include "llm-tz/matmul_client.h"
+#endif
+
 #include <rknn_api.h>
 #include <rknn_matmul_api.h>
 
@@ -25,6 +29,7 @@
 #include <limits>
 #include <sys/mman.h>
 #include <sstream>
+#include <cstdint>
 
 #define UNUSED(x) (void)(x)
 
@@ -471,6 +476,13 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
     // Getting the current device configuration once
     const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
 
+#ifdef GGML_RKNPU2_LLM_TZ
+    int llm_tz_status = llm_tz_client_init();
+    if (llm_tz_status < 0) {
+        return GGML_STATUS_FAILED;
+    }
+#endif
+
     for (int node_i = 0; node_i < cgraph->n_nodes; node_i++) {
         struct ggml_tensor* node = cgraph->nodes[node_i];
         if (node->op != GGML_OP_MUL_MAT) continue;
@@ -487,6 +499,24 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         if (M == 0 || K == 0 || N == 0) {
             continue;
         }
+
+#ifdef GGML_RKNPU2_LLM_TZ
+        if (llm_tz_status == 0 && llm_tz_client_matches(src0->name, K, N)) {
+            if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+                fprintf(stderr, "LLM-TZ: protected tensor %s requires contiguous F32 activation/output\n", src0->name);
+                return GGML_STATUS_FAILED;
+            }
+            std::vector<float> input_host((size_t)M * K);
+            std::vector<float> output_host((size_t)M * N);
+            ggml_backend_tensor_get(src1, input_host.data(), 0, input_host.size() * sizeof(float));
+            if (llm_tz_client_matmul(input_host.data(), output_host.data(), (uint32_t)M, (uint32_t)K, (uint32_t)N) != 0) {
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_tensor_set(dst, output_host.data(), 0, output_host.size() * sizeof(float));
+            continue;
+        }
+#endif
 
         // Using next power of two for M for efficient caching
         int M_op = M;
