@@ -1,6 +1,8 @@
 # Finding OpenMP
 find_package(OpenMP REQUIRED)
 
+option(GGML_RKNPU2_LLM_TZ "ggml-rknpu2: enable LLM-TZ OP-TEE protected matmul bridge" OFF)
+
 # Adding backend files
 ggml_add_backend_library(ggml-rknpu2
     ggml-rknpu2.cpp
@@ -8,6 +10,45 @@ ggml_add_backend_library(ggml-rknpu2
     rknpu2-calibration.cpp
     rknpu2-configuration.cpp
 )
+
+if(GGML_RKNPU2_LLM_TZ)
+    target_sources(ggml-rknpu2 PRIVATE
+        llm-tz/matmul_client.c
+    )
+    target_compile_definitions(ggml-rknpu2 PRIVATE GGML_RKNPU2_LLM_TZ=1)
+
+    set(TEEC_INCLUDE_DIR "" CACHE PATH "Directory containing tee_client_api.h")
+    set(TEEC_LIB_DIR "" CACHE PATH "Directory containing libteec")
+
+    find_path(TEEC_INCLUDE_PATH tee_client_api.h
+        HINTS ${TEEC_INCLUDE_DIR}
+    )
+    find_library(TEEC_LIBRARY teec
+        HINTS ${TEEC_LIB_DIR}
+    )
+    if(NOT TEEC_LIBRARY)
+        find_file(TEEC_LIBRARY_VERSIONED
+            NAMES libteec.so.1 libteec.so.1.0 libteec.so.1.0.0
+            HINTS ${TEEC_LIB_DIR}
+        )
+        if(TEEC_LIBRARY_VERSIONED)
+            set(TEEC_LIBRARY ${TEEC_LIBRARY_VERSIONED})
+        endif()
+    endif()
+
+    if(NOT TEEC_INCLUDE_PATH)
+        message(FATAL_ERROR "GGML_RKNPU2_LLM_TZ=ON requires tee_client_api.h; set TEEC_INCLUDE_DIR")
+    endif()
+    if(NOT TEEC_LIBRARY)
+        message(FATAL_ERROR "GGML_RKNPU2_LLM_TZ=ON requires libteec; set TEEC_LIB_DIR")
+    endif()
+
+    target_include_directories(ggml-rknpu2 PRIVATE
+        ${TEEC_INCLUDE_PATH}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../llm-tz/ta/include
+    )
+    target_link_libraries(ggml-rknpu2 PRIVATE ${TEEC_LIBRARY})
+endif()
 
 # Linking rknpu2 header files
 target_include_directories(ggml-rknpu2
