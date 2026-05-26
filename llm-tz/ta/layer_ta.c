@@ -3,6 +3,7 @@
 #include <tee_internal_api.h>
 #include <tee_internal_api_extensions.h>
 
+#include "ffn_store.h"
 #include "include/layer_ta.h"
 
 TEE_Result TA_CreateEntryPoint(void)
@@ -92,6 +93,95 @@ static TEE_Result cmd_matmul(uint32_t param_types, TEE_Param params[4])
                               params[2].value.a);
 }
 
+static TEE_Result cmd_provision_ffn_begin(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_ffn_meta)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_ffn_store_begin((const struct llm_tz_ffn_meta *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_provision_ffn_write(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_ffn_store_write(params[0].value.a,
+                                  params[1].memref.buffer,
+                                  params[1].memref.size);
+}
+
+static TEE_Result cmd_get_ffn_info(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size < sizeof(struct llm_tz_ffn_meta)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    params[0].memref.size = sizeof(struct llm_tz_ffn_meta);
+    return llm_tz_ffn_store_read_meta((struct llm_tz_ffn_meta *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_restore_swiglu(uint32_t param_types, TEE_Param params[4])
+{
+    struct llm_tz_ffn_meta meta;
+    TEE_Result res;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_OUTPUT);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    res = llm_tz_ffn_store_read_meta(&meta);
+    if (res != TEE_SUCCESS) {
+        return res;
+    }
+    return llm_tz_ffn_restore_swiglu(&meta,
+                                     (const float *)params[0].memref.buffer,
+                                     params[0].memref.size,
+                                     (const float *)params[1].memref.buffer,
+                                     params[1].memref.size,
+                                     (const float *)params[2].memref.buffer,
+                                     params[2].memref.size,
+                                     (float *)params[3].memref.buffer,
+                                     params[3].memref.size);
+}
+
+static TEE_Result cmd_restore_down(uint32_t param_types, TEE_Param params[4])
+{
+    struct llm_tz_ffn_meta meta;
+    TEE_Result res;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    res = llm_tz_ffn_store_read_meta(&meta);
+    if (res != TEE_SUCCESS) {
+        return res;
+    }
+    return llm_tz_ffn_restore_down(&meta,
+                                   (const float *)params[0].memref.buffer,
+                                   params[0].memref.size,
+                                   (const float *)params[1].memref.buffer,
+                                   params[1].memref.size,
+                                   (float *)params[2].memref.buffer,
+                                   params[2].memref.size);
+}
+
 TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                                       uint32_t cmd_id,
                                       uint32_t param_types,
@@ -110,6 +200,18 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_get_info(param_types, params);
     case LLM_TZ_CMD_MATMUL:
         return cmd_matmul(param_types, params);
+    case LLM_TZ_CMD_PROVISION_FFN_BEGIN:
+        return cmd_provision_ffn_begin(param_types, params);
+    case LLM_TZ_CMD_PROVISION_FFN_WRITE:
+        return cmd_provision_ffn_write(param_types, params);
+    case LLM_TZ_CMD_PROVISION_FFN_COMMIT:
+        return llm_tz_ffn_store_commit();
+    case LLM_TZ_CMD_GET_FFN_INFO:
+        return cmd_get_ffn_info(param_types, params);
+    case LLM_TZ_CMD_RESTORE_SWIGLU:
+        return cmd_restore_swiglu(param_types, params);
+    case LLM_TZ_CMD_RESTORE_DOWN:
+        return cmd_restore_down(param_types, params);
     default:
         return TEE_ERROR_NOT_SUPPORTED;
     }
