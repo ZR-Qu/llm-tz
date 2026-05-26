@@ -12,12 +12,11 @@
 static TEEC_Context g_ctx;
 static TEEC_Session g_sess;
 static struct llm_tz_layer_meta g_meta;
-static struct llm_tz_ffn_meta g_ffn_meta;
+static struct llm_tz_ffn_meta g_ffn_blocks[LLM_TZ_MAX_FFN_BLOCKS];
+static uint32_t g_ffn_n_blocks;
 static int g_state;
 static int g_mode;
 static uint32_t g_probe_last_m;
-static int g_configured_ffn = -1;
-static char g_configured_path[512];
 
 #define LLM_TZ_MODE_LAYER 1
 #define LLM_TZ_MODE_FFN   2
@@ -149,51 +148,80 @@ fail:
     return -1;
 }
 
-static int load_ffn_runtime_meta_json(const char *path, struct llm_tz_ffn_meta *meta)
+static int load_ffn_runtime_meta_json(const char *path)
 {
-    static const char *tensor_names[LLM_TZ_FFN_TENSOR_COUNT] = {
-        "blk.0.ffn_gate.weight",
-        "blk.0.ffn_up.weight",
-        "blk.0.ffn_down.weight",
-    };
     char *json = read_text_file(path);
     uint64_t value;
+    uint32_t first_block;
+    uint32_t n_blocks;
+    uint32_t rank;
 
     if (!json) {
         return -1;
     }
-    memset(meta, 0, sizeof(*meta));
     if (json_get_u64(json, "version", &value) != 0) {
         goto fail;
     }
-    meta->version = (uint32_t)value;
-    if (json_get_u64(json, "block_index", &value) != 0) {
+    if ((uint32_t)value != LLM_TZ_FFN_META_VERSION) {
         goto fail;
     }
-    meta->block_index = (uint32_t)value;
     if (json_get_u64(json, "rank", &value) != 0) {
         goto fail;
     }
-    meta->rank = (uint32_t)value;
-    if (json_get_string(json, "ffn_swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
+    rank = (uint32_t)value;
+    if (json_get_u64(json, "first_block", &value) != 0) {
         goto fail;
     }
-    for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
-        const char *p = strstr(json, tensor_names[i]);
-        struct llm_tz_ffn_tensor_meta *tm = &meta->tensors[i];
-        if (!p) {
+    first_block = (uint32_t)value;
+    if (json_get_u64(json, "n_blocks", &value) != 0) {
+        goto fail;
+    }
+    n_blocks = (uint32_t)value;
+    if (n_blocks == 0 || n_blocks > LLM_TZ_MAX_FFN_BLOCKS ||
+        first_block + n_blocks > LLM_TZ_MAX_FFN_BLOCKS) {
+        goto fail;
+    }
+
+    memset(g_ffn_blocks, 0, sizeof(g_ffn_blocks));
+    g_ffn_n_blocks = n_blocks;
+    for (uint32_t bi = 0; bi < n_blocks; ++bi) {
+        uint32_t block_index = first_block + bi;
+        char needle[64];
+        const char *block_json;
+        struct llm_tz_ffn_meta *meta = &g_ffn_blocks[bi];
+
+        snprintf(needle, sizeof(needle), "\"block_index\": %u", block_index);
+        block_json = strstr(json, needle);
+        if (!block_json) {
             goto fail;
         }
-        snprintf(tm->tensor_name, sizeof(tm->tensor_name), "%s", tensor_names[i]);
-        if (json_get_u64(p, "k", &value) != 0) {
-            goto fail;
+
+        meta->version = LLM_TZ_FFN_META_VERSION;
+        meta->block_index = block_index;
+        meta->rank = rank;
+        snprintf(meta->swiglu_node, sizeof(meta->swiglu_node), "ffn_swiglu-%u", block_index);
+
+        for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
+            char tensor_name[LLM_TZ_TENSOR_NAME_MAX];
+            const char *p;
+            struct llm_tz_ffn_tensor_meta *tm = &meta->tensors[i];
+            snprintf(tensor_name, sizeof(tensor_name), "blk.%u.ffn_%s.weight", block_index,
+                     i == 0 ? "gate" : (i == 1 ? "up" : "down"));
+            p = strstr(block_json, tensor_name);
+            if (!p) {
+                goto fail;
+            }
+            snprintf(tm->tensor_name, sizeof(tm->tensor_name), "%s", tensor_name);
+            if (json_get_u64(p, "k", &value) != 0) {
+                goto fail;
+            }
+            tm->k = (uint32_t)value;
+            if (json_get_u64(p, "n", &value) != 0) {
+                goto fail;
+            }
+            tm->n = (uint32_t)value;
+            tm->rank = rank;
         }
-        tm->k = (uint32_t)value;
-        if (json_get_u64(p, "n", &value) != 0) {
-            goto fail;
-        }
-        tm->n = (uint32_t)value;
-        tm->rank = meta->rank;
     }
     free(json);
     return 0;
@@ -217,36 +245,6 @@ int llm_tz_client_configured(void)
 {
     const char *path = getenv("LLM_TZ_META");
     return path && path[0] != '\0';
-}
-
-int llm_tz_client_configured_ffn(void)
-{
-    const char *path = getenv("LLM_TZ_META");
-    char *json;
-    uint64_t version = 0;
-
-    if (!path || path[0] == '\0') {
-        g_configured_ffn = 0;
-        g_configured_path[0] = '\0';
-        return 0;
-    }
-    if (g_configured_ffn >= 0 && strcmp(g_configured_path, path) == 0) {
-        return g_configured_ffn;
-    }
-
-    snprintf(g_configured_path, sizeof(g_configured_path), "%s", path);
-    json = read_text_file(path);
-    if (!json) {
-        g_configured_ffn = 0;
-        return 0;
-    }
-    if (json_get_u64(json, "version", &version) == 0 && version == LLM_TZ_FFN_META_VERSION) {
-        g_configured_ffn = 1;
-    } else {
-        g_configured_ffn = 0;
-    }
-    free(json);
-    return g_configured_ffn;
 }
 
 int llm_tz_client_init(void)
@@ -289,7 +287,7 @@ int llm_tz_client_init(void)
         }
         g_mode = LLM_TZ_MODE_LAYER;
     } else if (version == LLM_TZ_FFN_META_VERSION) {
-        if (load_ffn_runtime_meta_json(path, &g_ffn_meta) != 0) {
+        if (load_ffn_runtime_meta_json(path) != 0) {
             g_state = -1;
             return -1;
         }
@@ -340,38 +338,43 @@ int llm_tz_client_init(void)
             return -1;
         }
     } else {
-        memset(&ta_ffn_meta, 0, sizeof(ta_ffn_meta));
-        memset(&op, 0, sizeof(op));
-        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
-        op.params[0].tmpref.buffer = &ta_ffn_meta;
-        op.params[0].tmpref.size = sizeof(ta_ffn_meta);
-        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_GET_FFN_INFO, &op, &origin);
-        if (res != TEEC_SUCCESS) {
-            fprintf(stderr, "LLM-TZ: TA FFN secret is not provisioned or unavailable: 0x%x origin=0x%x\n", res, origin);
-            TEEC_CloseSession(&g_sess);
-            TEEC_FinalizeContext(&g_ctx);
-            g_state = -1;
-            return -1;
-        }
-        if (ta_ffn_meta.block_index != g_ffn_meta.block_index ||
-            ta_ffn_meta.rank != g_ffn_meta.rank ||
-            strcmp(ta_ffn_meta.swiglu_node, g_ffn_meta.swiglu_node) != 0) {
-            fprintf(stderr, "LLM-TZ: runtime FFN meta does not match provisioned TA meta\n");
-            TEEC_CloseSession(&g_sess);
-            TEEC_FinalizeContext(&g_ctx);
-            g_state = -1;
-            return -1;
-        }
-        for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
-            if (strcmp(ta_ffn_meta.tensors[i].tensor_name, g_ffn_meta.tensors[i].tensor_name) != 0 ||
-                ta_ffn_meta.tensors[i].k != g_ffn_meta.tensors[i].k ||
-                ta_ffn_meta.tensors[i].n != g_ffn_meta.tensors[i].n ||
-                ta_ffn_meta.tensors[i].rank != g_ffn_meta.rank) {
-                fprintf(stderr, "LLM-TZ: runtime FFN tensor meta does not match provisioned TA meta\n");
+        for (uint32_t bi = 0; bi < g_ffn_n_blocks; ++bi) {
+            const struct llm_tz_ffn_meta *rt = &g_ffn_blocks[bi];
+            memset(&ta_ffn_meta, 0, sizeof(ta_ffn_meta));
+            memset(&op, 0, sizeof(op));
+            op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE);
+            op.params[0].value.a = rt->block_index;
+            op.params[1].tmpref.buffer = &ta_ffn_meta;
+            op.params[1].tmpref.size = sizeof(ta_ffn_meta);
+            res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_GET_FFN_INFO, &op, &origin);
+            if (res != TEEC_SUCCESS) {
+                fprintf(stderr, "LLM-TZ: TA FFN block %u is not provisioned or unavailable: 0x%x origin=0x%x\n",
+                        rt->block_index, res, origin);
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
                 return -1;
+            }
+            if (ta_ffn_meta.block_index != rt->block_index ||
+                ta_ffn_meta.rank != rt->rank ||
+                strcmp(ta_ffn_meta.swiglu_node, rt->swiglu_node) != 0) {
+                fprintf(stderr, "LLM-TZ: runtime FFN meta does not match provisioned TA meta\n");
+                TEEC_CloseSession(&g_sess);
+                TEEC_FinalizeContext(&g_ctx);
+                g_state = -1;
+                return -1;
+            }
+            for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
+                if (strcmp(ta_ffn_meta.tensors[i].tensor_name, rt->tensors[i].tensor_name) != 0 ||
+                    ta_ffn_meta.tensors[i].k != rt->tensors[i].k ||
+                    ta_ffn_meta.tensors[i].n != rt->tensors[i].n ||
+                    ta_ffn_meta.tensors[i].rank != rt->rank) {
+                    fprintf(stderr, "LLM-TZ: runtime FFN tensor meta does not match provisioned TA meta\n");
+                    TEEC_CloseSession(&g_sess);
+                    TEEC_FinalizeContext(&g_ctx);
+                    g_state = -1;
+                    return -1;
+                }
             }
         }
     }
@@ -382,8 +385,8 @@ int llm_tz_client_init(void)
         fprintf(stderr, "LLM-TZ: enabled protected tensor %s rows=%u cols=%u\n",
                 g_meta.tensor_name, g_meta.rows, g_meta.cols);
     } else {
-        fprintf(stderr, "LLM-TZ: enabled FFN low-rank offload block=%u rank=%u\n",
-                g_ffn_meta.block_index, g_ffn_meta.rank);
+        fprintf(stderr, "LLM-TZ: enabled FFN low-rank offload blocks=%u rank=%u\n",
+                g_ffn_n_blocks, g_ffn_blocks[0].rank);
     }
     return 0;
 }
@@ -435,35 +438,44 @@ int llm_tz_client_matmul(const float *input, float *output, uint32_t m, uint32_t
     return 0;
 }
 
-static int ffn_tensor_matches(uint32_t idx, const char *tensor_name, int64_t k, int64_t n)
+static int ffn_tensor_block(uint32_t idx, const char *tensor_name, int64_t k, int64_t n)
 {
     if (g_state != 1 || g_mode != LLM_TZ_MODE_FFN || !tensor_name || idx >= LLM_TZ_FFN_TENSOR_COUNT) {
-        return 0;
+        return -1;
     }
-    return strcmp(tensor_name, g_ffn_meta.tensors[idx].tensor_name) == 0 &&
-           k == (int64_t)g_ffn_meta.tensors[idx].k &&
-           n == (int64_t)g_ffn_meta.tensors[idx].n;
+    for (uint32_t bi = 0; bi < g_ffn_n_blocks; ++bi) {
+        if (strcmp(tensor_name, g_ffn_blocks[bi].tensors[idx].tensor_name) == 0 &&
+            k == (int64_t)g_ffn_blocks[bi].tensors[idx].k &&
+            n == (int64_t)g_ffn_blocks[bi].tensors[idx].n) {
+            return (int)g_ffn_blocks[bi].block_index;
+        }
+    }
+    return -1;
 }
 
-int llm_tz_client_is_ffn_gate(const char *tensor_name, int64_t k, int64_t n)
+int llm_tz_client_ffn_gate_block(const char *tensor_name, int64_t k, int64_t n)
 {
-    return ffn_tensor_matches(0, tensor_name, k, n);
+    return ffn_tensor_block(0, tensor_name, k, n);
 }
 
-int llm_tz_client_is_ffn_up(const char *tensor_name, int64_t k, int64_t n)
+int llm_tz_client_ffn_up_block(const char *tensor_name, int64_t k, int64_t n)
 {
-    return ffn_tensor_matches(1, tensor_name, k, n);
+    return ffn_tensor_block(1, tensor_name, k, n);
 }
 
-int llm_tz_client_is_ffn_down(const char *tensor_name, int64_t k, int64_t n)
+int llm_tz_client_ffn_down_block(const char *tensor_name, int64_t k, int64_t n)
 {
-    return ffn_tensor_matches(2, tensor_name, k, n);
+    return ffn_tensor_block(2, tensor_name, k, n);
 }
 
-int llm_tz_client_is_ffn_swiglu(const char *node_name)
+static const struct llm_tz_ffn_meta *ffn_meta_for_block(uint32_t block_index)
 {
-    return g_state == 1 && g_mode == LLM_TZ_MODE_FFN &&
-           node_name && strcmp(node_name, g_ffn_meta.swiglu_node) == 0;
+    for (uint32_t bi = 0; bi < g_ffn_n_blocks; ++bi) {
+        if (g_ffn_blocks[bi].block_index == block_index) {
+            return &g_ffn_blocks[bi];
+        }
+    }
+    return NULL;
 }
 
 static uint32_t ffn_chunk_m(void)
@@ -480,43 +492,54 @@ static uint32_t ffn_chunk_m(void)
 }
 
 static int invoke_restore_swiglu_chunk(const float *x, const float *gate_public, const float *up_public,
-                                       float *hidden, uint32_t m, uint32_t k, uint32_t n)
+                                       float *hidden, uint32_t block_index, uint32_t m, uint32_t k, uint32_t n)
 {
     TEEC_Operation op;
     TEEC_Result res;
     uint32_t origin = 0;
+    size_t part_size = (size_t)m * n * sizeof(float);
+    float *gate_up = (float *)malloc(part_size * 2);
+
+    if (!gate_up) {
+        return -1;
+    }
+    memcpy(gate_up, gate_public, part_size);
+    memcpy((uint8_t *)gate_up + part_size, up_public, part_size);
 
     memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
                                      TEEC_MEMREF_TEMP_INPUT,
                                      TEEC_MEMREF_TEMP_INPUT,
                                      TEEC_MEMREF_TEMP_OUTPUT);
-    op.params[0].tmpref.buffer = (void *)(uintptr_t)x;
-    op.params[0].tmpref.size = (size_t)m * k * sizeof(float);
-    op.params[1].tmpref.buffer = (void *)(uintptr_t)gate_public;
-    op.params[1].tmpref.size = (size_t)m * n * sizeof(float);
-    op.params[2].tmpref.buffer = (void *)(uintptr_t)up_public;
-    op.params[2].tmpref.size = (size_t)m * n * sizeof(float);
+    op.params[0].value.a = block_index;
+    op.params[1].tmpref.buffer = (void *)(uintptr_t)x;
+    op.params[1].tmpref.size = (size_t)m * k * sizeof(float);
+    op.params[2].tmpref.buffer = gate_up;
+    op.params[2].tmpref.size = part_size * 2;
     op.params[3].tmpref.buffer = hidden;
     op.params[3].tmpref.size = (size_t)m * n * sizeof(float);
 
     res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_RESTORE_SWIGLU, &op, &origin);
+    free(gate_up);
     if (res != TEEC_SUCCESS) {
-        fprintf(stderr, "LLM-TZ: restore_swiglu failed: 0x%x origin=0x%x\n", res, origin);
+        fprintf(stderr, "LLM-TZ: restore_swiglu block=%u failed: 0x%x origin=0x%x\n",
+                block_index, res, origin);
         return -1;
     }
     return 0;
 }
 
 int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const float *up_public,
-                                 float *hidden, uint32_t m, uint32_t k, uint32_t n)
+                                 float *hidden, uint32_t block_index, uint32_t m, uint32_t k, uint32_t n)
 {
+    const struct llm_tz_ffn_meta *meta = ffn_meta_for_block(block_index);
     uint32_t chunk_m;
     uint32_t off = 0;
 
-    if (g_state != 1 || g_mode != LLM_TZ_MODE_FFN ||
-        m == 0 || k != g_ffn_meta.tensors[0].k || n != g_ffn_meta.tensors[0].n) {
-        fprintf(stderr, "LLM-TZ: bad restore_swiglu shape M=%u K=%u N=%u\n", m, k, n);
+    if (g_state != 1 || g_mode != LLM_TZ_MODE_FFN || !meta ||
+        m == 0 || k != meta->tensors[0].k || n != meta->tensors[0].n) {
+        fprintf(stderr, "LLM-TZ: bad restore_swiglu block=%u shape M=%u K=%u N=%u\n",
+                block_index, m, k, n);
         return -1;
     }
 
@@ -530,7 +553,7 @@ int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const
                                         gate_public + (size_t)off * n,
                                         up_public + (size_t)off * n,
                                         hidden + (size_t)off * n,
-                                        cur_m, k, n) != 0) {
+                                        block_index, cur_m, k, n) != 0) {
             return -1;
         }
         off += cur_m;
@@ -539,41 +562,45 @@ int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const
 }
 
 static int invoke_restore_down_chunk(const float *hidden, const float *down_public, float *out,
-                                     uint32_t m, uint32_t k, uint32_t n)
+                                     uint32_t block_index, uint32_t m, uint32_t k, uint32_t n)
 {
     TEEC_Operation op;
     TEEC_Result res;
     uint32_t origin = 0;
 
     memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
                                      TEEC_MEMREF_TEMP_INPUT,
-                                     TEEC_MEMREF_TEMP_OUTPUT,
-                                     TEEC_NONE);
-    op.params[0].tmpref.buffer = (void *)(uintptr_t)hidden;
-    op.params[0].tmpref.size = (size_t)m * k * sizeof(float);
-    op.params[1].tmpref.buffer = (void *)(uintptr_t)down_public;
-    op.params[1].tmpref.size = (size_t)m * n * sizeof(float);
-    op.params[2].tmpref.buffer = out;
+                                     TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_TEMP_OUTPUT);
+    op.params[0].value.a = block_index;
+    op.params[1].tmpref.buffer = (void *)(uintptr_t)hidden;
+    op.params[1].tmpref.size = (size_t)m * k * sizeof(float);
+    op.params[2].tmpref.buffer = (void *)(uintptr_t)down_public;
     op.params[2].tmpref.size = (size_t)m * n * sizeof(float);
+    op.params[3].tmpref.buffer = out;
+    op.params[3].tmpref.size = (size_t)m * n * sizeof(float);
 
     res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_RESTORE_DOWN, &op, &origin);
     if (res != TEEC_SUCCESS) {
-        fprintf(stderr, "LLM-TZ: restore_down failed: 0x%x origin=0x%x\n", res, origin);
+        fprintf(stderr, "LLM-TZ: restore_down block=%u failed: 0x%x origin=0x%x\n",
+                block_index, res, origin);
         return -1;
     }
     return 0;
 }
 
 int llm_tz_client_restore_down(const float *hidden, const float *down_public, float *out,
-                               uint32_t m, uint32_t k, uint32_t n)
+                               uint32_t block_index, uint32_t m, uint32_t k, uint32_t n)
 {
+    const struct llm_tz_ffn_meta *meta = ffn_meta_for_block(block_index);
     uint32_t chunk_m;
     uint32_t off = 0;
 
-    if (g_state != 1 || g_mode != LLM_TZ_MODE_FFN ||
-        m == 0 || k != g_ffn_meta.tensors[2].k || n != g_ffn_meta.tensors[2].n) {
-        fprintf(stderr, "LLM-TZ: bad restore_down shape M=%u K=%u N=%u\n", m, k, n);
+    if (g_state != 1 || g_mode != LLM_TZ_MODE_FFN || !meta ||
+        m == 0 || k != meta->tensors[2].k || n != meta->tensors[2].n) {
+        fprintf(stderr, "LLM-TZ: bad restore_down block=%u shape M=%u K=%u N=%u\n",
+                block_index, m, k, n);
         return -1;
     }
 
@@ -586,7 +613,7 @@ int llm_tz_client_restore_down(const float *hidden, const float *down_public, fl
         if (invoke_restore_down_chunk(hidden + (size_t)off * k,
                                       down_public + (size_t)off * n,
                                       out + (size_t)off * n,
-                                      cur_m, k, n) != 0) {
+                                      block_index, cur_m, k, n) != 0) {
             return -1;
         }
         off += cur_m;

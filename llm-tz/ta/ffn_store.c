@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #include <tee_internal_api.h>
@@ -8,6 +9,11 @@
 static struct llm_tz_ffn_meta g_pending_meta;
 static uint32_t g_write_offset;
 static uint32_t g_in_progress;
+
+static void make_ffn_object_id(uint32_t block_index, const char *suffix, char *object_id, size_t object_id_size)
+{
+    snprintf(object_id, object_id_size, "llm_tz_ffn_%u.%s", block_index, suffix);
+}
 
 static TEE_Result delete_object_if_exists(const char *object_id)
 {
@@ -45,7 +51,7 @@ static TEE_Result validate_ffn_meta(const struct llm_tz_ffn_meta *meta)
     uint64_t end = 0;
 
     if (!meta || meta->version != LLM_TZ_FFN_META_VERSION ||
-        meta->block_index != 0 || meta->rank == 0 || meta->data_size_bytes == 0) {
+        meta->block_index >= LLM_TZ_MAX_FFN_BLOCKS || meta->rank == 0 || meta->data_size_bytes == 0) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
     for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
@@ -70,15 +76,20 @@ static TEE_Result validate_ffn_meta(const struct llm_tz_ffn_meta *meta)
 TEE_Result llm_tz_ffn_store_begin(const struct llm_tz_ffn_meta *meta)
 {
     TEE_Result res = validate_ffn_meta(meta);
+    char meta_id[64];
+    char secret_id[64];
     if (res != TEE_SUCCESS) {
         return res;
     }
 
-    res = delete_object_if_exists(LLM_TZ_OBJECT_FFN_META);
+    make_ffn_object_id(meta->block_index, "meta", meta_id, sizeof(meta_id));
+    make_ffn_object_id(meta->block_index, "secret", secret_id, sizeof(secret_id));
+
+    res = delete_object_if_exists(meta_id);
     if (res != TEE_SUCCESS) {
         return res;
     }
-    res = delete_object_if_exists(LLM_TZ_OBJECT_FFN_SECRET);
+    res = delete_object_if_exists(secret_id);
     if (res != TEE_SUCCESS) {
         return res;
     }
@@ -94,6 +105,7 @@ TEE_Result llm_tz_ffn_store_write(uint32_t offset, const void *data, uint32_t si
 {
     TEE_ObjectHandle obj = TEE_HANDLE_NULL;
     TEE_Result res;
+    char secret_id[64];
 
     if (!g_in_progress || offset != g_write_offset) {
         return LLM_TZ_ERR_BAD_STATE;
@@ -102,14 +114,16 @@ TEE_Result llm_tz_ffn_store_write(uint32_t offset, const void *data, uint32_t si
         return LLM_TZ_ERR_BAD_FORMAT;
     }
 
+    make_ffn_object_id(g_pending_meta.block_index, "secret", secret_id, sizeof(secret_id));
+
     res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE,
-                                   LLM_TZ_OBJECT_FFN_SECRET, strlen(LLM_TZ_OBJECT_FFN_SECRET),
+                                   secret_id, strlen(secret_id),
                                    TEE_DATA_FLAG_ACCESS_WRITE |
                                        TEE_DATA_FLAG_ACCESS_READ,
                                    &obj);
     if (res == TEE_ERROR_ITEM_NOT_FOUND) {
         res = TEE_CreatePersistentObject(TEE_STORAGE_PRIVATE,
-                                         LLM_TZ_OBJECT_FFN_SECRET, strlen(LLM_TZ_OBJECT_FFN_SECRET),
+                                         secret_id, strlen(secret_id),
                                          TEE_DATA_FLAG_ACCESS_WRITE |
                                              TEE_DATA_FLAG_ACCESS_READ |
                                              TEE_DATA_FLAG_ACCESS_WRITE_META |
@@ -137,14 +151,17 @@ TEE_Result llm_tz_ffn_store_commit(void)
 {
     TEE_ObjectHandle meta_obj = TEE_HANDLE_NULL;
     TEE_Result res;
+    char meta_id[64];
 
     if (!g_in_progress || (uint64_t)g_write_offset != g_pending_meta.data_size_bytes) {
         return LLM_TZ_ERR_BAD_STATE;
     }
 
     g_pending_meta.provisioned = 1;
+    make_ffn_object_id(g_pending_meta.block_index, "meta", meta_id, sizeof(meta_id));
+
     res = TEE_CreatePersistentObject(TEE_STORAGE_PRIVATE,
-                                     LLM_TZ_OBJECT_FFN_META, strlen(LLM_TZ_OBJECT_FFN_META),
+                                     meta_id, strlen(meta_id),
                                      TEE_DATA_FLAG_ACCESS_WRITE |
                                          TEE_DATA_FLAG_ACCESS_READ |
                                          TEE_DATA_FLAG_ACCESS_WRITE_META |
@@ -160,12 +177,18 @@ TEE_Result llm_tz_ffn_store_commit(void)
     return res;
 }
 
-TEE_Result llm_tz_ffn_store_read_meta(struct llm_tz_ffn_meta *meta)
+TEE_Result llm_tz_ffn_store_read_meta(uint32_t block_index, struct llm_tz_ffn_meta *meta)
 {
     TEE_ObjectHandle obj = TEE_HANDLE_NULL;
     size_t read_bytes = 0;
+    char meta_id[64];
+
+    if (block_index >= LLM_TZ_MAX_FFN_BLOCKS) {
+        return LLM_TZ_ERR_BAD_FORMAT;
+    }
+    make_ffn_object_id(block_index, "meta", meta_id, sizeof(meta_id));
     TEE_Result res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE,
-                                              LLM_TZ_OBJECT_FFN_META, strlen(LLM_TZ_OBJECT_FFN_META),
+                                              meta_id, strlen(meta_id),
                                               TEE_DATA_FLAG_ACCESS_READ,
                                               &obj);
     if (res != TEE_SUCCESS) {
@@ -183,12 +206,15 @@ TEE_Result llm_tz_ffn_store_read_meta(struct llm_tz_ffn_meta *meta)
     return validate_ffn_meta(meta);
 }
 
-static TEE_Result read_secret(uint64_t offset, void *dst, uint64_t size)
+static TEE_Result read_secret(uint32_t block_index, uint64_t offset, void *dst, uint64_t size)
 {
     TEE_ObjectHandle obj = TEE_HANDLE_NULL;
     size_t read_bytes = 0;
+    char secret_id[64];
+
+    make_ffn_object_id(block_index, "secret", secret_id, sizeof(secret_id));
     TEE_Result res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE,
-                                              LLM_TZ_OBJECT_FFN_SECRET, strlen(LLM_TZ_OBJECT_FFN_SECRET),
+                                              secret_id, strlen(secret_id),
                                               TEE_DATA_FLAG_ACCESS_READ,
                                               &obj);
     if (res != TEE_SUCCESS) {
@@ -205,7 +231,7 @@ static TEE_Result read_secret(uint64_t offset, void *dst, uint64_t size)
     return read_bytes == size ? TEE_SUCCESS : LLM_TZ_ERR_BAD_FORMAT;
 }
 
-static TEE_Result load_factors(const struct llm_tz_ffn_tensor_meta *tm, float **a, float **b)
+static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_tensor_meta *tm, float **a, float **b)
 {
     TEE_Result res;
 
@@ -218,9 +244,9 @@ static TEE_Result load_factors(const struct llm_tz_ffn_tensor_meta *tm, float **
         *b = NULL;
         return TEE_ERROR_OUT_OF_MEMORY;
     }
-    res = read_secret(tm->a_offset, *a, tm->a_bytes);
+    res = read_secret(block_index, tm->a_offset, *a, tm->a_bytes);
     if (res == TEE_SUCCESS) {
-        res = read_secret(tm->b_offset, *b, tm->b_bytes);
+        res = read_secret(block_index, tm->b_offset, *b, tm->b_bytes);
     }
     if (res != TEE_SUCCESS) {
         TEE_Free(*a);
@@ -232,6 +258,7 @@ static TEE_Result load_factors(const struct llm_tz_ffn_tensor_meta *tm, float **
 }
 
 static TEE_Result restore_linear(const struct llm_tz_ffn_tensor_meta *tm,
+                                 uint32_t block_index,
                                  const float *input, uint32_t input_size,
                                  const float *public_out, uint32_t public_size,
                                  float *real_out, uint32_t real_size)
@@ -259,7 +286,7 @@ static TEE_Result restore_linear(const struct llm_tz_ffn_tensor_meta *tm,
     if (!tmp) {
         return TEE_ERROR_OUT_OF_MEMORY;
     }
-    res = load_factors(tm, &a, &b);
+    res = load_factors(block_index, tm, &a, &b);
     if (res != TEE_SUCCESS) {
         TEE_Free(tmp);
         return res;
@@ -346,9 +373,9 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
         return TEE_ERROR_OUT_OF_MEMORY;
     }
 
-    res = restore_linear(gate, x, x_size, gate_public, gate_size, gate_real, gate_size);
+    res = restore_linear(gate, meta->block_index, x, x_size, gate_public, gate_size, gate_real, gate_size);
     if (res == TEE_SUCCESS) {
-        res = restore_linear(up, x, x_size, up_public, up_size, up_real, up_size);
+        res = restore_linear(up, meta->block_index, x, x_size, up_public, up_size, up_real, up_size);
     }
     if (res == TEE_SUCCESS) {
         for (uint32_t i = 0; i < m * gate->n; ++i) {
@@ -369,5 +396,5 @@ TEE_Result llm_tz_ffn_restore_down(const struct llm_tz_ffn_meta *meta,
     if (!meta || !hidden || !down_public || !out) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
-    return restore_linear(&meta->tensors[2], hidden, hidden_size, down_public, down_size, out, out_size);
+    return restore_linear(&meta->tensors[2], meta->block_index, hidden, hidden_size, down_public, down_size, out, out_size);
 }

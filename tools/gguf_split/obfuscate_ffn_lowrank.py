@@ -17,14 +17,17 @@ from gguf import GGMLQuantizationType  # noqa: E402
 from gguf.gguf_reader import GGUFReader  # noqa: E402
 
 
-DEFAULT_TENSORS = [
-    "blk.0.ffn_gate.weight",
-    "blk.0.ffn_up.weight",
-    "blk.0.ffn_down.weight",
-]
 Q8_0_BLOCK_SIZE = 34
 Q8_0_QK = 32
 EPS = 1e-8
+
+
+def ffn_tensor_names(block_index):
+    return [
+        f"blk.{block_index}.ffn_gate.weight",
+        f"blk.{block_index}.ffn_up.weight",
+        f"blk.{block_index}.ffn_down.weight",
+    ]
 
 
 def find_tensor(reader, tensor_name):
@@ -134,131 +137,158 @@ def build_lowrank_delta(w_storage, rank, scale, rng):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Create a low-rank-obfuscated blk.0 FFN public GGUF and TEE secret factors.")
+    parser = argparse.ArgumentParser(description="Create a low-rank-obfuscated FFN public GGUF and TEE secret bundle.")
     parser.add_argument("model", type=Path, help="input Q8_0 GGUF")
     parser.add_argument("--public-model", type=Path, required=True, help="output public_ffn_obfuscated.gguf")
-    parser.add_argument("--secret-bin", type=Path, required=True, help="output ffn_secret.bin")
-    parser.add_argument("--secret-meta", type=Path, required=True, help="output ffn_secret.meta.json")
+    parser.add_argument("--secret-dir", type=Path, required=True, help="output secret bundle directory")
     parser.add_argument("--runtime-meta", type=Path, required=True, help="output runtime_public.meta.json")
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--scale", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=20260526)
-    parser.add_argument("--block-index", type=int, default=0)
+    parser.add_argument("--first-block", type=int, default=0)
+    parser.add_argument("--n-blocks", type=int, default=1)
     args = parser.parse_args()
 
     if args.rank <= 0:
         raise SystemExit("--rank must be positive")
     if args.scale <= 0.0:
         raise SystemExit("--scale must be positive")
-    if args.block_index != 0:
-        raise SystemExit("first V2 prototype only supports --block-index 0")
+    if args.first_block < 0 or args.n_blocks <= 0:
+        raise SystemExit("--first-block must be >= 0 and --n-blocks must be positive")
 
     args.public_model.parent.mkdir(parents=True, exist_ok=True)
-    args.secret_bin.parent.mkdir(parents=True, exist_ok=True)
-    args.secret_meta.parent.mkdir(parents=True, exist_ok=True)
+    args.secret_dir.mkdir(parents=True, exist_ok=True)
     args.runtime_meta.parent.mkdir(parents=True, exist_ok=True)
 
     reader = GGUFReader(args.model)
-    tensors = [find_tensor(reader, name) for name in DEFAULT_TENSORS]
-    for tensor in tensors:
-        if tensor.tensor_type != GGMLQuantizationType.Q8_0:
-            raise SystemExit(f"{tensor.name}: only Q8_0 is supported, got {tensor.tensor_type.name}")
-        if len(tensor.shape) != 2:
-            raise SystemExit(f"{tensor.name}: expected 2D tensor, got shape={tensor.shape.tolist()}")
+    block_tensors = []
+    for block_index in range(args.first_block, args.first_block + args.n_blocks):
+        tensors = [find_tensor(reader, name) for name in ffn_tensor_names(block_index)]
+        for tensor in tensors:
+            if tensor.tensor_type != GGMLQuantizationType.Q8_0:
+                raise SystemExit(f"{tensor.name}: only Q8_0 is supported, got {tensor.tensor_type.name}")
+            if len(tensor.shape) != 2:
+                raise SystemExit(f"{tensor.name}: expected 2D tensor, got shape={tensor.shape.tolist()}")
+        block_tensors.append((block_index, tensors))
 
     shutil.copyfile(args.model, args.public_model)
 
-    secret_entries = []
-    runtime_tensors = []
-    diagnostics = []
+    manifest_blocks = []
+    runtime_blocks = []
 
-    with args.secret_bin.open("wb") as secret_f:
-        for tensor in tensors:
-            cols = int(tensor.shape[0])
-            rows = int(tensor.shape[1])
-            row_size = (cols // Q8_0_QK) * Q8_0_BLOCK_SIZE
-            if tensor.n_bytes != rows * row_size:
-                raise SystemExit(f"{tensor.name}: unexpected Q8_0 size")
+    for block_index, tensors in block_tensors:
+        secret_entries = []
+        runtime_tensors = []
+        diagnostics = []
+        secret_name = f"blk_{block_index:03d}.bin"
+        secret_path = args.secret_dir / secret_name
 
-            raw = read_tensor_bytes(args.model, tensor)
-            w0 = q8_0_dequant(raw, rows, cols)
-            rng = np.random.default_rng(tensor_seed(args.seed, tensor.name))
-            a_corr, b_corr, delta, w_std, d0_std, beta = build_lowrank_delta(w0, args.rank, args.scale, rng)
-            public = w0 + delta
-            public_q8 = q8_0_quant(public)
-            write_tensor_bytes(args.public_model, tensor, public_q8)
+        with secret_path.open("wb") as secret_f:
+            for tensor in tensors:
+                cols = int(tensor.shape[0])
+                rows = int(tensor.shape[1])
+                row_size = (cols // Q8_0_QK) * Q8_0_BLOCK_SIZE
+                if tensor.n_bytes != rows * row_size:
+                    raise SystemExit(f"{tensor.name}: unexpected Q8_0 size")
 
-            wp = q8_0_dequant(public_q8, rows, cols)
-            eq = wp - public
-            delta_std = float(np.std(delta, dtype=np.float64))
-            eq_std = float(np.std(eq, dtype=np.float64))
+                raw = read_tensor_bytes(args.model, tensor)
+                w0 = q8_0_dequant(raw, rows, cols)
+                rng = np.random.default_rng(tensor_seed(args.seed, tensor.name))
+                a_corr, b_corr, delta, w_std, d0_std, beta = build_lowrank_delta(w0, args.rank, args.scale, rng)
+                public = w0 + delta
+                public_q8 = q8_0_quant(public)
+                write_tensor_bytes(args.public_model, tensor, public_q8)
 
-            a_off, a_bytes = append_array(secret_f, a_corr)
-            b_off, b_bytes = append_array(secret_f, b_corr)
-            secret_entries.append({
-                "tensor_name": tensor.name,
-                "cols": cols,
-                "rows": rows,
-                "k": cols,
-                "n": rows,
-                "rank": args.rank,
-                "a_offset": a_off,
-                "a_bytes": a_bytes,
-                "b_offset": b_off,
-                "b_bytes": b_bytes,
-            })
-            runtime_tensors.append({
-                "tensor_name": tensor.name,
-                "cols": cols,
-                "rows": rows,
-                "k": cols,
-                "n": rows,
-            })
-            diagnostics.append({
-                "tensor_name": tensor.name,
-                "requested_delta_ratio": args.scale,
-                "actual_delta_ratio": delta_std / (w_std + EPS),
-                "quant_residual_ratio": eq_std / (w_std + EPS),
-                "residual_to_delta_ratio": eq_std / (delta_std + EPS),
-                "w_std": w_std,
-                "d0_std": d0_std,
-                "beta": beta,
-            })
+                wp = q8_0_dequant(public_q8, rows, cols)
+                eq = wp - public
+                delta_std = float(np.std(delta, dtype=np.float64))
+                eq_std = float(np.std(eq, dtype=np.float64))
 
-    secret_meta = {
+                a_off, a_bytes = append_array(secret_f, a_corr)
+                b_off, b_bytes = append_array(secret_f, b_corr)
+                secret_entries.append({
+                    "tensor_name": tensor.name,
+                    "cols": cols,
+                    "rows": rows,
+                    "k": cols,
+                    "n": rows,
+                    "rank": args.rank,
+                    "a_offset": a_off,
+                    "a_bytes": a_bytes,
+                    "b_offset": b_off,
+                    "b_bytes": b_bytes,
+                })
+                runtime_tensors.append({
+                    "tensor_name": tensor.name,
+                    "cols": cols,
+                    "rows": rows,
+                    "k": cols,
+                    "n": rows,
+                })
+                diagnostics.append({
+                    "tensor_name": tensor.name,
+                    "requested_delta_ratio": args.scale,
+                    "actual_delta_ratio": delta_std / (w_std + EPS),
+                    "quant_residual_ratio": eq_std / (w_std + EPS),
+                    "residual_to_delta_ratio": eq_std / (delta_std + EPS),
+                    "w_std": w_std,
+                    "d0_std": d0_std,
+                    "beta": beta,
+                })
+
+        block_meta = {
+            "block_index": block_index,
+            "rank": args.rank,
+            "dtype": "fp32",
+            "ffn_swiglu_node": f"ffn_swiglu-{block_index}",
+            "tensors": secret_entries,
+            "secret_file": secret_name,
+            "secret_bin_sha256": sha256_file(secret_path),
+            "diagnostics": diagnostics,
+        }
+        manifest_blocks.append(block_meta)
+        runtime_blocks.append({
+            "block_index": block_index,
+            "rank": args.rank,
+            "dtype": "fp32",
+            "ffn_swiglu_node": f"ffn_swiglu-{block_index}",
+            "tensors": runtime_tensors,
+        })
+
+    manifest = {
         "version": 2,
         "scheme": "low_rank_ffn_offload",
-        "block_index": args.block_index,
+        "first_block": args.first_block,
+        "n_blocks": args.n_blocks,
         "rank": args.rank,
         "scale": args.scale,
-        "dtype": "fp32",
-        "ffn_swiglu_node": f"ffn_swiglu-{args.block_index}",
-        "tensors": secret_entries,
-        "secret_bin_sha256": sha256_file(args.secret_bin),
-        "diagnostics": diagnostics,
+        "blocks": manifest_blocks,
     }
     runtime_meta = {
         "version": 2,
         "scheme": "low_rank_ffn_offload",
-        "block_index": args.block_index,
+        "first_block": args.first_block,
+        "n_blocks": args.n_blocks,
         "rank": args.rank,
         "dtype": "fp32",
-        "ffn_swiglu_node": f"ffn_swiglu-{args.block_index}",
-        "tensors": runtime_tensors,
+        "blocks": runtime_blocks,
     }
 
-    args.secret_meta.write_text(json.dumps(secret_meta, indent=2) + "\n", encoding="utf-8")
+    manifest_path = args.secret_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     args.runtime_meta.write_text(json.dumps(runtime_meta, indent=2) + "\n", encoding="utf-8")
 
     print(f"public model: {args.public_model}")
-    print(f"secret bin: {args.secret_bin}")
-    print(f"secret meta: {args.secret_meta}")
+    print(f"secret dir: {args.secret_dir}")
+    print(f"manifest: {manifest_path}")
     print(f"runtime meta: {args.runtime_meta}")
-    for item in diagnostics:
-        print(
-            "{tensor_name}: delta={actual_delta_ratio:.6f} "
-            "q_residual={quant_residual_ratio:.6f} residual/delta={residual_to_delta_ratio:.6f}".format(**item)
-        )
+    for block in manifest_blocks:
+        print(f"block {block['block_index']}: secret={block['secret_file']}")
+        for item in block["diagnostics"]:
+            print(
+                "  {tensor_name}: delta={actual_delta_ratio:.6f} "
+                "q_residual={quant_residual_ratio:.6f} residual/delta={residual_to_delta_ratio:.6f}".format(**item)
+            )
 
 
 if __name__ == "__main__":

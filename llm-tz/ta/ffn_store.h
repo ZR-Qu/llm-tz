@@ -10,7 +10,7 @@
 TEE_Result llm_tz_ffn_store_begin(const struct llm_tz_ffn_meta *meta);
 TEE_Result llm_tz_ffn_store_write(uint32_t offset, const void *data, uint32_t size);
 TEE_Result llm_tz_ffn_store_commit(void);
-TEE_Result llm_tz_ffn_store_read_meta(struct llm_tz_ffn_meta *meta);
+TEE_Result llm_tz_ffn_store_read_meta(uint32_t block_index, struct llm_tz_ffn_meta *meta);
 TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
                                      const float *x, uint32_t x_size,
                                      const float *gate_public, uint32_t gate_size,
