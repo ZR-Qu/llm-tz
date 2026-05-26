@@ -131,6 +131,68 @@ static int parse_sha256_hex(const char *hex, uint8_t out[LLM_TZ_SHA256_SIZE])
     return 0;
 }
 
+static const char *find_block_json(const char *json, uint32_t block_index)
+{
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"block_index\": %u", block_index);
+    return strstr(json, pattern);
+}
+
+static int parse_ffn_meta_json(const char *json, struct llm_tz_ffn_meta *meta, uint32_t block_index)
+{
+    char tensor_name[LLM_TZ_TENSOR_NAME_MAX];
+    char sha_hex[LLM_TZ_SHA256_SIZE * 2 + 1];
+    uint64_t value;
+
+    memset(meta, 0, sizeof(*meta));
+    if (json_get_u64(json, "rank", &value) != 0) {
+        return -1;
+    }
+    meta->version = LLM_TZ_FFN_META_VERSION;
+    meta->block_index = block_index;
+    meta->rank = (uint32_t)value;
+    if (json_get_string(json, "ffn_swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
+        return -1;
+    }
+    if (json_get_string(json, "secret_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
+        return -1;
+    }
+    if (parse_sha256_hex(sha_hex, meta->data_sha256) != 0) {
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
+        const char *p;
+        struct llm_tz_ffn_tensor_meta *tm = &meta->tensors[i];
+        snprintf(tensor_name, sizeof(tensor_name), "blk.%u.ffn_%s.weight", block_index,
+                 i == 0 ? "gate" : (i == 1 ? "up" : "down"));
+        p = strstr(json, tensor_name);
+        if (!p) {
+            return -1;
+        }
+        snprintf(tm->tensor_name, sizeof(tm->tensor_name), "%s", tensor_name);
+        if (json_get_u64_from(p, "k", &value) != 0) {
+            return -1;
+        }
+        tm->k = (uint32_t)value;
+        if (json_get_u64_from(p, "n", &value) != 0) {
+            return -1;
+        }
+        tm->n = (uint32_t)value;
+        if (json_get_u64_from(p, "rank", &value) != 0) {
+            return -1;
+        }
+        tm->rank = (uint32_t)value;
+        if (json_get_u64_from(p, "a_offset", &tm->a_offset) != 0 ||
+            json_get_u64_from(p, "a_bytes", &tm->a_bytes) != 0 ||
+            json_get_u64_from(p, "b_offset", &tm->b_offset) != 0 ||
+            json_get_u64_from(p, "b_bytes", &tm->b_bytes) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int load_meta(const char *path, struct llm_tz_layer_meta *meta)
 {
     char *json = read_text_file(path);
@@ -182,66 +244,19 @@ fail:
 
 static int load_ffn_meta(const char *path, struct llm_tz_ffn_meta *meta)
 {
-    static const char *tensor_names[LLM_TZ_FFN_TENSOR_COUNT] = {
-        "blk.0.ffn_gate.weight",
-        "blk.0.ffn_up.weight",
-        "blk.0.ffn_down.weight",
-    };
     char *json = read_text_file(path);
-    char sha_hex[LLM_TZ_SHA256_SIZE * 2 + 1];
     uint64_t value;
+    uint32_t block_index;
 
     if (!json) {
         return -1;
     }
-    memset(meta, 0, sizeof(*meta));
-    if (json_get_u64(json, "version", &value) != 0) {
-        goto fail;
-    }
-    meta->version = (uint32_t)value;
     if (json_get_u64(json, "block_index", &value) != 0) {
         goto fail;
     }
-    meta->block_index = (uint32_t)value;
-    if (json_get_u64(json, "rank", &value) != 0) {
+    block_index = (uint32_t)value;
+    if (parse_ffn_meta_json(json, meta, block_index) != 0) {
         goto fail;
-    }
-    meta->rank = (uint32_t)value;
-    if (json_get_string(json, "ffn_swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
-        goto fail;
-    }
-    if (json_get_string(json, "secret_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
-        goto fail;
-    }
-    if (parse_sha256_hex(sha_hex, meta->data_sha256) != 0) {
-        goto fail;
-    }
-
-    for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
-        const char *p = strstr(json, tensor_names[i]);
-        struct llm_tz_ffn_tensor_meta *tm = &meta->tensors[i];
-        if (!p) {
-            goto fail;
-        }
-        snprintf(tm->tensor_name, sizeof(tm->tensor_name), "%s", tensor_names[i]);
-        if (json_get_u64_from(p, "k", &value) != 0) {
-            goto fail;
-        }
-        tm->k = (uint32_t)value;
-        if (json_get_u64_from(p, "n", &value) != 0) {
-            goto fail;
-        }
-        tm->n = (uint32_t)value;
-        if (json_get_u64_from(p, "rank", &value) != 0) {
-            goto fail;
-        }
-        tm->rank = (uint32_t)value;
-        if (json_get_u64_from(p, "a_offset", &tm->a_offset) != 0 ||
-            json_get_u64_from(p, "a_bytes", &tm->a_bytes) != 0 ||
-            json_get_u64_from(p, "b_offset", &tm->b_offset) != 0 ||
-            json_get_u64_from(p, "b_bytes", &tm->b_bytes) != 0) {
-            goto fail;
-        }
     }
     free(json);
     return 0;
@@ -386,9 +401,8 @@ out:
     return rc;
 }
 
-static int command_provision_ffn(const char *meta_path, const char *bin_path, size_t chunk_size)
+static int provision_ffn_meta(const struct llm_tz_ffn_meta *meta, const char *bin_path, size_t chunk_size)
 {
-    struct llm_tz_ffn_meta meta;
     TEEC_Context ctx;
     TEEC_Session sess;
     TEEC_Operation op;
@@ -396,10 +410,6 @@ static int command_provision_ffn(const char *meta_path, const char *bin_path, si
     uint8_t *chunk;
     uint32_t offset = 0;
     int rc = -1;
-
-    if (load_ffn_meta(meta_path, &meta) != 0 || file_size_u64(bin_path, &meta.data_size_bytes) != 0) {
-        return -1;
-    }
 
     bin = fopen(bin_path, "rb");
     if (!bin) {
@@ -419,17 +429,17 @@ static int command_provision_ffn(const char *meta_path, const char *bin_path, si
 
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
-    op.params[0].tmpref.buffer = &meta;
-    op.params[0].tmpref.size = sizeof(meta);
+    op.params[0].tmpref.buffer = (void *)meta;
+    op.params[0].tmpref.size = sizeof(*meta);
     if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_FFN_BEGIN, &op) != 0) {
         goto out;
     }
 
-    while ((uint64_t)offset < meta.data_size_bytes) {
+    while ((uint64_t)offset < meta->data_size_bytes) {
         size_t want = chunk_size;
         size_t got;
-        if ((uint64_t)offset + want > meta.data_size_bytes) {
-            want = (size_t)(meta.data_size_bytes - offset);
+        if ((uint64_t)offset + want > meta->data_size_bytes) {
+            want = (size_t)(meta->data_size_bytes - offset);
         }
         got = fread(chunk, 1, want, bin);
         if (got != want) {
@@ -458,7 +468,7 @@ static int command_provision_ffn(const char *meta_path, const char *bin_path, si
     }
 
     printf("provisioned FFN block %u rank=%u (%llu bytes)\n",
-           meta.block_index, meta.rank, (unsigned long long)meta.data_size_bytes);
+           meta->block_index, meta->rank, (unsigned long long)meta->data_size_bytes);
     rc = 0;
 
 out:
@@ -466,6 +476,71 @@ out:
     TEEC_FinalizeContext(&ctx);
     free(chunk);
     fclose(bin);
+    return rc;
+}
+
+static int command_provision_ffn(const char *meta_path, const char *bin_path, size_t chunk_size)
+{
+    struct llm_tz_ffn_meta meta;
+
+    if (load_ffn_meta(meta_path, &meta) != 0 || file_size_u64(bin_path, &meta.data_size_bytes) != 0) {
+        return -1;
+    }
+    return provision_ffn_meta(&meta, bin_path, chunk_size);
+}
+
+static int path_join(char *out, size_t out_size, const char *dir, const char *file)
+{
+    int n = snprintf(out, out_size, "%s/%s", dir, file);
+    return n > 0 && (size_t)n < out_size ? 0 : -1;
+}
+
+static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_size)
+{
+    char manifest_path[512];
+    char secret_path[512];
+    char secret_file[128];
+    char *json;
+    uint64_t first_block;
+    uint64_t n_blocks;
+    int rc = -1;
+
+    if (path_join(manifest_path, sizeof(manifest_path), bundle_dir, "manifest.json") != 0) {
+        return -1;
+    }
+    json = read_text_file(manifest_path);
+    if (!json) {
+        return -1;
+    }
+    if (json_get_u64(json, "first_block", &first_block) != 0 ||
+        json_get_u64(json, "n_blocks", &n_blocks) != 0) {
+        fprintf(stderr, "failed to parse bundle manifest: %s\n", manifest_path);
+        goto out;
+    }
+
+    for (uint64_t b = first_block; b < first_block + n_blocks; ++b) {
+        const char *block_json = find_block_json(json, (uint32_t)b);
+        struct llm_tz_ffn_meta meta;
+        uint64_t secret_size;
+        if (!block_json ||
+            parse_ffn_meta_json(block_json, &meta, (uint32_t)b) != 0 ||
+            json_get_string(block_json, "secret_file", secret_file, sizeof(secret_file)) != 0) {
+            fprintf(stderr, "failed to parse block %llu in bundle manifest\n", (unsigned long long)b);
+            goto out;
+        }
+        if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
+            file_size_u64(secret_path, &secret_size) != 0) {
+            goto out;
+        }
+        meta.data_size_bytes = secret_size;
+        if (provision_ffn_meta(&meta, secret_path, chunk_size) != 0) {
+            goto out;
+        }
+    }
+    rc = 0;
+
+out:
+    free(json);
     return rc;
 }
 
@@ -496,7 +571,7 @@ static int command_info(void)
     return rc;
 }
 
-static int command_ffn_info(void)
+static int command_ffn_info(uint32_t block_index)
 {
     TEEC_Context ctx;
     TEEC_Session sess;
@@ -509,9 +584,10 @@ static int command_ffn_info(void)
     }
     memset(&meta, 0, sizeof(meta));
     memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
-    op.params[0].tmpref.buffer = &meta;
-    op.params[0].tmpref.size = sizeof(meta);
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE);
+    op.params[0].value.a = block_index;
+    op.params[1].tmpref.buffer = &meta;
+    op.params[1].tmpref.size = sizeof(meta);
     if (invoke_simple(&sess, LLM_TZ_CMD_GET_FFN_INFO, &op) == 0) {
         printf("ffn block=%u rank=%u swiglu=%s bytes=%llu\n",
                meta.block_index, meta.rank, meta.swiglu_node,
@@ -586,8 +662,9 @@ static void usage(const char *argv0)
     fprintf(stderr, "usage:\n");
     fprintf(stderr, "  %s provision protected_layer.meta.json protected_layer.bin [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-ffn ffn_secret.meta.json ffn_secret.bin [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s provision-ffn-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
-    fprintf(stderr, "  %s ffn-info\n", argv0);
+    fprintf(stderr, "  %s ffn-info [block_index]\n", argv0);
     fprintf(stderr, "  %s matmul-test protected_layer.meta.json\n", argv0);
 }
 
@@ -622,8 +699,27 @@ int main(int argc, char **argv)
         }
         return command_provision_ffn(argv[2], argv[3], chunk_size) == 0 ? 0 : 1;
     }
+    if (strcmp(argv[1], "provision-ffn-bundle") == 0) {
+        size_t chunk_size = DEFAULT_CHUNK_SIZE;
+        if (argc < 3 || argc > 4) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (argc == 4) {
+            chunk_size = (size_t)strtoul(argv[3], NULL, 10);
+        }
+        return command_provision_ffn_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
+    }
     if (strcmp(argv[1], "ffn-info") == 0) {
-        return command_ffn_info() == 0 ? 0 : 1;
+        uint32_t block_index = 0;
+        if (argc > 3) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (argc == 3) {
+            block_index = (uint32_t)strtoul(argv[2], NULL, 10);
+        }
+        return command_ffn_info(block_index) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "matmul-test") == 0) {
         if (argc != 3) {

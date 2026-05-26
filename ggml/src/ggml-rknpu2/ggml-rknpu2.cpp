@@ -361,6 +361,21 @@ struct ggml_backend_rknpu_context {
     std::string name;
     std::mutex mutex;
 
+#ifdef GGML_RKNPU2_LLM_TZ
+    struct {
+        std::vector<float> x;
+        std::vector<float> gate_public;
+        std::vector<float> up_public;
+        std::vector<float> hidden;
+        int block_index = -1;
+        uint32_t m = 0;
+        uint32_t input_k = 0;
+        uint32_t hidden_n = 0;
+        bool have_gate = false;
+        bool have_up = false;
+    } llm_tz_ffn;
+#endif
+
     // RKNN matmul contexts cache (tensor_fd, offset, M, K, N, core_id, type, domain_id)
     std::unordered_map<std::tuple<uintptr_t, size_t, int, int, int, int, int, int>, std::shared_ptr<rknpu_matmul_context>, TupleHasher> matmul_ctx_cache;
 
@@ -481,56 +496,16 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
     if (llm_tz_status < 0) {
         return GGML_STATUS_FAILED;
     }
-    struct {
-        std::vector<float> x;
-        uint32_t m = 0;
-        uint32_t k = 0;
-        uint32_t up_m = 0;
-        uint32_t up_k = 0;
-        bool have_x = false;
-        bool saw_up = false;
-    } llm_tz_ffn;
+    auto& llm_tz_ffn = backend_ctx->llm_tz_ffn;
 #endif
 
     for (int node_i = 0; node_i < cgraph->n_nodes; node_i++) {
         struct ggml_tensor* node = cgraph->nodes[node_i];
 
-#ifdef GGML_RKNPU2_LLM_TZ
-        if (llm_tz_status == 0 && node->op == GGML_OP_GLU && llm_tz_client_is_ffn_swiglu(node->name)) {
-            const struct ggml_tensor* gate_public = node->src[0];
-            const struct ggml_tensor* up_public = node->src[1];
-            const uint32_t M = (uint32_t)node->ne[1];
-            const uint32_t N = (uint32_t)node->ne[0];
-            const uint32_t K = llm_tz_ffn.k;
-
-            if (!llm_tz_ffn.have_x || llm_tz_ffn.m != M ||
-                gate_public == nullptr || up_public == nullptr ||
-                gate_public->type != GGML_TYPE_F32 || up_public->type != GGML_TYPE_F32 ||
-                node->type != GGML_TYPE_F32 ||
-                !ggml_is_contiguous(gate_public) || !ggml_is_contiguous(up_public) ||
-                !ggml_is_contiguous(node)) {
-                fprintf(stderr, "LLM-TZ: bad blk.0 ffn_swiglu state or tensor layout\n");
-                return GGML_STATUS_FAILED;
-            }
-
-            std::vector<float> gate_host((size_t)M * N);
-            std::vector<float> up_host((size_t)M * N);
-            std::vector<float> hidden_host((size_t)M * N);
-            ggml_backend_tensor_get(gate_public, gate_host.data(), 0, gate_host.size() * sizeof(float));
-            ggml_backend_tensor_get(up_public, up_host.data(), 0, up_host.size() * sizeof(float));
-            if (llm_tz_client_restore_swiglu(llm_tz_ffn.x.data(), gate_host.data(), up_host.data(),
-                                             hidden_host.data(), M, K, N) != 0) {
-                return GGML_STATUS_FAILED;
-            }
-            ggml_backend_tensor_set(node, hidden_host.data(), 0, hidden_host.size() * sizeof(float));
-            continue;
-        }
-#endif
-
         if (node->op != GGML_OP_MUL_MAT) continue;
 
         const struct ggml_tensor* src0 = node->src[0]; // Weights      :  (K x N)
-        const struct ggml_tensor* src1 = node->src[1]; // Activations  :  (M x K)
+        struct ggml_tensor* src1 = node->src[1]; // Activations  :  (M x K)
         struct ggml_tensor* dst = node;
 
         const int M = (int)src1->ne[1];
@@ -543,9 +518,9 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         }
 
 #ifdef GGML_RKNPU2_LLM_TZ
-        const bool llm_tz_is_ffn_gate = llm_tz_status == 0 && llm_tz_client_is_ffn_gate(src0->name, K, N);
-        const bool llm_tz_is_ffn_up = llm_tz_status == 0 && llm_tz_client_is_ffn_up(src0->name, K, N);
-        const bool llm_tz_is_ffn_down = llm_tz_status == 0 && llm_tz_client_is_ffn_down(src0->name, K, N);
+        const int llm_tz_ffn_gate_block = llm_tz_status == 0 ? llm_tz_client_ffn_gate_block(src0->name, K, N) : -1;
+        const int llm_tz_ffn_up_block = llm_tz_status == 0 ? llm_tz_client_ffn_up_block(src0->name, K, N) : -1;
+        const int llm_tz_ffn_down_block = llm_tz_status == 0 ? llm_tz_client_ffn_down_block(src0->name, K, N) : -1;
         if (llm_tz_status == 0 && llm_tz_client_matches(src0->name, K, N)) {
             if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
@@ -560,6 +535,25 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
             ggml_backend_tensor_set(dst, output_host.data(), 0, output_host.size() * sizeof(float));
             continue;
+        }
+        if (llm_tz_ffn_down_block >= 0) {
+            if (llm_tz_ffn.block_index != llm_tz_ffn_down_block ||
+                !llm_tz_ffn.have_gate || !llm_tz_ffn.have_up ||
+                llm_tz_ffn.m != (uint32_t)M || llm_tz_ffn.hidden_n != (uint32_t)K ||
+                src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+                fprintf(stderr, "LLM-TZ: bad FFN block %d down input state or tensor layout\n", llm_tz_ffn_down_block);
+                return GGML_STATUS_FAILED;
+            }
+            llm_tz_ffn.hidden.resize((size_t)M * K);
+            if (llm_tz_client_restore_swiglu(llm_tz_ffn.x.data(),
+                                             llm_tz_ffn.gate_public.data(),
+                                             llm_tz_ffn.up_public.data(),
+                                             llm_tz_ffn.hidden.data(),
+                                             (uint32_t)llm_tz_ffn_down_block,
+                                             (uint32_t)M, llm_tz_ffn.input_k, (uint32_t)K) != 0) {
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_tensor_set(src1, llm_tz_ffn.hidden.data(), 0, llm_tz_ffn.hidden.size() * sizeof(float));
         }
 #endif
 
@@ -869,45 +863,84 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         }
 
 #ifdef GGML_RKNPU2_LLM_TZ
-        if (llm_tz_is_ffn_gate) {
+        if (llm_tz_ffn_gate_block >= 0) {
             if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
-                fprintf(stderr, "LLM-TZ: blk.0 ffn_gate requires contiguous F32 input\n");
+                fprintf(stderr, "LLM-TZ: FFN block %d ffn_gate requires contiguous F32 input\n", llm_tz_ffn_gate_block);
                 return GGML_STATUS_FAILED;
             }
+            if (llm_tz_ffn.block_index >= 0 && llm_tz_ffn.block_index != llm_tz_ffn_gate_block) {
+                fprintf(stderr, "LLM-TZ: active FFN block %d cannot accept gate block %d\n",
+                        llm_tz_ffn.block_index, llm_tz_ffn_gate_block);
+                return GGML_STATUS_FAILED;
+            }
+            if (llm_tz_ffn.have_up &&
+                (llm_tz_ffn.m != (uint32_t)M ||
+                 llm_tz_ffn.input_k != (uint32_t)K ||
+                 llm_tz_ffn.hidden_n != (uint32_t)N)) {
+                fprintf(stderr, "LLM-TZ: FFN block %d ffn_gate shape did not match earlier ffn_up\n",
+                        llm_tz_ffn_gate_block);
+                return GGML_STATUS_FAILED;
+            }
+            llm_tz_ffn.block_index = llm_tz_ffn_gate_block;
             llm_tz_ffn.x.resize((size_t)M * K);
+            llm_tz_ffn.gate_public.resize((size_t)M * N);
             ggml_backend_tensor_get(src1, llm_tz_ffn.x.data(), 0, llm_tz_ffn.x.size() * sizeof(float));
+            ggml_backend_tensor_get(dst, llm_tz_ffn.gate_public.data(), 0, llm_tz_ffn.gate_public.size() * sizeof(float));
             llm_tz_ffn.m = (uint32_t)M;
-            llm_tz_ffn.k = (uint32_t)K;
-            llm_tz_ffn.have_x = true;
-            if (llm_tz_ffn.saw_up &&
-                (llm_tz_ffn.up_m != llm_tz_ffn.m || llm_tz_ffn.up_k != llm_tz_ffn.k)) {
-                fprintf(stderr, "LLM-TZ: blk.0 ffn_gate input did not match earlier ffn_up input\n");
+            llm_tz_ffn.input_k = (uint32_t)K;
+            llm_tz_ffn.hidden_n = (uint32_t)N;
+            llm_tz_ffn.have_gate = true;
+        } else if (llm_tz_ffn_up_block >= 0) {
+            if (llm_tz_ffn.block_index >= 0 && llm_tz_ffn.block_index != llm_tz_ffn_up_block) {
+                fprintf(stderr, "LLM-TZ: active FFN block %d cannot accept up block %d\n",
+                        llm_tz_ffn.block_index, llm_tz_ffn_up_block);
                 return GGML_STATUS_FAILED;
             }
-        } else if (llm_tz_is_ffn_up) {
-            if (llm_tz_ffn.have_x && (llm_tz_ffn.m != (uint32_t)M || llm_tz_ffn.k != (uint32_t)K)) {
-                fprintf(stderr, "LLM-TZ: blk.0 ffn_up did not match cached ffn_gate input\n");
+            llm_tz_ffn.block_index = llm_tz_ffn_up_block;
+            if (llm_tz_ffn.have_gate &&
+                (llm_tz_ffn.m != (uint32_t)M ||
+                 llm_tz_ffn.input_k != (uint32_t)K ||
+                 llm_tz_ffn.hidden_n != (uint32_t)N)) {
+                fprintf(stderr, "LLM-TZ: FFN block %d ffn_up shape did not match cached ffn_gate\n",
+                        llm_tz_ffn_up_block);
                 return GGML_STATUS_FAILED;
             }
-            llm_tz_ffn.up_m = (uint32_t)M;
-            llm_tz_ffn.up_k = (uint32_t)K;
-            llm_tz_ffn.saw_up = true;
-        } else if (llm_tz_is_ffn_down) {
+            llm_tz_ffn.up_public.resize((size_t)M * N);
+            ggml_backend_tensor_get(dst, llm_tz_ffn.up_public.data(), 0, llm_tz_ffn.up_public.size() * sizeof(float));
+            llm_tz_ffn.m = (uint32_t)M;
+            llm_tz_ffn.input_k = (uint32_t)K;
+            llm_tz_ffn.hidden_n = (uint32_t)N;
+            llm_tz_ffn.have_up = true;
+        } else if (llm_tz_ffn_down_block >= 0) {
+            if (llm_tz_ffn.block_index != llm_tz_ffn_down_block) {
+                fprintf(stderr, "LLM-TZ: active FFN block %d cannot accept down block %d\n",
+                        llm_tz_ffn.block_index, llm_tz_ffn_down_block);
+                return GGML_STATUS_FAILED;
+            }
             if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
-                fprintf(stderr, "LLM-TZ: blk.0 ffn_down restore requires contiguous F32 tensors\n");
+                fprintf(stderr, "LLM-TZ: FFN block %d ffn_down restore requires contiguous F32 tensors\n",
+                        llm_tz_ffn_down_block);
                 return GGML_STATUS_FAILED;
             }
-            std::vector<float> hidden_host((size_t)M * K);
             std::vector<float> down_public_host((size_t)M * N);
             std::vector<float> out_host((size_t)M * N);
-            ggml_backend_tensor_get(src1, hidden_host.data(), 0, hidden_host.size() * sizeof(float));
             ggml_backend_tensor_get(dst, down_public_host.data(), 0, down_public_host.size() * sizeof(float));
-            if (llm_tz_client_restore_down(hidden_host.data(), down_public_host.data(), out_host.data(),
-                                           (uint32_t)M, (uint32_t)K, (uint32_t)N) != 0) {
+            if (llm_tz_client_restore_down(llm_tz_ffn.hidden.data(), down_public_host.data(), out_host.data(),
+                                           (uint32_t)llm_tz_ffn_down_block, (uint32_t)M, (uint32_t)K, (uint32_t)N) != 0) {
                 return GGML_STATUS_FAILED;
             }
             ggml_backend_tensor_set(dst, out_host.data(), 0, out_host.size() * sizeof(float));
+            llm_tz_ffn.x.clear();
+            llm_tz_ffn.gate_public.clear();
+            llm_tz_ffn.up_public.clear();
+            llm_tz_ffn.hidden.clear();
+            llm_tz_ffn.block_index = -1;
+            llm_tz_ffn.m = 0;
+            llm_tz_ffn.input_k = 0;
+            llm_tz_ffn.hidden_n = 0;
+            llm_tz_ffn.have_gate = false;
+            llm_tz_ffn.have_up = false;
         }
 #endif
     }
@@ -1393,21 +1426,6 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
     switch (op->op) {
         case GGML_OP_NONE:
             return true;
-
-#ifdef GGML_RKNPU2_LLM_TZ
-        case GGML_OP_GLU:
-            return llm_tz_client_configured_ffn() &&
-                   strcmp(op->name, "ffn_swiglu-0") == 0 &&
-                   ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU &&
-                   op->src[0] != nullptr &&
-                   op->src[1] != nullptr &&
-                   op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_F32 &&
-                   op->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]) &&
-                   ggml_is_contiguous(op->src[1]) &&
-                   ggml_is_contiguous(op);
-#endif
 
         case GGML_OP_MUL_MAT: {
             const struct ggml_tensor * src0 = op->src[0]; // Weights
