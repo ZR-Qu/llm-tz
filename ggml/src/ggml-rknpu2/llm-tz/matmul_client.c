@@ -152,9 +152,9 @@ static int load_ffn_runtime_meta_json(const char *path)
 {
     char *json = read_text_file(path);
     uint64_t value;
-    uint32_t first_block;
     uint32_t n_blocks;
     uint32_t rank;
+    const char *cursor;
 
     if (!json) {
         return -1;
@@ -169,33 +169,29 @@ static int load_ffn_runtime_meta_json(const char *path)
         goto fail;
     }
     rank = (uint32_t)value;
-    if (json_get_u64(json, "first_block", &value) != 0) {
-        goto fail;
-    }
-    first_block = (uint32_t)value;
-    if (json_get_u64(json, "n_blocks", &value) != 0) {
-        goto fail;
-    }
-    n_blocks = (uint32_t)value;
-    if (n_blocks == 0 || n_blocks > LLM_TZ_MAX_FFN_BLOCKS ||
-        first_block + n_blocks > LLM_TZ_MAX_FFN_BLOCKS) {
-        goto fail;
-    }
 
     memset(g_ffn_blocks, 0, sizeof(g_ffn_blocks));
-    g_ffn_n_blocks = n_blocks;
-    for (uint32_t bi = 0; bi < n_blocks; ++bi) {
-        uint32_t block_index = first_block + bi;
-        char needle[64];
-        const char *block_json;
-        struct llm_tz_ffn_meta *meta = &g_ffn_blocks[bi];
+    g_ffn_n_blocks = 0;
+    cursor = json;
+    while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
+        uint32_t block_index;
+        struct llm_tz_ffn_meta *meta;
 
-        snprintf(needle, sizeof(needle), "\"block_index\": %u", block_index);
-        block_json = strstr(json, needle);
-        if (!block_json) {
+        if (g_ffn_n_blocks >= LLM_TZ_MAX_FFN_BLOCKS ||
+            json_get_u64(cursor, "block_index", &value) != 0) {
             goto fail;
         }
+        block_index = (uint32_t)value;
+        if (block_index >= LLM_TZ_MAX_FFN_BLOCKS) {
+            goto fail;
+        }
+        for (uint32_t prev = 0; prev < g_ffn_n_blocks; ++prev) {
+            if (g_ffn_blocks[prev].block_index == block_index) {
+                goto fail;
+            }
+        }
 
+        meta = &g_ffn_blocks[g_ffn_n_blocks];
         meta->version = LLM_TZ_FFN_META_VERSION;
         meta->block_index = block_index;
         meta->rank = rank;
@@ -207,7 +203,7 @@ static int load_ffn_runtime_meta_json(const char *path)
             struct llm_tz_ffn_tensor_meta *tm = &meta->tensors[i];
             snprintf(tensor_name, sizeof(tensor_name), "blk.%u.ffn_%s.weight", block_index,
                      i == 0 ? "gate" : (i == 1 ? "up" : "down"));
-            p = strstr(block_json, tensor_name);
+            p = strstr(cursor, tensor_name);
             if (!p) {
                 goto fail;
             }
@@ -222,6 +218,12 @@ static int load_ffn_runtime_meta_json(const char *path)
             tm->n = (uint32_t)value;
             tm->rank = rank;
         }
+        g_ffn_n_blocks++;
+        cursor++;
+    }
+    n_blocks = g_ffn_n_blocks;
+    if (n_blocks == 0 || n_blocks > LLM_TZ_MAX_FFN_BLOCKS) {
+        goto fail;
     }
     free(json);
     return 0;

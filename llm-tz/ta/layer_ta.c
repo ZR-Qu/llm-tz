@@ -119,6 +119,32 @@ static TEE_Result cmd_provision_ffn_write(uint32_t param_types, TEE_Param params
                                   params[1].memref.size);
 }
 
+static TEE_Result cmd_provision_ffn_fm_begin(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_ffn_fm_meta)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_ffn_fm_store_begin((const struct llm_tz_ffn_fm_meta *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_provision_ffn_fm_write(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_ffn_fm_store_write(params[0].value.a,
+                                     params[1].memref.buffer,
+                                     params[1].memref.size);
+}
+
 static TEE_Result cmd_get_ffn_info(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
@@ -215,6 +241,12 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_provision_ffn_write(param_types, params);
     case LLM_TZ_CMD_PROVISION_FFN_COMMIT:
         return llm_tz_ffn_store_commit();
+    case LLM_TZ_CMD_PROVISION_FFN_FM_BEGIN:
+        return cmd_provision_ffn_fm_begin(param_types, params);
+    case LLM_TZ_CMD_PROVISION_FFN_FM_WRITE:
+        return cmd_provision_ffn_fm_write(param_types, params);
+    case LLM_TZ_CMD_PROVISION_FFN_FM_COMMIT:
+        return llm_tz_ffn_fm_store_commit();
     case LLM_TZ_CMD_GET_FFN_INFO:
         return cmd_get_ffn_info(param_types, params);
     case LLM_TZ_CMD_RESTORE_SWIGLU:
