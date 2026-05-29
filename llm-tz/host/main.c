@@ -101,6 +101,57 @@ static int json_get_u64_from(const char *json, const char *key, uint64_t *out)
     return json_get_u64(json, key, out);
 }
 
+static int json_get_f32_array_from(const char *json, const char *key, float *out, uint32_t count)
+{
+    const char *p = find_json_key(json, key);
+    char *end = NULL;
+    if (!p) {
+        return -1;
+    }
+    p = strchr(p, '[');
+    if (!p) {
+        return -1;
+    }
+    p++;
+    for (uint32_t i = 0; i < count; ++i) {
+        while (isspace((unsigned char)*p) || *p == ',') {
+            p++;
+        }
+        out[i] = strtof(p, &end);
+        if (end == p) {
+            return -1;
+        }
+        p = end;
+    }
+    return 0;
+}
+
+static int json_get_u32_array_from(const char *json, const char *key, uint32_t *out, uint32_t count)
+{
+    const char *p = find_json_key(json, key);
+    char *end = NULL;
+    if (!p) {
+        return -1;
+    }
+    p = strchr(p, '[');
+    if (!p) {
+        return -1;
+    }
+    p++;
+    for (uint32_t i = 0; i < count; ++i) {
+        while (isspace((unsigned char)*p) || *p == ',') {
+            p++;
+        }
+        unsigned long value = strtoul(p, &end, 10);
+        if (end == p) {
+            return -1;
+        }
+        out[i] = (uint32_t)value;
+        p = end;
+    }
+    return 0;
+}
+
 static int hex_value(char c)
 {
     if (c >= '0' && c <= '9') {
@@ -129,13 +180,6 @@ static int parse_sha256_hex(const char *hex, uint8_t out[LLM_TZ_SHA256_SIZE])
         out[i] = (uint8_t)((hi << 4) | lo);
     }
     return 0;
-}
-
-static const char *find_block_json(const char *json, uint32_t block_index)
-{
-    char pattern[64];
-    snprintf(pattern, sizeof(pattern), "\"block_index\": %u", block_index);
-    return strstr(json, pattern);
 }
 
 static int parse_ffn_meta_json(const char *json, struct llm_tz_ffn_meta *meta, uint32_t block_index)
@@ -183,14 +227,102 @@ static int parse_ffn_meta_json(const char *json, struct llm_tz_ffn_meta *meta, u
             return -1;
         }
         tm->rank = (uint32_t)value;
-        if (json_get_u64_from(p, "a_offset", &tm->a_offset) != 0 ||
-            json_get_u64_from(p, "a_bytes", &tm->a_bytes) != 0 ||
-            json_get_u64_from(p, "b_offset", &tm->b_offset) != 0 ||
-            json_get_u64_from(p, "b_bytes", &tm->b_bytes) != 0) {
-            return -1;
+        if (json_get_u64_from(p, "factor_mode", &value) == 0) {
+            tm->factor_mode = (uint32_t)value;
+        } else {
+            tm->factor_mode = LLM_TZ_FFN_FACTOR_MODE_LOW_RANK;
+        }
+        if (tm->factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM) {
+            uint32_t a_indices[LLM_TZ_FFN_FM_MAX_TERMS];
+            uint32_t b_indices[LLM_TZ_FFN_FM_MAX_TERMS];
+            float alphas[LLM_TZ_FFN_FM_MAX_TERMS];
+            if (json_get_u64_from(p, "fm_shape_class", &value) != 0) {
+                return -1;
+            }
+            tm->fm_shape_class = (uint32_t)value;
+            if (json_get_u64_from(p, "fm_terms", &value) != 0 ||
+                value == 0 || value > LLM_TZ_FFN_FM_MAX_TERMS) {
+                return -1;
+            }
+            tm->fm_terms = (uint32_t)value;
+            if (json_get_u32_array_from(p, "fm_a_indices", a_indices, tm->fm_terms) != 0 ||
+                json_get_u32_array_from(p, "fm_b_indices", b_indices, tm->fm_terms) != 0 ||
+                json_get_f32_array_from(p, "fm_alphas", alphas, tm->fm_terms) != 0) {
+                return -1;
+            }
+            for (uint32_t term = 0; term < tm->fm_terms; ++term) {
+                tm->fm_recipe[term].a_index = a_indices[term];
+                tm->fm_recipe[term].b_index = b_indices[term];
+                tm->fm_recipe[term].alpha = alphas[term];
+            }
+        } else {
+            if (json_get_u64_from(p, "a_offset", &tm->a_offset) != 0 ||
+                json_get_u64_from(p, "a_bytes", &tm->a_bytes) != 0 ||
+                json_get_u64_from(p, "b_offset", &tm->b_offset) != 0 ||
+                json_get_u64_from(p, "b_bytes", &tm->b_bytes) != 0) {
+                return -1;
+            }
         }
     }
     return 0;
+}
+
+static int parse_ffn_fm_meta_json(const char *json, struct llm_tz_ffn_fm_meta *meta)
+{
+    char sha_hex[LLM_TZ_SHA256_SIZE * 2 + 1];
+    uint64_t value;
+    const char *cursor;
+
+    memset(meta, 0, sizeof(*meta));
+    meta->version = LLM_TZ_FFN_META_VERSION;
+    if (json_get_u64(json, "rank", &value) != 0) {
+        return -1;
+    }
+    meta->rank = (uint32_t)value;
+    if (json_get_string(json, "fm_factor_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
+        return -1;
+    }
+    if (parse_sha256_hex(sha_hex, meta->data_sha256) != 0) {
+        return -1;
+    }
+
+    cursor = json;
+    while ((cursor = find_json_key(cursor, "shape_class_index")) != NULL) {
+        struct llm_tz_ffn_fm_shape_meta *shape;
+        if (meta->n_shape_classes >= LLM_TZ_FFN_FM_MAX_SHAPES) {
+            return -1;
+        }
+        shape = &meta->shapes[meta->n_shape_classes];
+        if (json_get_u64_from(cursor, "shape_class_index", &value) != 0) {
+            return -1;
+        }
+        shape->shape_class = (uint32_t)value;
+        if (json_get_u64_from(cursor, "k", &value) != 0) {
+            return -1;
+        }
+        shape->k = (uint32_t)value;
+        if (json_get_u64_from(cursor, "n", &value) != 0) {
+            return -1;
+        }
+        shape->n = (uint32_t)value;
+        if (json_get_u64_from(cursor, "rank", &value) != 0) {
+            return -1;
+        }
+        shape->rank = (uint32_t)value;
+        if (json_get_u64_from(cursor, "count", &value) != 0) {
+            return -1;
+        }
+        shape->count = (uint32_t)value;
+        if (json_get_u64_from(cursor, "a_offset", &shape->a_offset) != 0 ||
+            json_get_u64_from(cursor, "a_bytes", &shape->a_bytes) != 0 ||
+            json_get_u64_from(cursor, "b_offset", &shape->b_offset) != 0 ||
+            json_get_u64_from(cursor, "b_bytes", &shape->b_bytes) != 0) {
+            return -1;
+        }
+        meta->n_shape_classes++;
+        cursor++;
+    }
+    return meta->n_shape_classes > 0 ? 0 : -1;
 }
 
 static int load_meta(const char *path, struct llm_tz_layer_meta *meta)
@@ -479,6 +611,84 @@ out:
     return rc;
 }
 
+static int provision_ffn_fm_meta(const struct llm_tz_ffn_fm_meta *meta, const char *bin_path, size_t chunk_size)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    FILE *bin;
+    uint8_t *chunk;
+    uint32_t offset = 0;
+    int rc = -1;
+
+    bin = fopen(bin_path, "rb");
+    if (!bin) {
+        perror(bin_path);
+        return -1;
+    }
+    chunk = (uint8_t *)malloc(chunk_size);
+    if (!chunk) {
+        fclose(bin);
+        return -1;
+    }
+    if (open_session(&ctx, &sess) != 0) {
+        free(chunk);
+        fclose(bin);
+        return -1;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)meta;
+    op.params[0].tmpref.size = sizeof(*meta);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_FFN_FM_BEGIN, &op) != 0) {
+        goto out;
+    }
+
+    while ((uint64_t)offset < meta->data_size_bytes) {
+        size_t want = chunk_size;
+        size_t got;
+        if ((uint64_t)offset + want > meta->data_size_bytes) {
+            want = (size_t)(meta->data_size_bytes - offset);
+        }
+        got = fread(chunk, 1, want, bin);
+        if (got != want) {
+            fprintf(stderr, "short read from FFN FM factor bin\n");
+            goto out;
+        }
+
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE);
+        op.params[0].value.a = offset;
+        op.params[1].tmpref.buffer = chunk;
+        op.params[1].tmpref.size = got;
+        if (offset == 0 || (offset % (1024 * 1024)) == 0) {
+            fprintf(stderr, "provision-ffn-fm write offset=%u size=%zu\n", offset, got);
+        }
+        if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_FFN_FM_WRITE, &op) != 0) {
+            goto out;
+        }
+        offset += (uint32_t)got;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_FFN_FM_COMMIT, &op) != 0) {
+        goto out;
+    }
+
+    printf("provisioned FFN FM factors shapes=%u rank=%u (%llu bytes)\n",
+           meta->n_shape_classes, meta->rank, (unsigned long long)meta->data_size_bytes);
+    rc = 0;
+
+out:
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    free(chunk);
+    fclose(bin);
+    return rc;
+}
+
 static int command_provision_ffn(const char *meta_path, const char *bin_path, size_t chunk_size)
 {
     struct llm_tz_ffn_meta meta;
@@ -500,9 +710,10 @@ static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_siz
     char manifest_path[512];
     char secret_path[512];
     char secret_file[128];
+    char fm_factor_file[128];
     char *json;
-    uint64_t first_block;
-    uint64_t n_blocks;
+    const char *cursor;
+    uint32_t n_blocks = 0;
     int rc = -1;
 
     if (path_join(manifest_path, sizeof(manifest_path), bundle_dir, "manifest.json") != 0) {
@@ -512,20 +723,34 @@ static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_siz
     if (!json) {
         return -1;
     }
-    if (json_get_u64(json, "first_block", &first_block) != 0 ||
-        json_get_u64(json, "n_blocks", &n_blocks) != 0) {
-        fprintf(stderr, "failed to parse bundle manifest: %s\n", manifest_path);
-        goto out;
+
+    if (json_get_string(json, "fm_factor_file", fm_factor_file, sizeof(fm_factor_file)) == 0) {
+        struct llm_tz_ffn_fm_meta fm_meta;
+        uint64_t factor_size;
+
+        if (parse_ffn_fm_meta_json(json, &fm_meta) != 0 ||
+            path_join(secret_path, sizeof(secret_path), bundle_dir, fm_factor_file) != 0 ||
+            file_size_u64(secret_path, &factor_size) != 0) {
+            fprintf(stderr, "failed to parse FFN FM factors in bundle manifest: %s\n", manifest_path);
+            goto out;
+        }
+        fm_meta.data_size_bytes = factor_size;
+        if (provision_ffn_fm_meta(&fm_meta, secret_path, chunk_size) != 0) {
+            goto out;
+        }
     }
 
-    for (uint64_t b = first_block; b < first_block + n_blocks; ++b) {
-        const char *block_json = find_block_json(json, (uint32_t)b);
+    cursor = json;
+    while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
         struct llm_tz_ffn_meta meta;
         uint64_t secret_size;
-        if (!block_json ||
-            parse_ffn_meta_json(block_json, &meta, (uint32_t)b) != 0 ||
-            json_get_string(block_json, "secret_file", secret_file, sizeof(secret_file)) != 0) {
-            fprintf(stderr, "failed to parse block %llu in bundle manifest\n", (unsigned long long)b);
+        uint64_t block_index;
+
+        if (json_get_u64(cursor, "block_index", &block_index) != 0 ||
+            block_index >= LLM_TZ_MAX_FFN_BLOCKS ||
+            parse_ffn_meta_json(cursor, &meta, (uint32_t)block_index) != 0 ||
+            json_get_string(cursor, "secret_file", secret_file, sizeof(secret_file)) != 0) {
+            fprintf(stderr, "failed to parse block in bundle manifest: %s\n", manifest_path);
             goto out;
         }
         if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
@@ -536,6 +761,12 @@ static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_siz
         if (provision_ffn_meta(&meta, secret_path, chunk_size) != 0) {
             goto out;
         }
+        n_blocks++;
+        cursor++;
+    }
+    if (n_blocks == 0) {
+        fprintf(stderr, "no blocks found in bundle manifest: %s\n", manifest_path);
+        goto out;
     }
     rc = 0;
 

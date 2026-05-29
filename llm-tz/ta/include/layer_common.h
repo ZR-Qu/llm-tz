@@ -16,6 +16,9 @@
 #define LLM_TZ_CMD_GET_FFN_INFO         8
 #define LLM_TZ_CMD_RESTORE_SWIGLU       9
 #define LLM_TZ_CMD_RESTORE_DOWN         10
+#define LLM_TZ_CMD_PROVISION_FFN_FM_BEGIN  11
+#define LLM_TZ_CMD_PROVISION_FFN_FM_WRITE  12
+#define LLM_TZ_CMD_PROVISION_FFN_FM_COMMIT 13
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -23,6 +26,10 @@
 #define LLM_TZ_SHA256_SIZE 32
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 32
+#define LLM_TZ_FFN_FACTOR_MODE_LOW_RANK 0
+#define LLM_TZ_FFN_FACTOR_MODE_FM       1
+#define LLM_TZ_FFN_FM_MAX_SHAPES        4
+#define LLM_TZ_FFN_FM_MAX_TERMS         4
 
 #define LLM_TZ_OBJECT_META   "llm_tz_protected_layer_0.meta"
 #define LLM_TZ_OBJECT_WEIGHT "llm_tz_protected_layer_0.weight"
@@ -43,6 +50,12 @@ struct llm_tz_layer_meta {
     uint32_t provisioned;
 };
 
+struct llm_tz_ffn_fm_recipe_term {
+    uint32_t a_index;
+    uint32_t b_index;
+    float alpha;
+};
+
 struct llm_tz_ffn_tensor_meta {
     char tensor_name[LLM_TZ_TENSOR_NAME_MAX];
     uint32_t k;
@@ -52,6 +65,12 @@ struct llm_tz_ffn_tensor_meta {
     uint64_t a_bytes;
     uint64_t b_offset;
     uint64_t b_bytes;
+    uint32_t factor_mode;
+    uint32_t fm_shape_class;
+    uint32_t fm_terms;
+    uint64_t recipe_offset;
+    uint64_t recipe_bytes;
+    struct llm_tz_ffn_fm_recipe_term fm_recipe[LLM_TZ_FFN_FM_MAX_TERMS];
 };
 
 struct llm_tz_ffn_meta {
@@ -62,6 +81,28 @@ struct llm_tz_ffn_meta {
     uint64_t data_size_bytes;
     char swiglu_node[LLM_TZ_TENSOR_NAME_MAX];
     struct llm_tz_ffn_tensor_meta tensors[LLM_TZ_FFN_TENSOR_COUNT];
+    uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
+};
+
+struct llm_tz_ffn_fm_shape_meta {
+    uint32_t shape_class;
+    uint32_t k;
+    uint32_t n;
+    uint32_t rank;
+    uint32_t count;
+    uint64_t a_offset;
+    uint64_t a_bytes;
+    uint64_t b_offset;
+    uint64_t b_bytes;
+};
+
+struct llm_tz_ffn_fm_meta {
+    uint32_t version;
+    uint32_t rank;
+    uint32_t provisioned;
+    uint32_t n_shape_classes;
+    uint64_t data_size_bytes;
+    struct llm_tz_ffn_fm_shape_meta shapes[LLM_TZ_FFN_FM_MAX_SHAPES];
     uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
 };
 
