@@ -195,7 +195,7 @@ static int parse_ffn_meta_json(const char *json, struct llm_tz_ffn_meta *meta, u
     meta->version = LLM_TZ_FFN_META_VERSION;
     meta->block_index = block_index;
     meta->rank = (uint32_t)value;
-    if (json_get_string(json, "ffn_swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
+    if (json_get_string(json, "swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
         return -1;
     }
     if (json_get_string(json, "secret_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
@@ -585,7 +585,7 @@ static int provision_ffn_meta(const struct llm_tz_ffn_meta *meta, const char *bi
         op.params[1].tmpref.buffer = chunk;
         op.params[1].tmpref.size = got;
         if (offset == 0 || (offset % (1024 * 1024)) == 0) {
-            fprintf(stderr, "provision-ffn write offset=%u size=%zu\n", offset, got);
+            fprintf(stderr, "provision-protected-linear write offset=%u size=%zu\n", offset, got);
         }
         if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_FFN_WRITE, &op) != 0) {
             goto out;
@@ -599,7 +599,7 @@ static int provision_ffn_meta(const struct llm_tz_ffn_meta *meta, const char *bi
         goto out;
     }
 
-    printf("provisioned FFN block %u rank=%u (%llu bytes)\n",
+    printf("provisioned protected-linear block %u rank=%u (%llu bytes)\n",
            meta->block_index, meta->rank, (unsigned long long)meta->data_size_bytes);
     rc = 0;
 
@@ -663,7 +663,7 @@ static int provision_ffn_fm_meta(const struct llm_tz_ffn_fm_meta *meta, const ch
         op.params[1].tmpref.buffer = chunk;
         op.params[1].tmpref.size = got;
         if (offset == 0 || (offset % (1024 * 1024)) == 0) {
-            fprintf(stderr, "provision-ffn-fm write offset=%u size=%zu\n", offset, got);
+            fprintf(stderr, "provision-protected-linear-fm write offset=%u size=%zu\n", offset, got);
         }
         if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_FFN_FM_WRITE, &op) != 0) {
             goto out;
@@ -677,7 +677,7 @@ static int provision_ffn_fm_meta(const struct llm_tz_ffn_fm_meta *meta, const ch
         goto out;
     }
 
-    printf("provisioned FFN FM factors shapes=%u rank=%u (%llu bytes)\n",
+    printf("provisioned protected-linear FM factors shapes=%u rank=%u (%llu bytes)\n",
            meta->n_shape_classes, meta->rank, (unsigned long long)meta->data_size_bytes);
     rc = 0;
 
@@ -731,7 +731,7 @@ static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_siz
         if (parse_ffn_fm_meta_json(json, &fm_meta) != 0 ||
             path_join(secret_path, sizeof(secret_path), bundle_dir, fm_factor_file) != 0 ||
             file_size_u64(secret_path, &factor_size) != 0) {
-            fprintf(stderr, "failed to parse FFN FM factors in bundle manifest: %s\n", manifest_path);
+            fprintf(stderr, "failed to parse protected-linear FM factors in bundle manifest: %s\n", manifest_path);
             goto out;
         }
         fm_meta.data_size_bytes = factor_size;
@@ -820,7 +820,7 @@ static int command_ffn_info(uint32_t block_index)
     op.params[1].tmpref.buffer = &meta;
     op.params[1].tmpref.size = sizeof(meta);
     if (invoke_simple(&sess, LLM_TZ_CMD_GET_FFN_INFO, &op) == 0) {
-        printf("ffn block=%u rank=%u swiglu=%s bytes=%llu\n",
+        printf("protected-linear block=%u rank=%u swiglu=%s bytes=%llu\n",
                meta.block_index, meta.rank, meta.swiglu_node,
                (unsigned long long)meta.data_size_bytes);
         for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
@@ -892,10 +892,10 @@ static void usage(const char *argv0)
 {
     fprintf(stderr, "usage:\n");
     fprintf(stderr, "  %s provision protected_layer.meta.json protected_layer.bin [chunk_size]\n", argv0);
-    fprintf(stderr, "  %s provision-ffn ffn_secret.meta.json ffn_secret.bin [chunk_size]\n", argv0);
-    fprintf(stderr, "  %s provision-ffn-bundle secrets_dir [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s provision-protected-linear protected_linear.meta.json protected_linear.bin [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s provision-protected-linear-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
-    fprintf(stderr, "  %s ffn-info [block_index]\n", argv0);
+    fprintf(stderr, "  %s protected-linear-info [block_index]\n", argv0);
     fprintf(stderr, "  %s matmul-test protected_layer.meta.json\n", argv0);
 }
 
@@ -919,7 +919,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "info") == 0) {
         return command_info() == 0 ? 0 : 1;
     }
-    if (strcmp(argv[1], "provision-ffn") == 0) {
+    if (strcmp(argv[1], "provision-protected-linear") == 0) {
         size_t chunk_size = DEFAULT_CHUNK_SIZE;
         if (argc < 4 || argc > 5) {
             usage(argv[0]);
@@ -930,7 +930,7 @@ int main(int argc, char **argv)
         }
         return command_provision_ffn(argv[2], argv[3], chunk_size) == 0 ? 0 : 1;
     }
-    if (strcmp(argv[1], "provision-ffn-bundle") == 0) {
+    if (strcmp(argv[1], "provision-protected-linear-bundle") == 0) {
         size_t chunk_size = DEFAULT_CHUNK_SIZE;
         if (argc < 3 || argc > 4) {
             usage(argv[0]);
@@ -941,7 +941,7 @@ int main(int argc, char **argv)
         }
         return command_provision_ffn_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
     }
-    if (strcmp(argv[1], "ffn-info") == 0) {
+    if (strcmp(argv[1], "protected-linear-info") == 0) {
         uint32_t block_index = 0;
         if (argc > 3) {
             usage(argv[0]);

@@ -294,9 +294,9 @@ def build_loro_fm_delta(w_storage, rank, fm_pool, fm_terms, min_delta_ratio, del
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Create a low-rank-obfuscated FFN public GGUF and TEE secret bundle.")
+    parser = argparse.ArgumentParser(description="Create a low-rank-obfuscated protected-linear public GGUF and TEE secret bundle.")
     parser.add_argument("model", type=Path, help="input Q8_0 GGUF")
-    parser.add_argument("--public-model", type=Path, required=True, help="output public_ffn_obfuscated.gguf")
+    parser.add_argument("--public-model", type=Path, required=True, help="output public protected-linear GGUF")
     parser.add_argument("--secret-dir", type=Path, required=True, help="output secret bundle directory")
     parser.add_argument("--runtime-meta", type=Path, required=True, help="output runtime_public.meta.json")
     parser.add_argument("--rank", type=int, default=8)
@@ -310,7 +310,7 @@ def main():
     parser.add_argument("--seed", type=int, default=20260526)
     parser.add_argument("--first-block", type=int, default=0)
     parser.add_argument("--n-blocks", type=int, default=1)
-    parser.add_argument("--blocks", help="explicit FFN block list, e.g. 0,4,8 or 0-3,8")
+    parser.add_argument("--blocks", help="explicit block list, e.g. 0,4,8 or 0-3,8")
     parser.add_argument("--all-ffn", action="store_true", help="protect every complete FFN block in the model")
     args = parser.parse_args()
 
@@ -429,7 +429,8 @@ def main():
     manifest_blocks = []
     runtime_blocks = []
 
-    for block_index, tensors in block_tensors:
+    for block_pos, (block_index, tensors) in enumerate(block_tensors, start=1):
+        print(f"processing block {block_index} ({block_pos}/{len(block_tensors)})", flush=True)
         secret_entries = []
         runtime_tensors = []
         diagnostics = []
@@ -522,8 +523,8 @@ def main():
             "block_index": block_index,
             "rank": args.rank,
             "dtype": "fp32",
-            "ffn_swiglu_node": f"ffn_swiglu-{block_index}",
-            "tensors": secret_entries,
+            "swiglu_node": f"ffn_swiglu-{block_index}",
+            "protected_tensors": secret_entries,
             "secret_file": secret_name,
             "secret_bin_sha256": sha256_file(secret_path),
             "diagnostics": diagnostics,
@@ -533,16 +534,16 @@ def main():
             "block_index": block_index,
             "rank": args.rank,
             "dtype": "fp32",
-            "ffn_swiglu_node": f"ffn_swiglu-{block_index}",
-            "tensors": runtime_tensors,
+            "swiglu_node": f"ffn_swiglu-{block_index}",
+            "protected_tensors": runtime_tensors,
         })
 
     manifest = {
         "version": 2,
-        "scheme": "factor_multiplexed_ffn_offload" if args.mask_mode == "loro-fm" else "low_rank_ffn_offload",
+        "scheme": "factor_multiplexed_protected_linear_offload" if args.mask_mode == "loro-fm" else "low_rank_protected_linear_offload",
         "selection": selection,
         "first_block": block_indices[0],
-        "n_blocks": len(block_indices),
+        "n_protected_linear_blocks": len(block_indices),
         "block_indices": block_indices,
         "rank": args.rank,
         "mask_mode": args.mask_mode,
@@ -550,7 +551,7 @@ def main():
         "noise_mag": args.noise_mag,
         "min_delta_ratio": args.min_delta_ratio,
         "delta_limit_ratio": args.delta_limit_ratio,
-        "blocks": manifest_blocks,
+        "protected_linear_blocks": manifest_blocks,
     }
     if args.mask_mode == "loro-fm":
         fm_factor_path = args.secret_dir / fm_factor_file
@@ -563,30 +564,31 @@ def main():
         })
     runtime_meta = {
         "version": 2,
-        "scheme": "factor_multiplexed_ffn_offload" if args.mask_mode == "loro-fm" else "low_rank_ffn_offload",
+        "scheme": "factor_multiplexed_protected_linear_offload" if args.mask_mode == "loro-fm" else "low_rank_protected_linear_offload",
         "selection": selection,
         "first_block": block_indices[0],
-        "n_blocks": len(block_indices),
+        "n_protected_linear_blocks": len(block_indices),
         "block_indices": block_indices,
         "rank": args.rank,
         "dtype": "fp32",
-        "blocks": runtime_blocks,
+        "protected_linear_blocks": runtime_blocks,
     }
 
     manifest_path = args.secret_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     args.runtime_meta.write_text(json.dumps(runtime_meta, indent=2) + "\n", encoding="utf-8")
 
-    print(f"public model: {args.public_model}")
-    print(f"secret dir: {args.secret_dir}")
-    print(f"manifest: {manifest_path}")
-    print(f"runtime meta: {args.runtime_meta}")
+    print(f"public model: {args.public_model}", flush=True)
+    print(f"secret dir: {args.secret_dir}", flush=True)
+    print(f"manifest: {manifest_path}", flush=True)
+    print(f"runtime meta: {args.runtime_meta}", flush=True)
     for block in manifest_blocks:
-        print(f"block {block['block_index']}: secret={block['secret_file']}")
+        print(f"block {block['block_index']}: secret={block['secret_file']}", flush=True)
         for item in block["diagnostics"]:
             print(
                 "  {tensor_name}: delta={actual_delta_ratio:.6f} "
-                "q_residual={quant_residual_ratio:.6f} residual/delta={residual_to_delta_ratio:.6f}".format(**item)
+                "q_residual={quant_residual_ratio:.6f} residual/delta={residual_to_delta_ratio:.6f}".format(**item),
+                flush=True,
             )
 
 
