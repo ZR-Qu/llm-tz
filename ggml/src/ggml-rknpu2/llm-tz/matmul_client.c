@@ -195,7 +195,9 @@ static int load_ffn_runtime_meta_json(const char *path)
         meta->version = LLM_TZ_FFN_META_VERSION;
         meta->block_index = block_index;
         meta->rank = rank;
-        snprintf(meta->swiglu_node, sizeof(meta->swiglu_node), "ffn_swiglu-%u", block_index);
+        if (json_get_string(cursor, "swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
+            goto fail;
+        }
 
         for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
             char tensor_name[LLM_TZ_TENSOR_NAME_MAX];
@@ -229,7 +231,7 @@ static int load_ffn_runtime_meta_json(const char *path)
     return 0;
 
 fail:
-    fprintf(stderr, "LLM-TZ: failed to parse FFN runtime meta JSON: %s\n", path);
+    fprintf(stderr, "LLM-TZ: failed to parse protected-linear runtime meta JSON: %s\n", path);
     free(json);
     return -1;
 }
@@ -350,7 +352,7 @@ int llm_tz_client_init(void)
             op.params[1].tmpref.size = sizeof(ta_ffn_meta);
             res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_GET_FFN_INFO, &op, &origin);
             if (res != TEEC_SUCCESS) {
-                fprintf(stderr, "LLM-TZ: TA FFN block %u is not provisioned or unavailable: 0x%x origin=0x%x\n",
+                fprintf(stderr, "LLM-TZ: TA protected-linear block %u is not provisioned or unavailable: 0x%x origin=0x%x\n",
                         rt->block_index, res, origin);
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
@@ -360,7 +362,7 @@ int llm_tz_client_init(void)
             if (ta_ffn_meta.block_index != rt->block_index ||
                 ta_ffn_meta.rank != rt->rank ||
                 strcmp(ta_ffn_meta.swiglu_node, rt->swiglu_node) != 0) {
-                fprintf(stderr, "LLM-TZ: runtime FFN meta does not match provisioned TA meta\n");
+                fprintf(stderr, "LLM-TZ: runtime protected-linear meta does not match provisioned TA meta\n");
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
@@ -371,7 +373,7 @@ int llm_tz_client_init(void)
                     ta_ffn_meta.tensors[i].k != rt->tensors[i].k ||
                     ta_ffn_meta.tensors[i].n != rt->tensors[i].n ||
                     ta_ffn_meta.tensors[i].rank != rt->rank) {
-                    fprintf(stderr, "LLM-TZ: runtime FFN tensor meta does not match provisioned TA meta\n");
+                    fprintf(stderr, "LLM-TZ: runtime protected-linear tensor meta does not match provisioned TA meta\n");
                     TEEC_CloseSession(&g_sess);
                     TEEC_FinalizeContext(&g_ctx);
                     g_state = -1;
@@ -387,7 +389,7 @@ int llm_tz_client_init(void)
         fprintf(stderr, "LLM-TZ: enabled protected tensor %s rows=%u cols=%u\n",
                 g_meta.tensor_name, g_meta.rows, g_meta.cols);
     } else {
-        fprintf(stderr, "LLM-TZ: enabled FFN low-rank offload blocks=%u rank=%u\n",
+        fprintf(stderr, "LLM-TZ: enabled protected-linear low-rank offload blocks=%u rank=%u\n",
                 g_ffn_n_blocks, g_ffn_blocks[0].rank);
     }
     return 0;

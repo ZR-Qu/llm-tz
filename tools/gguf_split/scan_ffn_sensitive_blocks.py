@@ -199,7 +199,7 @@ def main():
     parser.add_argument("--scan-dir", type=Path, default=Path("/home/radxa/file/llm-tz-scan"))
     parser.add_argument("--eval-file", type=Path, default=None)
     parser.add_argument("--llama-perplexity", type=Path, default=REPO_ROOT / "build-llmtz/bin/llama-perplexity")
-    parser.add_argument("--obfuscate-script", type=Path, default=REPO_ROOT / "tools/gguf_split/obfuscate_ffn_lowrank.py")
+    parser.add_argument("--obfuscate-script", type=Path, default=REPO_ROOT / "tools/gguf_split/obfuscate_protected_linear.py")
     parser.add_argument("--blocks", default="0-27", help="comma/range list, for example 0-27 or 0,4,8")
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--scale", type=float, default=0.05)

@@ -7,7 +7,6 @@ from pathlib import Path
 
 from scan_ffn_sensitive_blocks import parse_ppl, run_command, run_ppl, set_nofile
 from verify_ffn_candidate import (
-    ensure_alt_eval_file,
     ensure_long_eval_file,
     result_row,
 )
@@ -43,7 +42,6 @@ def main():
     parser.add_argument("--runtime-meta", type=Path, default=Path("/home/radxa/file/llm-tz-current/runtime_public.meta.json"))
     parser.add_argument("--work-dir", type=Path, default=Path("/home/radxa/file/llm-tz-current/ppl"))
     parser.add_argument("--eval-file", type=Path, default=None)
-    parser.add_argument("--eval-preset", choices=["default", "alt"], default="default")
     parser.add_argument("--ctx-size", type=int, default=128)
     parser.add_argument("--nofile", type=int, default=65536)
     parser.add_argument("--timeout", type=int, default=0, help="seconds per command, 0 disables timeout")
@@ -59,21 +57,16 @@ def main():
 
     if args.provision and args.secret_dir is None:
         raise SystemExit("--provision requires --secret-dir")
-    if args.skip_original:
-        raise SystemExit("original baseline is required for delta calculation")
 
     timeout = args.timeout if args.timeout > 0 else None
     eval_file = args.eval_file
     if eval_file is None:
-        eval_file = args.work_dir / ("eval_long_alt.txt" if args.eval_preset == "alt" else "eval_long.txt")
+        eval_file = args.work_dir / "eval_long.txt"
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = args.work_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    if args.eval_file is None and args.eval_preset == "alt":
-        ensure_alt_eval_file(eval_file)
-    else:
-        ensure_long_eval_file(eval_file)
+    ensure_long_eval_file(eval_file)
     set_nofile(args.nofile)
 
     public_env = os.environ.copy()
@@ -92,7 +85,7 @@ def main():
         print("provisioning secret bundle into TEE...")
         provision_log = logs_dir / "provision.log"
         provision_rc, provision_elapsed, _ = run_command(
-            [str(args.host_bin), "provision-ffn-bundle", str(args.secret_dir)],
+            [str(args.host_bin), "provision-protected-linear-bundle", str(args.secret_dir)],
             tee_env,
             provision_log,
             timeout,
@@ -101,24 +94,26 @@ def main():
             raise SystemExit(f"provision failed, log={provision_log}")
         print(f"provision done in {provision_elapsed:.1f}s")
 
-    print("computing original PPL...")
-    base_log = logs_dir / "original.ppl.log"
-    base_rc, base_elapsed, base_out = run_ppl(
-        args.llama_perplexity,
-        args.original_model,
-        eval_file,
-        args.ctx_size,
-        base_log,
-        public_env,
-        timeout,
-        args.perplexity_extra_arg,
-    )
-    baseline = parse_ppl(base_out)
-    if base_rc != 0 or baseline is None:
-        raise SystemExit(f"original PPL failed, log={base_log}")
-    print(f"original: PPL={baseline:.4f}")
-
-    rows = [result_row("original", args.original_model, baseline, baseline, base_elapsed, base_rc, base_log)]
+    baseline = None
+    rows = []
+    if not args.skip_original:
+        print("computing original PPL...")
+        base_log = logs_dir / "original.ppl.log"
+        base_rc, base_elapsed, base_out = run_ppl(
+            args.llama_perplexity,
+            args.original_model,
+            eval_file,
+            args.ctx_size,
+            base_log,
+            public_env,
+            timeout,
+            args.perplexity_extra_arg,
+        )
+        baseline = parse_ppl(base_out)
+        if base_rc != 0 or baseline is None:
+            raise SystemExit(f"original PPL failed, log={base_log}")
+        print(f"original: PPL={baseline:.4f}")
+        rows.append(result_row("original", args.original_model, baseline, baseline, base_elapsed, base_rc, base_log))
 
     if not args.skip_public_only:
         print("computing public-only PPL...")
@@ -137,7 +132,10 @@ def main():
         public_row = result_row("public_only", args.public_model, public_ppl, baseline, public_elapsed, public_rc, public_log)
         rows.append(public_row)
         if public_row["stable"]:
-            print(f"public-only: PPL={public_ppl:.4f} rel={public_row['ppl_relative_delta']:.2%}")
+            if public_row["ppl_relative_delta"] is None:
+                print(f"public-only: PPL={public_ppl:.4f}")
+            else:
+                print(f"public-only: PPL={public_ppl:.4f} rel={public_row['ppl_relative_delta']:.2%}")
         else:
             print(f"public-only failed, log={public_log}")
 
@@ -158,7 +156,10 @@ def main():
         tee_row = result_row("public_tee", args.public_model, tee_ppl, baseline, tee_elapsed, tee_rc, tee_log)
         rows.append(tee_row)
         if tee_row["stable"]:
-            print(f"public+TEE: PPL={tee_ppl:.4f} rel={tee_row['ppl_relative_delta']:.2%}")
+            if tee_row["ppl_relative_delta"] is None:
+                print(f"public+TEE: PPL={tee_ppl:.4f}")
+            else:
+                print(f"public+TEE: PPL={tee_ppl:.4f} rel={tee_row['ppl_relative_delta']:.2%}")
         else:
             print(f"public+TEE failed, log={tee_log}")
 

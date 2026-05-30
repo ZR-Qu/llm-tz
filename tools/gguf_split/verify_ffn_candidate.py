@@ -73,7 +73,7 @@ def main():
     parser.add_argument("--effect-threshold", type=float, default=0.10)
     parser.add_argument("--recovery-threshold", type=float, default=0.03)
     parser.add_argument("--llama-perplexity", type=Path, default=REPO_ROOT / "build-llmtz/bin/llama-perplexity")
-    parser.add_argument("--obfuscate-script", type=Path, default=REPO_ROOT / "tools/gguf_split/obfuscate_ffn_lowrank.py")
+    parser.add_argument("--obfuscate-script", type=Path, default=REPO_ROOT / "tools/gguf_split/obfuscate_protected_linear.py")
     parser.add_argument("--host-bin", type=Path, default=REPO_ROOT / "llm-tz/host/llm_tz_host")
     parser.add_argument("--skip-provision", action="store_true", help="assume matching secret is already stored in TEE")
     parser.add_argument("--skip-tee", action="store_true", help="run original and public-only only")
@@ -161,7 +161,7 @@ def main():
             print("provisioning candidate secret bundle into TEE...")
             provision_log = logs_dir / "provision.log"
             provision_rc, provision_elapsed, provision_out = run_command(
-                [str(args.host_bin), "provision-ffn-bundle", str(secret_dir)],
+                [str(args.host_bin), "provision-protected-linear-bundle", str(secret_dir)],
                 tee_env,
                 provision_log,
                 timeout,
@@ -174,9 +174,9 @@ def main():
             if provision_rc != 0:
                 print(f"provision failed, log={provision_log}")
             else:
-                info_log = logs_dir / "ffn_info.log"
+                info_log = logs_dir / "protected_linear_info.log"
                 info_rc, info_elapsed, _ = run_command(
-                    [str(args.host_bin), "ffn-info", str(args.block)],
+                    [str(args.host_bin), "protected-linear-info", str(args.block)],
                     tee_env,
                     info_log,
                     timeout,
@@ -187,7 +187,7 @@ def main():
                     "info_log": str(info_log),
                 })
                 if info_rc != 0:
-                    print(f"ffn-info failed, log={info_log}")
+                    print(f"protected-linear-info failed, log={info_log}")
 
         if args.skip_provision or (provision is not None and provision["returncode"] == 0):
             print("computing candidate public+TEE long-text PPL...")
