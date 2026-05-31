@@ -69,10 +69,19 @@ def main():
     ensure_long_eval_file(eval_file)
     set_nofile(args.nofile)
 
+    base_env = os.environ.copy()
+    base_env.pop("LLM_TZ_META", None)
+    base_env.pop("LLM_TZ_ACT_PERMUTE_BLOCK", None)
+    base_env.pop("LLM_TZ_DISABLE_ACT_INVERSE", None)
+
     public_env = os.environ.copy()
     public_env.pop("LLM_TZ_META", None)
+    if "LLM_TZ_ACT_PERMUTE_BLOCK" in public_env:
+        public_env["LLM_TZ_META"] = str(args.runtime_meta)
+        public_env["LLM_TZ_DISABLE_ACT_INVERSE"] = "1"
     tee_env = os.environ.copy()
     tee_env["LLM_TZ_META"] = str(args.runtime_meta)
+    tee_env.pop("LLM_TZ_DISABLE_ACT_INVERSE", None)
 
     print(f"original model: {args.original_model}")
     print(f"public model: {args.public_model}")
@@ -105,7 +114,7 @@ def main():
             eval_file,
             args.ctx_size,
             base_log,
-            public_env,
+            base_env,
             timeout,
             args.perplexity_extra_arg,
         )

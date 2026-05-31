@@ -18,6 +18,21 @@ int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const
                                  float *hidden, uint32_t block_index, uint32_t m, uint32_t k, uint32_t n);
 int llm_tz_client_restore_down(const float *hidden, const float *down_public, float *out,
                                uint32_t block_index, uint32_t m, uint32_t k, uint32_t n);
+int llm_tz_client_act_perm_match(const char *tensor_name,
+                                 uint32_t *block_index,
+                                 uint32_t *location_id,
+                                 uint32_t *max_tokens,
+                                 uint32_t *channels);
+int llm_tz_client_act_forward_channel_perm(uint32_t block_index,
+                                           uint32_t location_id,
+                                           int32_t *perm,
+                                           uint32_t perm_len);
+int llm_tz_client_act_inverse_channels(const float *input,
+                                       float *output,
+                                       uint32_t block_index,
+                                       uint32_t location_id,
+                                       uint32_t n_tokens,
+                                       uint32_t channels);
 
 #ifdef __cplusplus
 }
