@@ -325,6 +325,46 @@ static int parse_ffn_fm_meta_json(const char *json, struct llm_tz_ffn_fm_meta *m
     return meta->n_shape_classes > 0 ? 0 : -1;
 }
 
+static int parse_act_perm_meta_json(const char *json, struct llm_tz_act_perm_meta *meta)
+{
+    char sha_hex[LLM_TZ_SHA256_SIZE * 2 + 1];
+    char location[64];
+    char mode[32];
+    uint64_t value;
+
+    memset(meta, 0, sizeof(*meta));
+    meta->version = LLM_TZ_ACT_PERM_META_VERSION;
+    if (json_get_u64_from(json, "block_index", &value) != 0) {
+        return -1;
+    }
+    meta->block_index = (uint32_t)value;
+    if (json_get_string(json, "location", location, sizeof(location)) != 0 ||
+        strcmp(location, "attn_output_before_wo") != 0) {
+        return -1;
+    }
+    meta->location_id = LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO;
+    if (json_get_u64_from(json, "channels", &value) != 0) {
+        return -1;
+    }
+    meta->channels = (uint32_t)value;
+    if (json_get_u64_from(json, "max_runtime_tokens", &value) != 0) {
+        return -1;
+    }
+    meta->max_runtime_tokens = (uint32_t)value;
+    if (json_get_string(json, "mode", mode, sizeof(mode)) != 0 ||
+        strcmp(mode, "random") != 0) {
+        return -1;
+    }
+    meta->mode = LLM_TZ_ACT_PERM_MODE_RANDOM;
+    if (json_get_u64_from(json, "data_size_bytes", &meta->data_size_bytes) != 0) {
+        return -1;
+    }
+    if (json_get_string(json, "secret_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
+        return -1;
+    }
+    return parse_sha256_hex(sha_hex, meta->data_sha256);
+}
+
 static int load_meta(const char *path, struct llm_tz_layer_meta *meta)
 {
     char *json = read_text_file(path);
@@ -775,6 +815,221 @@ out:
     return rc;
 }
 
+static int provision_act_perm_meta(const struct llm_tz_act_perm_meta *meta,
+                                   const char *bin_path,
+                                   size_t chunk_size)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    FILE *bin;
+    uint8_t *chunk;
+    uint32_t offset = 0;
+    int rc = -1;
+
+    bin = fopen(bin_path, "rb");
+    if (!bin) {
+        perror(bin_path);
+        return -1;
+    }
+    chunk = (uint8_t *)malloc(chunk_size);
+    if (!chunk) {
+        fclose(bin);
+        return -1;
+    }
+    if (open_session(&ctx, &sess) != 0) {
+        free(chunk);
+        fclose(bin);
+        return -1;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)meta;
+    op.params[0].tmpref.size = sizeof(*meta);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_PERM_BEGIN, &op) != 0) {
+        goto out;
+    }
+
+    while ((uint64_t)offset < meta->data_size_bytes) {
+        size_t want = chunk_size;
+        size_t got;
+        if ((uint64_t)offset + want > meta->data_size_bytes) {
+            want = (size_t)(meta->data_size_bytes - offset);
+        }
+        got = fread(chunk, 1, want, bin);
+        if (got != want) {
+            fprintf(stderr, "short read from activation permutation bin\n");
+            goto out;
+        }
+
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE);
+        op.params[0].value.a = offset;
+        op.params[1].tmpref.buffer = chunk;
+        op.params[1].tmpref.size = got;
+        fprintf(stderr, "provision-act-perm write offset=%u size=%zu\n", offset, got);
+        if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_PERM_WRITE, &op) != 0) {
+            goto out;
+        }
+        offset += (uint32_t)got;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_PERM_COMMIT, &op) != 0) {
+        goto out;
+    }
+
+    printf("provisioned activation permutation block %u location=%u channels=%u max_tokens=%u (%llu bytes)\n",
+           meta->block_index, meta->location_id, meta->channels, meta->max_runtime_tokens,
+           (unsigned long long)meta->data_size_bytes);
+    rc = 0;
+
+out:
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    free(chunk);
+    fclose(bin);
+    return rc;
+}
+
+static int command_provision_act_perm_bundle(const char *bundle_dir, size_t chunk_size)
+{
+    char manifest_path[512];
+    char secret_path[512];
+    char secret_file[128];
+    char *json;
+    const char *cursor;
+    struct llm_tz_act_perm_meta meta;
+    uint64_t secret_size;
+    int rc = -1;
+
+    if (path_join(manifest_path, sizeof(manifest_path), bundle_dir, "act_perm_manifest.json") != 0) {
+        return -1;
+    }
+    json = read_text_file(manifest_path);
+    if (!json) {
+        return -1;
+    }
+    cursor = find_json_key(json, "block_index");
+    if (!cursor ||
+        parse_act_perm_meta_json(cursor, &meta) != 0 ||
+        json_get_string(cursor, "secret", secret_file, sizeof(secret_file)) != 0) {
+        fprintf(stderr, "failed to parse activation permutation manifest: %s\n", manifest_path);
+        goto out;
+    }
+    if (meta.block_index != 0 ||
+        meta.location_id != LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
+        meta.channels != 2048 ||
+        meta.max_runtime_tokens != 64) {
+        fprintf(stderr, "v2.5 supports activation permutation block 0 channels=2048 max_runtime_tokens=64 only\n");
+        goto out;
+    }
+    if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
+        file_size_u64(secret_path, &secret_size) != 0 ||
+        secret_size != meta.data_size_bytes) {
+        goto out;
+    }
+    rc = provision_act_perm_meta(&meta, secret_path, chunk_size);
+
+out:
+    free(json);
+    return rc;
+}
+
+static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    uint32_t *perm = NULL;
+    float *original = NULL;
+    float *permuted = NULL;
+    float *restored = NULL;
+    const uint32_t channels = 2048;
+    int rc = -1;
+
+    if (n_tokens == 0 || n_tokens > 64) {
+        fprintf(stderr, "n_tokens must be in [1,64]\n");
+        return -1;
+    }
+    perm = (uint32_t *)calloc(channels, sizeof(uint32_t));
+    original = (float *)malloc((size_t)n_tokens * channels * sizeof(float));
+    permuted = (float *)malloc((size_t)n_tokens * channels * sizeof(float));
+    restored = (float *)malloc((size_t)n_tokens * channels * sizeof(float));
+    if (!perm || !original || !permuted || !restored) {
+        goto out_free;
+    }
+    if (open_session(&ctx, &sess) != 0) {
+        goto out_free;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE);
+    op.params[0].value.a = block_index;
+    op.params[0].value.b = LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO;
+    op.params[1].tmpref.buffer = perm;
+    op.params[1].tmpref.size = (size_t)channels * sizeof(uint32_t);
+    if (invoke_simple(&sess, LLM_TZ_CMD_ACT_FORWARD_CHANNEL_PERM, &op) != 0) {
+        goto out_session;
+    }
+
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        for (uint32_t c = 0; c < channels; ++c) {
+            original[(size_t)t * channels + c] = (float)((t + 1) * 100000 + c);
+        }
+    }
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        for (uint32_t new_c = 0; new_c < channels; ++new_c) {
+            if (perm[new_c] >= channels) {
+                fprintf(stderr, "bad channel perm[%u]=%u\n", new_c, perm[new_c]);
+                goto out_session;
+            }
+            permuted[(size_t)t * channels + new_c] = original[(size_t)t * channels + perm[new_c]];
+        }
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_VALUE_INPUT,
+                                     TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT);
+    op.params[0].value.a = block_index;
+    op.params[0].value.b = LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO;
+    op.params[1].value.a = n_tokens;
+    op.params[1].value.b = channels;
+    op.params[2].tmpref.buffer = permuted;
+    op.params[2].tmpref.size = (size_t)n_tokens * channels * sizeof(float);
+    op.params[3].tmpref.buffer = restored;
+    op.params[3].tmpref.size = (size_t)n_tokens * channels * sizeof(float);
+    if (invoke_simple(&sess, LLM_TZ_CMD_ACT_INVERSE_CHANNELS, &op) != 0) {
+        goto out_session;
+    }
+
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        for (uint32_t c = 0; c < channels; ++c) {
+            const size_t idx = (size_t)t * channels + c;
+            if (restored[idx] != original[idx]) {
+                fprintf(stderr, "act perm selftest mismatch token=%u channel=%u got=%.1f expected=%.1f\n",
+                        t, c, restored[idx], original[idx]);
+                goto out_session;
+            }
+        }
+    }
+    printf("activation perm selftest ok block=%u n_tokens=%u channels=%u\n",
+           block_index, n_tokens, channels);
+    rc = 0;
+
+out_session:
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+out_free:
+    free(perm);
+    free(original);
+    free(permuted);
+    free(restored);
+    return rc;
+}
+
 static int command_info(void)
 {
     TEEC_Context ctx;
@@ -894,6 +1149,8 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s provision protected_layer.meta.json protected_layer.bin [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-protected-linear protected_linear.meta.json protected_linear.bin [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-protected-linear-bundle secrets_dir [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s provision-act-perm-bundle secrets_dir [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s act-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
     fprintf(stderr, "  %s protected-linear-info [block_index]\n", argv0);
     fprintf(stderr, "  %s matmul-test protected_layer.meta.json\n", argv0);
@@ -940,6 +1197,25 @@ int main(int argc, char **argv)
             chunk_size = (size_t)strtoul(argv[3], NULL, 10);
         }
         return command_provision_ffn_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "provision-act-perm-bundle") == 0) {
+        size_t chunk_size = DEFAULT_CHUNK_SIZE;
+        if (argc < 3 || argc > 4) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (argc == 4) {
+            chunk_size = (size_t)strtoul(argv[3], NULL, 10);
+        }
+        return command_provision_act_perm_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "act-perm-selftest") == 0) {
+        if (argc != 4) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_act_perm_selftest((uint32_t)strtoul(argv[2], NULL, 10),
+                                         (uint32_t)strtoul(argv[3], NULL, 10)) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "protected-linear-info") == 0) {
         uint32_t block_index = 0;

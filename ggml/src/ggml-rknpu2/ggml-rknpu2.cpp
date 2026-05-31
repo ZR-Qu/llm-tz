@@ -521,6 +521,62 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         const int llm_tz_ffn_gate_block = llm_tz_status == 0 ? llm_tz_client_ffn_gate_block(src0->name, K, N) : -1;
         const int llm_tz_ffn_up_block = llm_tz_status == 0 ? llm_tz_client_ffn_up_block(src0->name, K, N) : -1;
         const int llm_tz_ffn_down_block = llm_tz_status == 0 ? llm_tz_client_ffn_down_block(src0->name, K, N) : -1;
+        uint32_t llm_tz_act_block = 0;
+        uint32_t llm_tz_act_location = 0;
+        uint32_t llm_tz_act_max_tokens = 0;
+        uint32_t llm_tz_act_channels = 0;
+        const int llm_tz_act_perm = llm_tz_status == 0 ?
+            llm_tz_client_act_perm_match(src1->name, &llm_tz_act_block, &llm_tz_act_location,
+                                         &llm_tz_act_max_tokens, &llm_tz_act_channels) : 0;
+        if (llm_tz_act_perm) {
+            const uint32_t n_tokens = (uint32_t)src1->ne[1];
+            if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+                src1->ne[0] != (int64_t)llm_tz_act_channels ||
+                n_tokens == 0 || n_tokens > llm_tz_act_max_tokens ||
+                src1->nb[0] != (int64_t)sizeof(float) ||
+                src1->nb[1] != (int64_t)llm_tz_act_channels * (int64_t)sizeof(float)) {
+                fprintf(stderr, "LLM-TZ: bad activation permutation tensor layout name=%s type=%d ne=%lld,%lld nb=%zu,%zu channels=%u max_tokens=%u\n",
+                        src1->name, src1->type,
+                        (long long)src1->ne[0], (long long)src1->ne[1],
+                        (size_t)src1->nb[0], (size_t)src1->nb[1],
+                        llm_tz_act_channels, llm_tz_act_max_tokens);
+                return GGML_STATUS_FAILED;
+            }
+            std::vector<float> act_host((size_t)n_tokens * llm_tz_act_channels);
+            std::vector<float> act_permuted((size_t)n_tokens * llm_tz_act_channels);
+            std::vector<int32_t> channel_perm(llm_tz_act_channels);
+            ggml_backend_tensor_get(src1, act_host.data(), 0, act_host.size() * sizeof(float));
+            if (llm_tz_client_act_forward_channel_perm(llm_tz_act_block, llm_tz_act_location,
+                                                       channel_perm.data(), llm_tz_act_channels) != 0) {
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                for (uint32_t new_c = 0; new_c < llm_tz_act_channels; ++new_c) {
+                    const int32_t old_c = channel_perm[new_c];
+                    if (old_c < 0 || old_c >= (int32_t)llm_tz_act_channels) {
+                        fprintf(stderr, "LLM-TZ: bad activation channel permutation index %d at %u\n",
+                                old_c, new_c);
+                        return GGML_STATUS_FAILED;
+                    }
+                    act_permuted[(size_t)t * llm_tz_act_channels + new_c] =
+                        act_host[(size_t)t * llm_tz_act_channels + (uint32_t)old_c];
+                }
+            }
+            if (getenv("LLM_TZ_DISABLE_ACT_INVERSE")) {
+                if (getenv("LLM_TZ_ACT_DEBUG")) {
+                    fprintf(stderr, "LLM-TZ: activation inverse disabled block=%u n_tokens=%u channels=%u\n",
+                            llm_tz_act_block, n_tokens, llm_tz_act_channels);
+                }
+                ggml_backend_tensor_set(src1, act_permuted.data(), 0, act_permuted.size() * sizeof(float));
+            } else {
+                if (llm_tz_client_act_inverse_channels(act_permuted.data(), act_permuted.data(),
+                                                       llm_tz_act_block, llm_tz_act_location,
+                                                       n_tokens, llm_tz_act_channels) != 0) {
+                    return GGML_STATUS_FAILED;
+                }
+                ggml_backend_tensor_set(src1, act_permuted.data(), 0, act_permuted.size() * sizeof(float));
+            }
+        }
         if (llm_tz_status == 0 && llm_tz_client_matches(src0->name, K, N)) {
             if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
