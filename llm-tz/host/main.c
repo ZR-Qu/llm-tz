@@ -367,6 +367,7 @@ static int parse_act_perm_meta_json(const char *json, struct llm_tz_act_perm_met
 
 static int parse_act_group_perm_meta_json(const char *json, struct llm_tz_act_group_perm_meta *meta)
 {
+    char expected_tensor[LLM_TZ_TENSOR_NAME_MAX];
     char sha_hex[LLM_TZ_SHA256_SIZE * 2 + 1];
     char location[64];
     char mode[32];
@@ -381,13 +382,17 @@ static int parse_act_group_perm_meta_json(const char *json, struct llm_tz_act_gr
         return -1;
     }
     meta->block_index = (uint32_t)value;
+    if (meta->block_index >= LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS) {
+        return -1;
+    }
+    snprintf(expected_tensor, sizeof(expected_tensor), "blk.%u.attn_output.weight", meta->block_index);
     if (json_get_string(json, "location", location, sizeof(location)) != 0 ||
         strcmp(location, "attn_output_before_wo") != 0) {
         return -1;
     }
     meta->location_id = LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO;
     if (json_get_string(json, "weight_tensor", meta->weight_tensor, sizeof(meta->weight_tensor)) != 0 ||
-        strcmp(meta->weight_tensor, "blk.0.attn_output.weight") != 0) {
+        strcmp(meta->weight_tensor, expected_tensor) != 0) {
         return -1;
     }
     if (json_get_string(json, "axis", axis, sizeof(axis)) != 0 ||
@@ -1183,8 +1188,7 @@ static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_
     char secret_file[128];
     char *json;
     const char *cursor;
-    struct llm_tz_act_group_perm_meta meta;
-    uint64_t secret_size;
+    uint32_t n_blocks = 0;
     int rc = -1;
 
     if (path_join(manifest_path, sizeof(manifest_path), bundle_dir, "act_group_perm_manifest.json") != 0) {
@@ -1194,28 +1198,41 @@ static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_
     if (!json) {
         return -1;
     }
-    cursor = find_json_key(json, "block_index");
-    if (!cursor ||
-        parse_act_group_perm_meta_json(cursor, &meta) != 0 ||
-        json_get_string(cursor, "secret", secret_file, sizeof(secret_file)) != 0) {
-        fprintf(stderr, "failed to parse activation group permutation manifest: %s\n", manifest_path);
+    cursor = json;
+    while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
+        struct llm_tz_act_group_perm_meta meta;
+        uint64_t secret_size;
+
+        if (parse_act_group_perm_meta_json(cursor, &meta) != 0 ||
+            json_get_string(cursor, "secret", secret_file, sizeof(secret_file)) != 0) {
+            fprintf(stderr, "failed to parse activation group permutation manifest: %s\n", manifest_path);
+            goto out;
+        }
+        if (meta.location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
+            meta.channels != 2048 ||
+            meta.group_size != 32 ||
+            meta.n_groups != 64 ||
+            meta.max_runtime_tokens != 64) {
+            fprintf(stderr, "v2.6 supports activation group permutation blocks<%u channels=2048 group_size=32 max_runtime_tokens=64 only\n",
+                    LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS);
+            goto out;
+        }
+        if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
+            file_size_u64(secret_path, &secret_size) != 0 ||
+            secret_size != meta.data_size_bytes) {
+            goto out;
+        }
+        if (provision_act_group_perm_meta(&meta, secret_path, chunk_size) != 0) {
+            goto out;
+        }
+        n_blocks++;
+        cursor++;
+    }
+    if (n_blocks == 0) {
+        fprintf(stderr, "no activation group permutation entries in manifest: %s\n", manifest_path);
         goto out;
     }
-    if (meta.block_index != 0 ||
-        meta.location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
-        meta.channels != 2048 ||
-        meta.group_size != 32 ||
-        meta.n_groups != 64 ||
-        meta.max_runtime_tokens != 64) {
-        fprintf(stderr, "v2.6 supports activation group permutation block 0 channels=2048 group_size=32 max_runtime_tokens=64 only\n");
-        goto out;
-    }
-    if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
-        file_size_u64(secret_path, &secret_size) != 0 ||
-        secret_size != meta.data_size_bytes) {
-        goto out;
-    }
-    rc = provision_act_group_perm_meta(&meta, secret_path, chunk_size);
+    rc = 0;
 
 out:
     free(json);

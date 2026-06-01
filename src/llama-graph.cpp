@@ -12,6 +12,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -26,13 +27,52 @@ static bool llm_tz_act_perm_enabled_for(llm_graph_type gtype, int il, int64_t n_
     return il == atoi(block_env);
 }
 
-static bool llm_tz_act_group_perm_enabled_for(llm_graph_type gtype, int il, int64_t n_tokens) {
-    const char * block_env = getenv("LLM_TZ_ACT_GROUP_PERMUTE_BLOCK");
-    if (!block_env || gtype != LLM_GRAPH_TYPE_DECODER || n_tokens <= 0 || n_tokens > 64) {
+static bool llm_tz_block_env_matches(const char * env, int il) {
+    if (!env || !*env) {
         return false;
     }
 
-    return il == atoi(block_env);
+    const char * p = env;
+    while (*p) {
+        char * end = nullptr;
+        long first = strtol(p, &end, 10);
+        long last = first;
+
+        if (end == p) {
+            return false;
+        }
+        if (*end == '-') {
+            const char * q = end + 1;
+            last = strtol(q, &end, 10);
+            if (end == q || last < first) {
+                return false;
+            }
+        }
+        if (il >= first && il <= last) {
+            return true;
+        }
+        if (*end == '\0') {
+            return false;
+        }
+        if (*end != ',') {
+            return false;
+        }
+        p = end + 1;
+    }
+    return false;
+}
+
+static bool llm_tz_act_group_perm_enabled_for(llm_graph_type gtype, int il, int64_t n_tokens) {
+    const char * blocks_env = getenv("LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS");
+    const char * block_env = getenv("LLM_TZ_ACT_GROUP_PERMUTE_BLOCK");
+    if (gtype != LLM_GRAPH_TYPE_DECODER || n_tokens <= 0 || n_tokens > 64) {
+        return false;
+    }
+
+    if (blocks_env && *blocks_env) {
+        return llm_tz_block_env_matches(blocks_env, il);
+    }
+    return llm_tz_block_env_matches(block_env, il);
 }
 
 // dedup helpers
