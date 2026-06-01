@@ -302,6 +302,7 @@ static int load_ffn_runtime_meta_json(const char *path)
     if (cursor) {
         while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
             struct llm_tz_act_group_perm_meta *meta;
+            char expected_tensor[LLM_TZ_TENSOR_NAME_MAX];
             char location[64];
             char mode[32];
             char axis[32];
@@ -316,16 +317,22 @@ static int load_ffn_runtime_meta_json(const char *path)
             memset(meta, 0, sizeof(*meta));
             meta->version = LLM_TZ_ACT_GROUP_PERM_META_VERSION;
             meta->block_index = (uint32_t)value;
-            if (meta->block_index != 0) {
+            if (meta->block_index >= LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS) {
                 goto fail;
             }
+            for (uint32_t prev = 0; prev < g_act_group_n_perms; ++prev) {
+                if (g_act_group_perms[prev].block_index == meta->block_index) {
+                    goto fail;
+                }
+            }
+            snprintf(expected_tensor, sizeof(expected_tensor), "blk.%u.attn_output.weight", meta->block_index);
             if (json_get_string(cursor, "location", location, sizeof(location)) != 0 ||
                 strcmp(location, "attn_output_before_wo") != 0) {
                 goto fail;
             }
             meta->location_id = LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO;
             if (json_get_string(cursor, "weight_tensor", meta->weight_tensor, sizeof(meta->weight_tensor)) != 0 ||
-                strcmp(meta->weight_tensor, "blk.0.attn_output.weight") != 0) {
+                strcmp(meta->weight_tensor, expected_tensor) != 0) {
                 goto fail;
             }
             if (json_get_string(cursor, "axis", axis, sizeof(axis)) != 0 ||
@@ -1092,14 +1099,23 @@ int llm_tz_client_act_forward_groups(const float *input,
                                      uint32_t channels,
                                      uint32_t group_size)
 {
+    const struct llm_tz_act_group_perm_meta *meta = NULL;
     float *tmp = NULL;
     size_t bytes = (size_t)n_tokens * channels * sizeof(float);
     int rc;
 
-    if (g_state != 1 || !(g_mode & LLM_TZ_MODE_ACT_GROUP_PERM) ||
-        !input || !output || block_index != 0 ||
-        location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
-        n_tokens == 0 || n_tokens > 64 || channels != 2048 || group_size != 32) {
+    if (g_state == 1 && (g_mode & LLM_TZ_MODE_ACT_GROUP_PERM)) {
+        for (uint32_t i = 0; i < g_act_group_n_perms; ++i) {
+            if (g_act_group_perms[i].block_index == block_index &&
+                g_act_group_perms[i].location_id == location_id) {
+                meta = &g_act_group_perms[i];
+                break;
+            }
+        }
+    }
+    if (!meta || !input || !output ||
+        n_tokens == 0 || n_tokens > meta->max_runtime_tokens ||
+        channels != meta->channels || group_size != meta->group_size) {
         fprintf(stderr, "LLM-TZ: bad activation group forward shape block=%u location=%u tokens=%u channels=%u group_size=%u\n",
                 block_index, location_id, n_tokens, channels, group_size);
         return -1;

@@ -5,7 +5,6 @@
 
 #include "act_group_perm_store.h"
 
-#define LLM_TZ_ACT_GROUP_PERM_V26_BLOCK       0
 #define LLM_TZ_ACT_GROUP_PERM_V26_CHANNELS    2048
 #define LLM_TZ_ACT_GROUP_PERM_V26_GROUP_SIZE  32
 #define LLM_TZ_ACT_GROUP_PERM_V26_GROUPS      64
@@ -62,8 +61,12 @@ static TEE_Result delete_object_if_exists(const char *object_id)
 
 static TEE_Result validate_meta(const struct llm_tz_act_group_perm_meta *meta)
 {
+    char expected_tensor[LLM_TZ_TENSOR_NAME_MAX];
+    if (!meta || meta->block_index >= LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS) {
+        return LLM_TZ_ERR_BAD_FORMAT;
+    }
+    snprintf(expected_tensor, sizeof(expected_tensor), "blk.%u.attn_output.weight", meta->block_index);
     if (!meta || meta->version != LLM_TZ_ACT_GROUP_PERM_META_VERSION ||
-        meta->block_index != LLM_TZ_ACT_GROUP_PERM_V26_BLOCK ||
         meta->location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
         meta->channels != LLM_TZ_ACT_GROUP_PERM_V26_CHANNELS ||
         meta->group_size != LLM_TZ_ACT_GROUP_PERM_V26_GROUP_SIZE ||
@@ -71,7 +74,7 @@ static TEE_Result validate_meta(const struct llm_tz_act_group_perm_meta *meta)
         meta->max_runtime_tokens != LLM_TZ_ACT_GROUP_PERM_V26_TOKENS ||
         meta->mode != LLM_TZ_ACT_GROUP_PERM_MODE_RANDOM ||
         meta->data_size_bytes != expected_data_size(meta->n_groups) ||
-        strcmp(meta->weight_tensor, "blk.0.attn_output.weight") != 0) {
+        strcmp(meta->weight_tensor, expected_tensor) != 0) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
     return TEE_SUCCESS;
