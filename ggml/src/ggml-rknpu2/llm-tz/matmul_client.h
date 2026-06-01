@@ -33,6 +33,19 @@ int llm_tz_client_act_inverse_channels(const float *input,
                                        uint32_t location_id,
                                        uint32_t n_tokens,
                                        uint32_t channels);
+int llm_tz_client_act_group_perm_match(const char *tensor_name,
+                                       uint32_t *block_index,
+                                       uint32_t *location_id,
+                                       uint32_t *max_tokens,
+                                       uint32_t *channels,
+                                       uint32_t *group_size);
+int llm_tz_client_act_forward_groups(const float *input,
+                                     float *output,
+                                     uint32_t block_index,
+                                     uint32_t location_id,
+                                     uint32_t n_tokens,
+                                     uint32_t channels,
+                                     uint32_t group_size);
 
 #ifdef __cplusplus
 }

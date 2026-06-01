@@ -525,6 +525,43 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         uint32_t llm_tz_act_location = 0;
         uint32_t llm_tz_act_max_tokens = 0;
         uint32_t llm_tz_act_channels = 0;
+        uint32_t llm_tz_act_group_block = 0;
+        uint32_t llm_tz_act_group_location = 0;
+        uint32_t llm_tz_act_group_max_tokens = 0;
+        uint32_t llm_tz_act_group_channels = 0;
+        uint32_t llm_tz_act_group_size = 0;
+        const int llm_tz_act_group_perm = llm_tz_status == 0 ?
+            llm_tz_client_act_group_perm_match(src1->name, &llm_tz_act_group_block,
+                                               &llm_tz_act_group_location,
+                                               &llm_tz_act_group_max_tokens,
+                                               &llm_tz_act_group_channels,
+                                               &llm_tz_act_group_size) : 0;
+        if (llm_tz_act_group_perm) {
+            const uint32_t n_tokens = (uint32_t)src1->ne[1];
+            if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+                src1->ne[0] != (int64_t)llm_tz_act_group_channels ||
+                n_tokens == 0 || n_tokens > llm_tz_act_group_max_tokens ||
+                src1->nb[0] != (int64_t)sizeof(float) ||
+                src1->nb[1] != (int64_t)llm_tz_act_group_channels * (int64_t)sizeof(float)) {
+                fprintf(stderr, "LLM-TZ: bad activation group permutation tensor layout name=%s type=%d ne=%lld,%lld nb=%zu,%zu channels=%u group_size=%u max_tokens=%u\n",
+                        src1->name, src1->type,
+                        (long long)src1->ne[0], (long long)src1->ne[1],
+                        (size_t)src1->nb[0], (size_t)src1->nb[1],
+                        llm_tz_act_group_channels, llm_tz_act_group_size, llm_tz_act_group_max_tokens);
+                return GGML_STATUS_FAILED;
+            }
+            std::vector<float> act_host((size_t)n_tokens * llm_tz_act_group_channels);
+            ggml_backend_tensor_get(src1, act_host.data(), 0, act_host.size() * sizeof(float));
+            if (llm_tz_client_act_forward_groups(act_host.data(), act_host.data(),
+                                                 llm_tz_act_group_block,
+                                                 llm_tz_act_group_location,
+                                                 n_tokens,
+                                                 llm_tz_act_group_channels,
+                                                 llm_tz_act_group_size) != 0) {
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_tensor_set(src1, act_host.data(), 0, act_host.size() * sizeof(float));
+        }
         const int llm_tz_act_perm = llm_tz_status == 0 ?
             llm_tz_client_act_perm_match(src1->name, &llm_tz_act_block, &llm_tz_act_location,
                                          &llm_tz_act_max_tokens, &llm_tz_act_channels) : 0;
