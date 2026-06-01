@@ -25,17 +25,26 @@
 #define LLM_TZ_CMD_GET_ACT_PERM_INFO          17
 #define LLM_TZ_CMD_ACT_INVERSE_CHANNELS       18
 #define LLM_TZ_CMD_ACT_FORWARD_CHANNEL_PERM   19
+#define LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_BEGIN   20
+#define LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_WRITE   21
+#define LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_COMMIT  22
+#define LLM_TZ_CMD_GET_ACT_GROUP_PERM_INFO          23
+#define LLM_TZ_CMD_ACT_FORWARD_GROUPS               24
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
 #define LLM_TZ_ACT_PERM_META_VERSION 1
+#define LLM_TZ_ACT_GROUP_PERM_META_VERSION 1
 #define LLM_TZ_TENSOR_NAME_MAX 96
 #define LLM_TZ_SHA256_SIZE 32
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 32
 #define LLM_TZ_MAX_ACT_PERM_BLOCKS 32
+#define LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS 32
 #define LLM_TZ_ACT_PERM_MODE_RANDOM 1
 #define LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO 1
+#define LLM_TZ_ACT_GROUP_PERM_MODE_RANDOM 1
+#define LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO 1
 #define LLM_TZ_FFN_FACTOR_MODE_LOW_RANK 0
 #define LLM_TZ_FFN_FACTOR_MODE_FM       1
 #define LLM_TZ_FFN_FM_MAX_SHAPES        4
@@ -126,6 +135,22 @@ struct llm_tz_act_perm_meta {
     uint32_t provisioned;
     uint32_t reserved;
     uint64_t data_size_bytes;
+    uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
+};
+
+struct llm_tz_act_group_perm_meta {
+    uint32_t version;
+    uint32_t block_index;
+    uint32_t location_id;
+    uint32_t channels;
+    uint32_t group_size;
+    uint32_t n_groups;
+    uint32_t max_runtime_tokens;
+    uint32_t mode;
+    uint32_t provisioned;
+    uint32_t reserved;
+    uint64_t data_size_bytes;
+    char weight_tensor[LLM_TZ_TENSOR_NAME_MAX];
     uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
 };
 

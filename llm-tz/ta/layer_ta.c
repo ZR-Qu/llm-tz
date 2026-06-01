@@ -3,6 +3,7 @@
 #include <tee_internal_api.h>
 #include <tee_internal_api_extensions.h>
 
+#include "act_group_perm_store.h"
 #include "act_perm_store.h"
 #include "ffn_store.h"
 #include "include/layer_ta.h"
@@ -293,6 +294,66 @@ static TEE_Result cmd_act_forward_channel_perm(uint32_t param_types, TEE_Param p
                                             params[1].memref.size);
 }
 
+static TEE_Result cmd_provision_act_group_perm_begin(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_act_group_perm_meta)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_act_group_perm_store_begin((const struct llm_tz_act_group_perm_meta *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_provision_act_group_perm_write(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_act_group_perm_store_write(params[0].value.a,
+                                             params[1].memref.buffer,
+                                             params[1].memref.size);
+}
+
+static TEE_Result cmd_get_act_group_perm_info(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[1].memref.size < sizeof(struct llm_tz_act_group_perm_meta)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    params[1].memref.size = sizeof(struct llm_tz_act_group_perm_meta);
+    return llm_tz_act_group_perm_store_read_meta(params[0].value.a,
+                                                 params[0].value.b,
+                                                 (struct llm_tz_act_group_perm_meta *)params[1].memref.buffer);
+}
+
+static TEE_Result cmd_act_forward_groups(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_OUTPUT);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_act_group_perm_forward_groups(params[0].value.a,
+                                                params[0].value.b,
+                                                params[1].value.a,
+                                                params[1].value.b,
+                                                (const float *)params[2].memref.buffer,
+                                                params[2].memref.size,
+                                                (float *)params[3].memref.buffer,
+                                                params[3].memref.size);
+}
+
 TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                                       uint32_t cmd_id,
                                       uint32_t param_types,
@@ -341,6 +402,16 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_act_inverse_channels(param_types, params);
     case LLM_TZ_CMD_ACT_FORWARD_CHANNEL_PERM:
         return cmd_act_forward_channel_perm(param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_BEGIN:
+        return cmd_provision_act_group_perm_begin(param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_WRITE:
+        return cmd_provision_act_group_perm_write(param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_COMMIT:
+        return llm_tz_act_group_perm_store_commit();
+    case LLM_TZ_CMD_GET_ACT_GROUP_PERM_INFO:
+        return cmd_get_act_group_perm_info(param_types, params);
+    case LLM_TZ_CMD_ACT_FORWARD_GROUPS:
+        return cmd_act_forward_groups(param_types, params);
     default:
         return TEE_ERROR_NOT_SUPPORTED;
     }
