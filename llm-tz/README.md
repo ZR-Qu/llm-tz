@@ -106,3 +106,111 @@ Expected comparison:
 - original GGUF: normal output
 - public GGUF without LLM-TZ: degraded output
 - public GGUF with LLM-TZ: closer to original output
+
+## 6. v2.8 policy package
+
+The current policy-package flow uses a public protected GGUF, public runtime
+metadata, provision-only secret artifacts, and TA secure storage:
+
+```text
+llm-tz-v2.8-work/
+├── public_protected.gguf
+├── policy.json
+├── runtime_public.meta.json
+├── secrets/
+└── results/
+```
+
+`public_protected.gguf` is the public model artifact. It is expected to degrade
+without the TEE runtime path. `policy.json` describes the public artifact, the
+runtime metadata, non-secret hashes, protected block indices, and TA command
+version. It must not contain low-rank factor values, FM factor contents,
+activation permutation tables, random seeds, or any recipe that can recreate
+secret material.
+
+`secrets/` is a provision artifact, not a runtime dependency:
+
+- before provision: `secrets/` may exist on the REE filesystem temporarily
+- during provision: the host CA imports it into TA secure storage
+- after provision: runtime inference does not read `secrets/`
+- deployment: delete `secrets/` from the device or keep it offline
+
+Runtime inference should only depend on:
+
+```text
+public_protected.gguf
+policy.json
+runtime_public.meta.json
+TA secure storage
+```
+
+Create a full protected package:
+
+```sh
+export LLM_TZ_WORK=/home/radxa/file/llm-tz-v2.8-work
+export MODEL_GGUF=/home/radxa/file/model/Qwen3-1.7B-Q8_0.gguf
+
+python3 tools/gguf_split/obfuscate_protection_policy.py \
+  "$MODEL_GGUF" \
+  --public-model "$LLM_TZ_WORK/public_protected.gguf" \
+  --secret-dir "$LLM_TZ_WORK/secrets" \
+  --runtime-meta "$LLM_TZ_WORK/runtime_public.meta.json"
+```
+
+If the model artifacts already exist, regenerate only `policy.json`:
+
+```sh
+python3 tools/gguf_split/obfuscate_protection_policy.py \
+  --policy-only \
+  --public-model "$LLM_TZ_WORK/public_protected.gguf" \
+  --secret-dir "$LLM_TZ_WORK/secrets" \
+  --runtime-meta "$LLM_TZ_WORK/runtime_public.meta.json"
+```
+
+Provision all policy secrets through one command:
+
+```sh
+export LD_LIBRARY_PATH=/home/radxa/file/darknetz-work/sdk_bundle/teec_export_usr/lib:$LD_LIBRARY_PATH
+./llm-tz/host/llm_tz_host provision-policy "$LLM_TZ_WORK/policy.json"
+```
+
+`provision-policy` first verifies the policy hashes for `public_protected.gguf`,
+`runtime_public.meta.json`, and the provision manifests. It then stores the
+policy binding (`policy_id`, public model hash, runtime meta hash) in TA secure
+storage before importing the secret bundles. At runtime, `tools/llm_tz_run.sh`
+sets `LLM_TZ_POLICY`, and the RKNPU2 bridge asks the TA to verify the policy
+binding before enabling protected operations. A mismatched policy fails closed.
+
+Run with TEE enabled:
+
+```sh
+tools/llm_tz_run.sh \
+  --policy "$LLM_TZ_WORK/policy.json" \
+  --mode tee \
+  --prompt "Hello" \
+  -n 64
+```
+
+Run public-only degradation:
+
+```sh
+tools/llm_tz_run.sh \
+  --policy "$LLM_TZ_WORK/policy.json" \
+  --mode public-only \
+  --prompt "Hello" \
+  -n 64
+```
+
+Run the full PPL check:
+
+```sh
+tools/llm_tz_eval_ppl.sh \
+  --policy "$LLM_TZ_WORK/policy.json" \
+  --original-model "$MODEL_GGUF" \
+  --work-dir "$LLM_TZ_WORK/results/ppl_v2_8" \
+  --ctx-size 64 \
+  --timeout 900
+```
+
+The run script sets the CPU, GPU, and NPU governors to `performance` before
+launching `llama-cli`, and exits if the required performance setup fails.

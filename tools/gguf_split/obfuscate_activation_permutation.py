@@ -150,12 +150,12 @@ def main():
     parser.add_argument("--blocks", help="explicit block list, e.g. 0,14,27 or 0-3")
     parser.add_argument("--channels", type=int, default=2048)
     parser.add_argument("--group-size", type=int, default=32)
-    parser.add_argument("--max-runtime-tokens", type=int, default=64)
+    parser.add_argument("--max-runtime-tokens", type=int, default=0, help="0 means dynamic token count")
     parser.add_argument("--seed", type=int, default=20260601)
     args = parser.parse_args()
 
-    if args.channels != 2048 or args.group_size != Q8_0_QK or args.max_runtime_tokens != 64:
-        raise SystemExit("v2.6 supports channels=2048 group_size=32 max_runtime_tokens=64 only")
+    if args.channels != 2048 or args.group_size != Q8_0_QK:
+        raise SystemExit("v2.8 supports channels=2048 group_size=32 only")
     if args.channels % args.group_size != 0:
         raise SystemExit("channels must be divisible by group-size")
 

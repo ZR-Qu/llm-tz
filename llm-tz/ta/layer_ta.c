@@ -7,6 +7,7 @@
 #include "act_perm_store.h"
 #include "ffn_store.h"
 #include "include/layer_ta.h"
+#include "policy_store.h"
 
 TEE_Result TA_CreateEntryPoint(void)
 {
@@ -354,6 +355,30 @@ static TEE_Result cmd_act_forward_groups(uint32_t param_types, TEE_Param params[
                                                 params[3].memref.size);
 }
 
+static TEE_Result cmd_provision_policy_binding(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_policy_binding)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_policy_store_write((const struct llm_tz_policy_binding *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_policy_binding)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_policy_store_verify((const struct llm_tz_policy_binding *)params[0].memref.buffer);
+}
+
 TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                                       uint32_t cmd_id,
                                       uint32_t param_types,
@@ -412,6 +437,10 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_get_act_group_perm_info(param_types, params);
     case LLM_TZ_CMD_ACT_FORWARD_GROUPS:
         return cmd_act_forward_groups(param_types, params);
+    case LLM_TZ_CMD_PROVISION_POLICY_BINDING:
+        return cmd_provision_policy_binding(param_types, params);
+    case LLM_TZ_CMD_VERIFY_POLICY_BINDING:
+        return cmd_verify_policy_binding(param_types, params);
     default:
         return TEE_ERROR_NOT_SUPPORTED;
     }

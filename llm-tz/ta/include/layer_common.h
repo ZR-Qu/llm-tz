@@ -30,12 +30,15 @@
 #define LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_COMMIT  22
 #define LLM_TZ_CMD_GET_ACT_GROUP_PERM_INFO          23
 #define LLM_TZ_CMD_ACT_FORWARD_GROUPS               24
+#define LLM_TZ_CMD_PROVISION_POLICY_BINDING         25
+#define LLM_TZ_CMD_VERIFY_POLICY_BINDING            26
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
 #define LLM_TZ_ACT_PERM_META_VERSION 1
 #define LLM_TZ_ACT_GROUP_PERM_META_VERSION 1
 #define LLM_TZ_TENSOR_NAME_MAX 96
+#define LLM_TZ_POLICY_ID_MAX 128
 #define LLM_TZ_SHA256_SIZE 32
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 32
@@ -152,6 +155,14 @@ struct llm_tz_act_group_perm_meta {
     uint64_t data_size_bytes;
     char weight_tensor[LLM_TZ_TENSOR_NAME_MAX];
     uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
+};
+
+struct llm_tz_policy_binding {
+    uint32_t version;
+    uint32_t reserved;
+    char policy_id[LLM_TZ_POLICY_ID_MAX];
+    uint8_t public_model_sha256[LLM_TZ_SHA256_SIZE];
+    uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
 };
 
 #endif
