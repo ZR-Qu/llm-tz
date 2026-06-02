@@ -18,6 +18,8 @@ static struct llm_tz_act_perm_meta g_act_perms[LLM_TZ_MAX_ACT_PERM_BLOCKS];
 static uint32_t g_act_n_perms;
 static struct llm_tz_act_group_perm_meta g_act_group_perms[LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS];
 static uint32_t g_act_group_n_perms;
+static struct llm_tz_policy_binding g_policy_binding;
+static int g_have_policy_binding;
 static int g_state;
 static int g_mode;
 static uint32_t g_probe_last_m;
@@ -27,6 +29,7 @@ static uint32_t g_probe_last_m;
 #define LLM_TZ_MODE_ACT_PERM 4
 #define LLM_TZ_MODE_ACT_GROUP_PERM 8
 #define LLM_TZ_FFN_DEFAULT_CHUNK_M 4
+#define LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M 64
 
 static uint64_t act_perm_expected_size(uint32_t channels)
 {
@@ -121,6 +124,61 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
     }
     out[n] = '\0';
     return *p == '"' ? 0 : -1;
+}
+
+static int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static int parse_sha256_hex(const char *hex, uint8_t out[LLM_TZ_SHA256_SIZE])
+{
+    if (strlen(hex) != LLM_TZ_SHA256_SIZE * 2) {
+        return -1;
+    }
+    for (size_t i = 0; i < LLM_TZ_SHA256_SIZE; ++i) {
+        int hi = hex_value(hex[i * 2]);
+        int lo = hex_value(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return -1;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int load_policy_binding_json(const char *path)
+{
+    char *json = read_text_file(path);
+    char public_model_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
+    char runtime_meta_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
+
+    if (!json) {
+        return -1;
+    }
+    memset(&g_policy_binding, 0, sizeof(g_policy_binding));
+    g_policy_binding.version = 1;
+    if (json_get_string(json, "policy_id", g_policy_binding.policy_id, sizeof(g_policy_binding.policy_id)) != 0 ||
+        json_get_string(json, "public_model_sha256", public_model_sha, sizeof(public_model_sha)) != 0 ||
+        json_get_string(json, "runtime_meta_sha256", runtime_meta_sha, sizeof(runtime_meta_sha)) != 0 ||
+        parse_sha256_hex(public_model_sha, g_policy_binding.public_model_sha256) != 0 ||
+        parse_sha256_hex(runtime_meta_sha, g_policy_binding.runtime_meta_sha256) != 0) {
+        fprintf(stderr, "LLM-TZ: failed to parse policy binding JSON: %s\n", path);
+        free(json);
+        return -1;
+    }
+    free(json);
+    g_have_policy_binding = 1;
+    return 0;
 }
 
 static int load_meta_json(const char *path, struct llm_tz_layer_meta *meta)
@@ -369,7 +427,7 @@ static int load_ffn_runtime_meta_json(const char *path)
                 goto fail;
             }
             if (meta->channels != 2048 || meta->group_size != 32 ||
-                meta->n_groups != 64 || meta->max_runtime_tokens != 64) {
+                meta->n_groups != 64) {
                 goto fail;
             }
             meta->data_size_bytes = act_group_perm_expected_size(meta->n_groups);
@@ -408,6 +466,7 @@ int llm_tz_client_configured(void)
 int llm_tz_client_init(void)
 {
     const char *path;
+    const char *policy_path;
     TEEC_UUID uuid = TA_LLM_TZ_UUID;
     TEEC_Operation op;
     TEEC_Result res;
@@ -438,6 +497,14 @@ int llm_tz_client_init(void)
         return -1;
     }
     free(json);
+
+    policy_path = getenv("LLM_TZ_POLICY");
+    if (!policy_path || policy_path[0] == '\0' ||
+        load_policy_binding_json(policy_path) != 0) {
+        fprintf(stderr, "LLM-TZ: LLM_TZ_POLICY is required for protected runtime\n");
+        g_state = -1;
+        return -1;
+    }
 
     if (version == LLM_TZ_META_VERSION) {
         if (load_meta_json(path, &g_meta) != 0) {
@@ -478,6 +545,21 @@ int llm_tz_client_init(void)
         TEEC_FinalizeContext(&g_ctx);
         g_state = -1;
         return -1;
+    }
+
+    if (g_have_policy_binding) {
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+        op.params[0].tmpref.buffer = &g_policy_binding;
+        op.params[0].tmpref.size = sizeof(g_policy_binding);
+        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_VERIFY_POLICY_BINDING, &op, &origin);
+        if (res != TEEC_SUCCESS) {
+            fprintf(stderr, "LLM-TZ: policy binding verification failed: 0x%x origin=0x%x\n", res, origin);
+            TEEC_CloseSession(&g_sess);
+            TEEC_FinalizeContext(&g_ctx);
+            g_state = -1;
+            return -1;
+        }
     }
 
     if (g_mode == LLM_TZ_MODE_LAYER) {
@@ -600,7 +682,6 @@ int llm_tz_client_init(void)
                 ta_group_perm_meta.channels != rt->channels ||
                 ta_group_perm_meta.group_size != rt->group_size ||
                 ta_group_perm_meta.n_groups != rt->n_groups ||
-                ta_group_perm_meta.max_runtime_tokens != rt->max_runtime_tokens ||
                 ta_group_perm_meta.mode != rt->mode ||
                 ta_group_perm_meta.data_size_bytes != rt->data_size_bytes ||
                 strcmp(ta_group_perm_meta.weight_tensor, rt->weight_tensor) != 0) {
@@ -1101,8 +1182,7 @@ int llm_tz_client_act_forward_groups(const float *input,
 {
     const struct llm_tz_act_group_perm_meta *meta = NULL;
     float *tmp = NULL;
-    size_t bytes = (size_t)n_tokens * channels * sizeof(float);
-    int rc;
+    uint32_t off = 0;
 
     if (g_state == 1 && (g_mode & LLM_TZ_MODE_ACT_GROUP_PERM)) {
         for (uint32_t i = 0; i < g_act_group_n_perms; ++i) {
@@ -1114,8 +1194,7 @@ int llm_tz_client_act_forward_groups(const float *input,
         }
     }
     if (!meta || !input || !output ||
-        n_tokens == 0 || n_tokens > meta->max_runtime_tokens ||
-        channels != meta->channels || group_size != meta->group_size) {
+        n_tokens == 0 || channels != meta->channels || group_size != meta->group_size) {
         fprintf(stderr, "LLM-TZ: bad activation group forward shape block=%u location=%u tokens=%u channels=%u group_size=%u\n",
                 block_index, location_id, n_tokens, channels, group_size);
         return -1;
@@ -1125,17 +1204,32 @@ int llm_tz_client_act_forward_groups(const float *input,
         fprintf(stderr, "LLM-TZ: activation forward groups requested block=%u n_tokens=%u channels=%u group_size=%u\n",
                 block_index, n_tokens, channels, group_size);
     }
+
     if (input == output) {
-        tmp = (float *)malloc(bytes);
+        tmp = (float *)malloc((size_t)LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M * channels * sizeof(float));
         if (!tmp) {
             return -1;
         }
-        rc = invoke_act_forward_groups(input, tmp, block_index, location_id, n_tokens, channels);
-        if (rc == 0) {
-            memcpy(output, tmp, bytes);
-        }
-        free(tmp);
-        return rc;
     }
-    return invoke_act_forward_groups(input, output, block_index, location_id, n_tokens, channels);
+
+    while (off < n_tokens) {
+        uint32_t cur_m = n_tokens - off < LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M ?
+                         n_tokens - off : LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M;
+        const float *cur_in = input + (size_t)off * channels;
+        float *cur_out = output + (size_t)off * channels;
+
+        if (tmp) {
+            if (invoke_act_forward_groups(cur_in, tmp, block_index, location_id, cur_m, channels) != 0) {
+                free(tmp);
+                return -1;
+            }
+            memcpy(cur_out, tmp, (size_t)cur_m * channels * sizeof(float));
+        } else if (invoke_act_forward_groups(cur_in, cur_out, block_index, location_id, cur_m, channels) != 0) {
+            return -1;
+        }
+        off += cur_m;
+    }
+
+    free(tmp);
+    return 0;
 }

@@ -540,7 +540,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             const uint32_t n_tokens = (uint32_t)src1->ne[1];
             if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
                 src1->ne[0] != (int64_t)llm_tz_act_group_channels ||
-                n_tokens == 0 || n_tokens > llm_tz_act_group_max_tokens ||
+                n_tokens == 0 ||
                 src1->nb[0] != (int64_t)sizeof(float) ||
                 src1->nb[1] != (int64_t)llm_tz_act_group_channels * (int64_t)sizeof(float)) {
                 fprintf(stderr, "LLM-TZ: bad activation group permutation tensor layout name=%s type=%d ne=%lld,%lld nb=%zu,%zu channels=%u group_size=%u max_tokens=%u\n",

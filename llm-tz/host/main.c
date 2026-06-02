@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -817,6 +819,173 @@ static int path_join(char *out, size_t out_size, const char *dir, const char *fi
     return n > 0 && (size_t)n < out_size ? 0 : -1;
 }
 
+static int path_dirname(char *out, size_t out_size, const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    size_t len;
+
+    if (!slash) {
+        return snprintf(out, out_size, ".") > 0 ? 0 : -1;
+    }
+    if (slash == path) {
+        return snprintf(out, out_size, "/") > 0 ? 0 : -1;
+    }
+    len = (size_t)(slash - path);
+    if (len + 1 > out_size) {
+        return -1;
+    }
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return 0;
+}
+
+static int path_resolve_ref(char *out, size_t out_size, const char *base_dir, const char *ref)
+{
+    if (ref[0] == '/') {
+        int n = snprintf(out, out_size, "%s", ref);
+        return n > 0 && (size_t)n < out_size ? 0 : -1;
+    }
+    return path_join(out, out_size, base_dir, ref);
+}
+
+static int path_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+static int shell_quote(char *out, size_t out_size, const char *s)
+{
+    size_t n = 0;
+
+    if (n + 1 >= out_size) {
+        return -1;
+    }
+    out[n++] = '\'';
+    while (*s) {
+        if (*s == '\'') {
+            const char *q = "'\\''";
+            while (*q) {
+                if (n + 1 >= out_size) {
+                    return -1;
+                }
+                out[n++] = *q++;
+            }
+        } else {
+            if (n + 1 >= out_size) {
+                return -1;
+            }
+            out[n++] = *s;
+        }
+        s++;
+    }
+    if (n + 1 >= out_size) {
+        return -1;
+    }
+    out[n++] = '\'';
+    out[n] = '\0';
+    return 0;
+}
+
+static int verify_file_sha256(const char *path, const char *expected_hex)
+{
+    char quoted[768];
+    char cmd[900];
+    char got[LLM_TZ_SHA256_SIZE * 2 + 1];
+    FILE *p;
+
+    if (strlen(expected_hex) != LLM_TZ_SHA256_SIZE * 2) {
+        fprintf(stderr, "bad SHA256 length for %s\n", path);
+        return -1;
+    }
+    if (shell_quote(quoted, sizeof(quoted), path) != 0 ||
+        snprintf(cmd, sizeof(cmd), "sha256sum -- %s", quoted) >= (int)sizeof(cmd)) {
+        fprintf(stderr, "failed to build sha256sum command for %s\n", path);
+        return -1;
+    }
+    p = popen(cmd, "r");
+    if (!p) {
+        perror("sha256sum");
+        return -1;
+    }
+    if (fscanf(p, "%64s", got) != 1) {
+        pclose(p);
+        fprintf(stderr, "failed to read sha256sum for %s\n", path);
+        return -1;
+    }
+    if (pclose(p) != 0) {
+        fprintf(stderr, "sha256sum failed for %s\n", path);
+        return -1;
+    }
+    if (strcmp(got, expected_hex) != 0) {
+        fprintf(stderr, "policy hash mismatch for %s\nexpected=%s\nactual  =%s\n",
+                path, expected_hex, got);
+        return -1;
+    }
+    return 0;
+}
+
+static int verify_policy_file_hash(const char *json, const char *policy_dir,
+                                   const char *path_key, const char *hash_key)
+{
+    char ref[512];
+    char path[512];
+    char expected[LLM_TZ_SHA256_SIZE * 2 + 1];
+
+    if (json_get_string(json, path_key, ref, sizeof(ref)) != 0 ||
+        json_get_string(json, hash_key, expected, sizeof(expected)) != 0 ||
+        path_resolve_ref(path, sizeof(path), policy_dir, ref) != 0) {
+        fprintf(stderr, "failed to parse policy hash entry: %s / %s\n", path_key, hash_key);
+        return -1;
+    }
+    return verify_file_sha256(path, expected);
+}
+
+static int parse_policy_binding_json(const char *json, struct llm_tz_policy_binding *binding)
+{
+    char public_model_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
+    char runtime_meta_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
+
+    memset(binding, 0, sizeof(*binding));
+    binding->version = 1;
+    if (json_get_string(json, "policy_id", binding->policy_id, sizeof(binding->policy_id)) != 0 ||
+        json_get_string(json, "public_model_sha256", public_model_sha, sizeof(public_model_sha)) != 0 ||
+        json_get_string(json, "runtime_meta_sha256", runtime_meta_sha, sizeof(runtime_meta_sha)) != 0 ||
+        parse_sha256_hex(public_model_sha, binding->public_model_sha256) != 0 ||
+        parse_sha256_hex(runtime_meta_sha, binding->runtime_meta_sha256) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int provision_policy_binding(const struct llm_tz_policy_binding *binding)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    int rc = -1;
+
+    if (open_session(&ctx, &sess) != 0) {
+        return -1;
+    }
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)binding;
+    op.params[0].tmpref.size = sizeof(*binding);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_POLICY_BINDING, &op) == 0) {
+        rc = 0;
+    }
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    return rc;
+}
+
+static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size);
+
 static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_size)
 {
     char manifest_path[512];
@@ -878,6 +1047,69 @@ static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_siz
     }
     if (n_blocks == 0) {
         fprintf(stderr, "no blocks found in bundle manifest: %s\n", manifest_path);
+        goto out;
+    }
+    rc = 0;
+
+out:
+    free(json);
+    return rc;
+}
+
+static int command_provision_policy(const char *policy_path, size_t chunk_size)
+{
+    char policy_dir[512];
+    char secret_ref[512];
+    char secret_dir[512];
+    char manifest_path[512];
+    char act_group_manifest_path[512];
+    struct llm_tz_policy_binding binding;
+    char *json;
+    int did_any = 0;
+    int rc = -1;
+
+    json = read_text_file(policy_path);
+    if (!json) {
+        return -1;
+    }
+    if (path_dirname(policy_dir, sizeof(policy_dir), policy_path) != 0 ||
+        json_get_string(json, "secret_dir", secret_ref, sizeof(secret_ref)) != 0 ||
+        path_resolve_ref(secret_dir, sizeof(secret_dir), policy_dir, secret_ref) != 0) {
+        fprintf(stderr, "failed to parse policy package paths: %s\n", policy_path);
+        goto out;
+    }
+
+    if (verify_policy_file_hash(json, policy_dir, "model", "public_model_sha256") != 0 ||
+        verify_policy_file_hash(json, policy_dir, "runtime_meta", "runtime_meta_sha256") != 0 ||
+        verify_policy_file_hash(json, policy_dir, "secret_manifest", "secret_manifest_sha256") != 0 ||
+        verify_policy_file_hash(json, policy_dir, "act_group_perm_manifest", "act_group_perm_manifest_sha256") != 0) {
+        goto out;
+    }
+    if (parse_policy_binding_json(json, &binding) != 0 ||
+        provision_policy_binding(&binding) != 0) {
+        goto out;
+    }
+    printf("provisioned policy binding: %s\n", binding.policy_id);
+
+    if (path_join(manifest_path, sizeof(manifest_path), secret_dir, "manifest.json") != 0 ||
+        path_join(act_group_manifest_path, sizeof(act_group_manifest_path), secret_dir, "act_group_perm_manifest.json") != 0) {
+        goto out;
+    }
+
+    if (path_exists(manifest_path)) {
+        if (command_provision_ffn_bundle(secret_dir, chunk_size) != 0) {
+            goto out;
+        }
+        did_any = 1;
+    }
+    if (path_exists(act_group_manifest_path)) {
+        if (command_provision_act_group_perm_bundle(secret_dir, chunk_size) != 0) {
+            goto out;
+        }
+        did_any = 1;
+    }
+    if (!did_any) {
+        fprintf(stderr, "policy has no provisionable secret manifests under: %s\n", secret_dir);
         goto out;
     }
     rc = 0;
@@ -1211,9 +1443,8 @@ static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_
         if (meta.location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
             meta.channels != 2048 ||
             meta.group_size != 32 ||
-            meta.n_groups != 64 ||
-            meta.max_runtime_tokens != 64) {
-            fprintf(stderr, "v2.6 supports activation group permutation blocks<%u channels=2048 group_size=32 max_runtime_tokens=64 only\n",
+            meta.n_groups != 64) {
+            fprintf(stderr, "v2.8 supports activation group permutation blocks<%u channels=2048 group_size=32 only\n",
                     LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS);
             goto out;
         }
@@ -1432,6 +1663,7 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s provision-act-perm-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s act-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s provision-act-group-perm-bundle secrets_dir [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s provision-policy policy.json [chunk_size]\n", argv0);
     fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
     fprintf(stderr, "  %s protected-linear-info [block_index]\n", argv0);
@@ -1517,6 +1749,17 @@ int main(int argc, char **argv)
         }
         return command_act_group_perm_selftest((uint32_t)strtoul(argv[2], NULL, 10),
                                                (uint32_t)strtoul(argv[3], NULL, 10)) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "provision-policy") == 0) {
+        size_t chunk_size = DEFAULT_CHUNK_SIZE;
+        if (argc < 3 || argc > 4) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (argc == 4) {
+            chunk_size = (size_t)strtoul(argv[3], NULL, 10);
+        }
+        return command_provision_policy(argv[2], chunk_size) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "protected-linear-info") == 0) {
         uint32_t block_index = 0;

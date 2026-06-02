@@ -65,7 +65,7 @@ static bool llm_tz_block_env_matches(const char * env, int il) {
 static bool llm_tz_act_group_perm_enabled_for(llm_graph_type gtype, int il, int64_t n_tokens) {
     const char * blocks_env = getenv("LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS");
     const char * block_env = getenv("LLM_TZ_ACT_GROUP_PERMUTE_BLOCK");
-    if (gtype != LLM_GRAPH_TYPE_DECODER || n_tokens <= 0 || n_tokens > 64) {
+    if (gtype != LLM_GRAPH_TYPE_DECODER || n_tokens <= 0) {
         return false;
     }
 
