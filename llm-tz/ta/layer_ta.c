@@ -9,6 +9,12 @@
 #include "include/layer_ta.h"
 #include "policy_store.h"
 
+struct llm_tz_ta_session_ctx {
+    uint32_t policy_active;
+    struct llm_tz_policy_binding policy;
+    uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
+};
+
 TEE_Result TA_CreateEntryPoint(void)
 {
     return TEE_SUCCESS;
@@ -22,15 +28,51 @@ TEE_Result TA_OpenSessionEntryPoint(uint32_t param_types,
                                     TEE_Param params[4],
                                     void **sess_ctx)
 {
+    struct llm_tz_ta_session_ctx *ctx;
+
     (void)param_types;
     (void)params;
-    *sess_ctx = NULL;
+    ctx = TEE_Malloc(sizeof(*ctx), TEE_MALLOC_FILL_ZERO);
+    if (!ctx) {
+        return TEE_ERROR_OUT_OF_MEMORY;
+    }
+    *sess_ctx = ctx;
     return TEE_SUCCESS;
 }
 
 void TA_CloseSessionEntryPoint(void *sess_ctx)
 {
-    (void)sess_ctx;
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+
+    if (ctx) {
+        TEE_MemFill(ctx, 0, sizeof(*ctx));
+        TEE_Free(ctx);
+    }
+}
+
+static TEE_Result require_policy_session(void *sess_ctx)
+{
+    const struct llm_tz_ta_session_ctx *ctx = (const struct llm_tz_ta_session_ctx *)sess_ctx;
+
+    if (!ctx || ctx->policy_active != 1) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
+    return TEE_SUCCESS;
+}
+
+static int cmd_requires_policy_session(uint32_t cmd_id)
+{
+    switch (cmd_id) {
+    case LLM_TZ_CMD_MATMUL:
+    case LLM_TZ_CMD_RESTORE_SWIGLU:
+    case LLM_TZ_CMD_RESTORE_DOWN:
+    case LLM_TZ_CMD_ACT_INVERSE_CHANNELS:
+    case LLM_TZ_CMD_ACT_FORWARD_CHANNEL_PERM:
+    case LLM_TZ_CMD_ACT_FORWARD_GROUPS:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static TEE_Result cmd_provision_begin(uint32_t param_types, TEE_Param params[4])
@@ -379,12 +421,79 @@ static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param para
     return llm_tz_policy_store_verify((const struct llm_tz_policy_binding *)params[0].memref.buffer);
 }
 
+static TEE_Result cmd_open_policy_session(void *sess_ctx,
+                                          uint32_t param_types,
+                                          TEE_Param params[4])
+{
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+    const struct llm_tz_policy_binding *binding;
+    struct llm_tz_policy_session_info *info;
+    TEE_Result res;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (!ctx || param_types != expected ||
+        params[0].memref.size != sizeof(struct llm_tz_policy_binding) ||
+        params[1].memref.size < sizeof(struct llm_tz_policy_session_info)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (ctx->policy_active) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
+
+    binding = (const struct llm_tz_policy_binding *)params[0].memref.buffer;
+    res = llm_tz_policy_store_verify(binding);
+    if (res != TEE_SUCCESS) {
+        return res;
+    }
+
+    TEE_MemMove(&ctx->policy, binding, sizeof(ctx->policy));
+    TEE_GenerateRandom(ctx->nonce, sizeof(ctx->nonce));
+    ctx->policy_active = 1;
+
+    info = (struct llm_tz_policy_session_info *)params[1].memref.buffer;
+    TEE_MemFill(info, 0, sizeof(*info));
+    info->version = 1;
+    TEE_MemMove(info->nonce, ctx->nonce, sizeof(info->nonce));
+    TEE_MemMove(info->policy_id, ctx->policy.policy_id, sizeof(info->policy_id));
+    params[1].memref.size = sizeof(*info);
+    return TEE_SUCCESS;
+}
+
+static TEE_Result cmd_close_policy_session(void *sess_ctx,
+                                           uint32_t param_types,
+                                           TEE_Param params[4])
+{
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    (void)params;
+    if (!ctx || param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (!ctx->policy_active) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
+    TEE_MemFill(&ctx->policy, 0, sizeof(ctx->policy));
+    TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
+    ctx->policy_active = 0;
+    return TEE_SUCCESS;
+}
+
 TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                                       uint32_t cmd_id,
                                       uint32_t param_types,
                                       TEE_Param params[4])
 {
-    (void)sess_ctx;
+    if (cmd_requires_policy_session(cmd_id)) {
+        TEE_Result res = require_policy_session(sess_ctx);
+        if (res != TEE_SUCCESS) {
+            return res;
+        }
+    }
 
     switch (cmd_id) {
     case LLM_TZ_CMD_PROVISION_BEGIN:
@@ -441,6 +550,10 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_provision_policy_binding(param_types, params);
     case LLM_TZ_CMD_VERIFY_POLICY_BINDING:
         return cmd_verify_policy_binding(param_types, params);
+    case LLM_TZ_CMD_OPEN_POLICY_SESSION:
+        return cmd_open_policy_session(sess_ctx, param_types, params);
+    case LLM_TZ_CMD_CLOSE_POLICY_SESSION:
+        return cmd_close_policy_session(sess_ctx, param_types, params);
     default:
         return TEE_ERROR_NOT_SUPPORTED;
     }

@@ -32,6 +32,8 @@
 #define LLM_TZ_CMD_ACT_FORWARD_GROUPS               24
 #define LLM_TZ_CMD_PROVISION_POLICY_BINDING         25
 #define LLM_TZ_CMD_VERIFY_POLICY_BINDING            26
+#define LLM_TZ_CMD_OPEN_POLICY_SESSION              27
+#define LLM_TZ_CMD_CLOSE_POLICY_SESSION             28
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -40,6 +42,7 @@
 #define LLM_TZ_TENSOR_NAME_MAX 96
 #define LLM_TZ_POLICY_ID_MAX 128
 #define LLM_TZ_SHA256_SIZE 32
+#define LLM_TZ_POLICY_SESSION_NONCE_SIZE 16
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 32
 #define LLM_TZ_MAX_ACT_PERM_BLOCKS 32
@@ -163,6 +166,13 @@ struct llm_tz_policy_binding {
     char policy_id[LLM_TZ_POLICY_ID_MAX];
     uint8_t public_model_sha256[LLM_TZ_SHA256_SIZE];
     uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
+};
+
+struct llm_tz_policy_session_info {
+    uint32_t version;
+    uint32_t reserved;
+    uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
+    char policy_id[LLM_TZ_POLICY_ID_MAX];
 };
 
 #endif
