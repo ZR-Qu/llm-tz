@@ -11,8 +11,11 @@
 
 struct llm_tz_ta_session_ctx {
     uint32_t policy_active;
+    uint32_t challenge_pending;
+    uint32_t auth_failed;
     struct llm_tz_policy_binding policy;
     uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
+    uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
 };
 
 TEE_Result TA_CreateEntryPoint(void)
@@ -409,6 +412,18 @@ static TEE_Result cmd_provision_policy_binding(uint32_t param_types, TEE_Param p
     return llm_tz_policy_store_write((const struct llm_tz_policy_binding *)params[0].memref.buffer);
 }
 
+static TEE_Result cmd_provision_runner_auth_key(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_runner_auth_key)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_policy_store_write_runner_auth_key((const struct llm_tz_runner_auth_key *)params[0].memref.buffer);
+}
+
 static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -421,13 +436,83 @@ static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param para
     return llm_tz_policy_store_verify((const struct llm_tz_policy_binding *)params[0].memref.buffer);
 }
 
-static TEE_Result cmd_open_policy_session(void *sess_ctx,
-                                          uint32_t param_types,
-                                          TEE_Param params[4])
+static void build_policy_auth_message(struct llm_tz_policy_auth_message *msg,
+                                      const struct llm_tz_policy_binding *binding,
+                                      const uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE],
+                                      const uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE])
+{
+    static const uint8_t domain[LLM_TZ_RUNNER_AUTH_DOMAIN_SIZE] = {
+        'L', 'L', 'M', '-', 'T', 'Z', '-', 'A',
+        'U', 'T', 'H', '-', 'v', '1', 0, 0
+    };
+    static const uint8_t ta_uuid[16] = {
+        0x8a, 0xaa, 0xf2, 0x00, 0x24, 0x50, 0x4d, 0x0e,
+        0x8f, 0x0b, 0x2b, 0x55, 0x56, 0x6d, 0x11, 0x01
+    };
+
+    TEE_MemFill(msg, 0, sizeof(*msg));
+    TEE_MemMove(msg->domain, domain, sizeof(msg->domain));
+    TEE_MemMove(msg->ta_uuid, ta_uuid, sizeof(msg->ta_uuid));
+    msg->version = LLM_TZ_RUNNER_AUTH_VERSION;
+    msg->key_id = LLM_TZ_RUNNER_AUTH_KEY_ID;
+    TEE_MemMove(msg->policy_id, binding->policy_id, sizeof(msg->policy_id));
+    TEE_MemMove(msg->public_model_sha256, binding->public_model_sha256, sizeof(msg->public_model_sha256));
+    TEE_MemMove(msg->runtime_meta_sha256, binding->runtime_meta_sha256, sizeof(msg->runtime_meta_sha256));
+    TEE_MemMove(msg->session_instance_id, session_instance_id, sizeof(msg->session_instance_id));
+    TEE_MemMove(msg->nonce, nonce, sizeof(msg->nonce));
+}
+
+static TEE_Result compare_policy_auth_mac(const struct llm_tz_runner_auth_key *auth_key,
+                                          const struct llm_tz_policy_auth_message *msg,
+                                          const uint8_t mac[LLM_TZ_RUNNER_AUTH_MAC_SIZE])
+{
+    TEE_OperationHandle op = TEE_HANDLE_NULL;
+    TEE_ObjectHandle key = TEE_HANDLE_NULL;
+    TEE_Attribute attr;
+    TEE_Result res;
+
+    res = TEE_AllocateOperation(&op, TEE_ALG_HMAC_SHA256, TEE_MODE_MAC,
+                                LLM_TZ_RUNNER_AUTH_KEY_SIZE * 8);
+    if (res != TEE_SUCCESS) {
+        goto out;
+    }
+    res = TEE_AllocateTransientObject(TEE_TYPE_HMAC_SHA256,
+                                      LLM_TZ_RUNNER_AUTH_KEY_SIZE * 8,
+                                      &key);
+    if (res != TEE_SUCCESS) {
+        goto out;
+    }
+    TEE_InitRefAttribute(&attr, TEE_ATTR_SECRET_VALUE,
+                         (void *)auth_key->key, sizeof(auth_key->key));
+    res = TEE_PopulateTransientObject(key, &attr, 1);
+    if (res != TEE_SUCCESS) {
+        goto out;
+    }
+    res = TEE_SetOperationKey(op, key);
+    if (res != TEE_SUCCESS) {
+        goto out;
+    }
+    TEE_MACInit(op, NULL, 0);
+    res = TEE_MACCompareFinal(op, (void *)msg, sizeof(*msg),
+                              (void *)mac, LLM_TZ_RUNNER_AUTH_MAC_SIZE);
+
+out:
+    if (op != TEE_HANDLE_NULL) {
+        TEE_FreeOperation(op);
+    }
+    if (key != TEE_HANDLE_NULL) {
+        TEE_FreeTransientObject(key);
+    }
+    return res;
+}
+
+static TEE_Result cmd_open_policy_session_begin(void *sess_ctx,
+                                                uint32_t param_types,
+                                                TEE_Param params[4])
 {
     struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
     const struct llm_tz_policy_binding *binding;
-    struct llm_tz_policy_session_info *info;
+    struct llm_tz_policy_session_challenge *challenge;
     TEE_Result res;
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
                                              TEE_PARAM_TYPE_MEMREF_OUTPUT,
@@ -435,10 +520,10 @@ static TEE_Result cmd_open_policy_session(void *sess_ctx,
                                              TEE_PARAM_TYPE_NONE);
     if (!ctx || param_types != expected ||
         params[0].memref.size != sizeof(struct llm_tz_policy_binding) ||
-        params[1].memref.size < sizeof(struct llm_tz_policy_session_info)) {
+        params[1].memref.size < sizeof(struct llm_tz_policy_session_challenge)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-    if (ctx->policy_active) {
+    if (ctx->policy_active || ctx->challenge_pending || ctx->auth_failed) {
         return LLM_TZ_ERR_BAD_STATE;
     }
 
@@ -450,15 +535,76 @@ static TEE_Result cmd_open_policy_session(void *sess_ctx,
 
     TEE_MemMove(&ctx->policy, binding, sizeof(ctx->policy));
     TEE_GenerateRandom(ctx->nonce, sizeof(ctx->nonce));
-    ctx->policy_active = 1;
+    TEE_GenerateRandom(ctx->session_instance_id, sizeof(ctx->session_instance_id));
+    ctx->policy_active = 0;
+    ctx->challenge_pending = 1;
 
-    info = (struct llm_tz_policy_session_info *)params[1].memref.buffer;
-    TEE_MemFill(info, 0, sizeof(*info));
-    info->version = 1;
-    TEE_MemMove(info->nonce, ctx->nonce, sizeof(info->nonce));
-    TEE_MemMove(info->policy_id, ctx->policy.policy_id, sizeof(info->policy_id));
-    params[1].memref.size = sizeof(*info);
+    challenge = (struct llm_tz_policy_session_challenge *)params[1].memref.buffer;
+    TEE_MemFill(challenge, 0, sizeof(*challenge));
+    challenge->version = LLM_TZ_RUNNER_AUTH_VERSION;
+    challenge->key_id = LLM_TZ_RUNNER_AUTH_KEY_ID;
+    TEE_MemMove(challenge->nonce, ctx->nonce, sizeof(challenge->nonce));
+    TEE_MemMove(challenge->session_instance_id, ctx->session_instance_id,
+                sizeof(challenge->session_instance_id));
+    TEE_MemMove(challenge->policy_id, ctx->policy.policy_id, sizeof(challenge->policy_id));
+    params[1].memref.size = sizeof(*challenge);
     return TEE_SUCCESS;
+}
+
+static TEE_Result cmd_open_policy_session_finish(void *sess_ctx,
+                                                 uint32_t param_types,
+                                                 TEE_Param params[4])
+{
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+    const struct llm_tz_policy_session_finish *finish;
+    struct llm_tz_runner_auth_key auth_key;
+    struct llm_tz_policy_auth_message msg;
+    TEE_Result res;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (!ctx || param_types != expected ||
+        params[0].memref.size != sizeof(struct llm_tz_policy_session_finish)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (!ctx->challenge_pending || ctx->policy_active) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
+
+    finish = (const struct llm_tz_policy_session_finish *)params[0].memref.buffer;
+    if (finish->version != LLM_TZ_RUNNER_AUTH_VERSION ||
+        finish->key_id != LLM_TZ_RUNNER_AUTH_KEY_ID) {
+        res = LLM_TZ_ERR_BAD_FORMAT;
+        goto fail;
+    }
+
+    res = llm_tz_policy_store_read_runner_auth_key(&auth_key);
+    if (res != TEE_SUCCESS) {
+        goto fail;
+    }
+    build_policy_auth_message(&msg, &ctx->policy, ctx->session_instance_id, ctx->nonce);
+    res = compare_policy_auth_mac(&auth_key, &msg, finish->mac);
+    TEE_MemFill(&auth_key, 0, sizeof(auth_key));
+    TEE_MemFill(&msg, 0, sizeof(msg));
+    if (res != TEE_SUCCESS) {
+        goto fail;
+    }
+
+    ctx->challenge_pending = 0;
+    TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
+    ctx->policy_active = 1;
+    ctx->auth_failed = 0;
+    return TEE_SUCCESS;
+
+fail:
+    TEE_MemFill(&ctx->policy, 0, sizeof(ctx->policy));
+    TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
+    TEE_MemFill(ctx->session_instance_id, 0, sizeof(ctx->session_instance_id));
+    ctx->challenge_pending = 0;
+    ctx->policy_active = 0;
+    ctx->auth_failed = 1;
+    return res;
 }
 
 static TEE_Result cmd_close_policy_session(void *sess_ctx,
@@ -479,7 +625,10 @@ static TEE_Result cmd_close_policy_session(void *sess_ctx,
     }
     TEE_MemFill(&ctx->policy, 0, sizeof(ctx->policy));
     TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
+    TEE_MemFill(ctx->session_instance_id, 0, sizeof(ctx->session_instance_id));
+    ctx->challenge_pending = 0;
     ctx->policy_active = 0;
+    ctx->auth_failed = 0;
     return TEE_SUCCESS;
 }
 
@@ -548,10 +697,14 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_act_forward_groups(param_types, params);
     case LLM_TZ_CMD_PROVISION_POLICY_BINDING:
         return cmd_provision_policy_binding(param_types, params);
+    case LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY:
+        return cmd_provision_runner_auth_key(param_types, params);
     case LLM_TZ_CMD_VERIFY_POLICY_BINDING:
         return cmd_verify_policy_binding(param_types, params);
-    case LLM_TZ_CMD_OPEN_POLICY_SESSION:
-        return cmd_open_policy_session(sess_ctx, param_types, params);
+    case LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN:
+        return cmd_open_policy_session_begin(sess_ctx, param_types, params);
+    case LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH:
+        return cmd_open_policy_session_finish(sess_ctx, param_types, params);
     case LLM_TZ_CMD_CLOSE_POLICY_SESSION:
         return cmd_close_policy_session(sess_ctx, param_types, params);
     default:

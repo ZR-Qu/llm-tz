@@ -11,6 +11,9 @@ endif
 
 CFLAGS += -Wall -Wextra -std=c11
 CFLAGS += -I../ta/include
+CFLAGS += -I../common
+CFLAGS += -I../../examples/gguf-hash/deps
+CFLAGS += -I../../examples/gguf-hash/deps/sha256
 ifneq ($(TEEC_INCLUDE_DIR),)
 CFLAGS += -I$(TEEC_INCLUDE_DIR)
 endif
@@ -26,11 +29,17 @@ BINARY = llm_tz_host
 
 all: $(BINARY)
 
-$(BINARY): main.o
+$(BINARY): main.o hmac_sha256.o sha256.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 main.o: main.c ../ta/include/layer_common.h ../ta/include/ta_uuid.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
+hmac_sha256.o: ../common/hmac_sha256.c ../common/hmac_sha256.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+sha256.o: ../../examples/gguf-hash/deps/sha256/sha256.c ../../examples/gguf-hash/deps/sha256/sha256.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
 clean:
-	rm -f main.o $(BINARY)
+	rm -f main.o hmac_sha256.o sha256.o $(BINARY)

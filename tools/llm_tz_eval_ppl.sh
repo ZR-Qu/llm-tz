@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_eval_ppl.sh --policy policy.json --original-model model.gguf --work-dir DIR [--ctx-size N] [--timeout SEC]
+Usage: tools/llm_tz_eval_ppl.sh (--policy-id ID|--policy policy.json) --original-model model.gguf --work-dir DIR [--ctx-size N] [--timeout SEC]
 
 Runs three checks:
   1. original baseline PPL
@@ -19,18 +19,30 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 EVAL_TOOL="$REPO_ROOT/tools/gguf_split/eval_existing_ffn_ppl.py"
 TEEC_LIB_DIR="${TEEC_LIB_DIR:-/home/radxa/file/darknetz-work/sdk_bundle/teec_export_usr/lib}"
+PREFIX=/opt/llm-tz
 
 POLICY=
+POLICY_ID=
 ORIGINAL_MODEL=
 WORK_DIR=
 CTX_SIZE=64
 TIMEOUT=900
+LLAMA_PERPLEXITY=
+TEE_RUNNER_USER=
 EXTRA_ARGS=()
 
 while (($#)); do
   case "$1" in
     --policy)
       POLICY="${2:?missing --policy value}"
+      shift 2
+      ;;
+    --policy-id)
+      POLICY_ID="${2:?missing --policy-id value}"
+      shift 2
+      ;;
+    --prefix)
+      PREFIX="${2:?missing --prefix value}"
       shift 2
       ;;
     --original-model|--model)
@@ -65,10 +77,30 @@ while (($#)); do
   esac
 done
 
-if [[ -z "$POLICY" || -z "$ORIGINAL_MODEL" || -z "$WORK_DIR" ]]; then
+if [[ -z "$ORIGINAL_MODEL" || -z "$WORK_DIR" ]]; then
   usage >&2
   exit 2
 fi
+if [[ -n "$POLICY_ID" ]]; then
+  if [[ ! "$POLICY_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "invalid policy id: $POLICY_ID" >&2
+    exit 2
+  fi
+  POLICY="$PREFIX/policies/$POLICY_ID/policy.json"
+  TEEC_LIB_DIR="$PREFIX/lib"
+  LLAMA_PERPLEXITY="$PREFIX/bin/llama-perplexity"
+  TEE_RUNNER_USER=llmtz-runner
+fi
+if [[ -z "$POLICY" ]]; then
+  usage >&2
+  exit 2
+fi
+if [[ -z "$LLAMA_PERPLEXITY" ]]; then
+  LLAMA_PERPLEXITY="$REPO_ROOT/build-llmtz/bin/llama-perplexity"
+fi
+EVAL_FILE="/tmp/llm-tz-ppl/${POLICY_ID:-manual}/eval_long.txt"
+mkdir -p "$(dirname "$EVAL_FILE")"
+chmod 0755 /tmp/llm-tz-ppl "$(dirname "$EVAL_FILE")"
 
 validate_runtime_hashes() {
   python3 - "$POLICY" <<'PY'
@@ -165,8 +197,10 @@ python3 "$EVAL_TOOL" "$ORIGINAL_MODEL" \
   --public-model "$ORIGINAL_MODEL" \
   --runtime-meta "$RUNTIME_META" \
   --work-dir "$WORK_DIR/baseline" \
+  --eval-file "$EVAL_FILE" \
   --ctx-size "$CTX_SIZE" \
   --timeout "$TIMEOUT" \
+  --llama-perplexity "$LLAMA_PERPLEXITY" \
   --skip-public-only \
   --skip-tee \
   "${EXTRA_ARGS[@]}"
@@ -183,8 +217,10 @@ python3 "$EVAL_TOOL" "$ORIGINAL_MODEL" \
   --public-model "$PUBLIC_MODEL" \
   --runtime-meta "$RUNTIME_META" \
   --work-dir "$WORK_DIR/public_only" \
+  --eval-file "$EVAL_FILE" \
   --ctx-size "$CTX_SIZE" \
   --timeout "$TIMEOUT" \
+  --llama-perplexity "$LLAMA_PERPLEXITY" \
   --skip-original \
   --skip-tee \
   "${EXTRA_ARGS[@]}"
@@ -197,12 +233,19 @@ unset LLM_TZ_ACT_PERMUTE_BLOCK
 unset LLM_TZ_DISABLE_ACT_INVERSE
 unset LLM_TZ_ACT_DEBUG
 unset LLM_TZ_ACT_GROUP_DEBUG
+TEE_RUNNER_ARGS=()
+if [[ -n "$TEE_RUNNER_USER" ]]; then
+  TEE_RUNNER_ARGS+=(--tee-runner-user "$TEE_RUNNER_USER")
+fi
 python3 "$EVAL_TOOL" "$ORIGINAL_MODEL" \
   --public-model "$PUBLIC_MODEL" \
   --runtime-meta "$RUNTIME_META" \
   --work-dir "$WORK_DIR/restore" \
+  --eval-file "$EVAL_FILE" \
   --ctx-size "$CTX_SIZE" \
   --timeout "$TIMEOUT" \
+  --llama-perplexity "$LLAMA_PERPLEXITY" \
   --skip-original \
   --skip-public-only \
+  "${TEE_RUNNER_ARGS[@]}" \
   "${EXTRA_ARGS[@]}"
