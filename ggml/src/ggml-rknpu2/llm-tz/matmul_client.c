@@ -451,6 +451,16 @@ fail:
 static void close_session(void)
 {
     if (g_state == 1) {
+        TEEC_Operation op;
+        TEEC_Result res;
+        uint32_t origin = 0;
+
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_CLOSE_POLICY_SESSION, &op, &origin);
+        if (res != TEEC_SUCCESS) {
+            fprintf(stderr, "LLM-TZ: policy session close failed: 0x%x origin=0x%x\n", res, origin);
+        }
         TEEC_CloseSession(&g_sess);
         TEEC_FinalizeContext(&g_ctx);
         g_state = -1;
@@ -474,6 +484,7 @@ int llm_tz_client_init(void)
     struct llm_tz_layer_meta ta_meta;
     struct llm_tz_ffn_meta ta_ffn_meta;
     struct llm_tz_act_group_perm_meta ta_group_perm_meta;
+    struct llm_tz_policy_session_info policy_session_info;
     uint64_t version = 0;
     char *json = NULL;
 
@@ -548,13 +559,25 @@ int llm_tz_client_init(void)
     }
 
     if (g_have_policy_binding) {
+        memset(&policy_session_info, 0, sizeof(policy_session_info));
         memset(&op, 0, sizeof(op));
-        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
+                                         TEEC_NONE, TEEC_NONE);
         op.params[0].tmpref.buffer = &g_policy_binding;
         op.params[0].tmpref.size = sizeof(g_policy_binding);
-        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_VERIFY_POLICY_BINDING, &op, &origin);
+        op.params[1].tmpref.buffer = &policy_session_info;
+        op.params[1].tmpref.size = sizeof(policy_session_info);
+        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_OPEN_POLICY_SESSION, &op, &origin);
         if (res != TEEC_SUCCESS) {
-            fprintf(stderr, "LLM-TZ: policy binding verification failed: 0x%x origin=0x%x\n", res, origin);
+            fprintf(stderr, "LLM-TZ: policy session open failed: 0x%x origin=0x%x\n", res, origin);
+            TEEC_CloseSession(&g_sess);
+            TEEC_FinalizeContext(&g_ctx);
+            g_state = -1;
+            return -1;
+        }
+        if (policy_session_info.version != 1 ||
+            strcmp(policy_session_info.policy_id, g_policy_binding.policy_id) != 0) {
+            fprintf(stderr, "LLM-TZ: policy session info does not match requested policy\n");
             TEEC_CloseSession(&g_sess);
             TEEC_FinalizeContext(&g_ctx);
             g_state = -1;

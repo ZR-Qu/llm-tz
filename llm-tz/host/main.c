@@ -1119,6 +1119,139 @@ out:
     return rc;
 }
 
+static int open_policy_session(TEEC_Session *sess,
+                               const struct llm_tz_policy_binding *binding,
+                               struct llm_tz_policy_session_info *info)
+{
+    TEEC_Operation op;
+
+    memset(info, 0, sizeof(*info));
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)binding;
+    op.params[0].tmpref.size = sizeof(*binding);
+    op.params[1].tmpref.buffer = info;
+    op.params[1].tmpref.size = sizeof(*info);
+    return invoke_simple(sess, LLM_TZ_CMD_OPEN_POLICY_SESSION, &op);
+}
+
+static int close_policy_session(TEEC_Session *sess)
+{
+    TEEC_Operation op;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    return invoke_simple(sess, LLM_TZ_CMD_CLOSE_POLICY_SESSION, &op);
+}
+
+static int open_policy_session_from_env(TEEC_Session *sess)
+{
+    const char *policy_path = getenv("LLM_TZ_POLICY");
+    struct llm_tz_policy_binding binding;
+    struct llm_tz_policy_session_info info;
+    char *json;
+    int rc;
+
+    if (!policy_path || policy_path[0] == '\0') {
+        fprintf(stderr, "LLM_TZ_POLICY is required for policy-session protected selftest\n");
+        return -1;
+    }
+    json = read_text_file(policy_path);
+    if (!json) {
+        return -1;
+    }
+    rc = parse_policy_binding_json(json, &binding);
+    free(json);
+    if (rc != 0) {
+        fprintf(stderr, "failed to parse policy binding JSON: %s\n", policy_path);
+        return -1;
+    }
+    return open_policy_session(sess, &binding, &info);
+}
+
+static int expect_command_result(TEEC_Session *sess, uint32_t cmd,
+                                 TEEC_Operation *op, TEEC_Result expected)
+{
+    uint32_t origin = 0;
+    TEEC_Result res = TEEC_InvokeCommand(sess, cmd, op, &origin);
+
+    if (res != expected) {
+        fprintf(stderr, "TEEC_InvokeCommand cmd=%u expected 0x%x, got 0x%x origin=0x%x\n",
+                cmd, expected, res, origin);
+        return -1;
+    }
+    return 0;
+}
+
+static int command_policy_session_selftest(const char *policy_path)
+{
+    char policy_dir[512];
+    struct llm_tz_policy_binding binding;
+    struct llm_tz_policy_binding tampered;
+    struct llm_tz_policy_session_info info;
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    char *json;
+    int rc = -1;
+
+    json = read_text_file(policy_path);
+    if (!json) {
+        return -1;
+    }
+    if (path_dirname(policy_dir, sizeof(policy_dir), policy_path) != 0 ||
+        verify_policy_file_hash(json, policy_dir, "model", "public_model_sha256") != 0 ||
+        verify_policy_file_hash(json, policy_dir, "runtime_meta", "runtime_meta_sha256") != 0 ||
+        parse_policy_binding_json(json, &binding) != 0) {
+        goto out_json;
+    }
+
+    if (open_session(&ctx, &sess) != 0) {
+        goto out_json;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    if (expect_command_result(&sess, LLM_TZ_CMD_MATMUL, &op, LLM_TZ_ERR_BAD_STATE) != 0) {
+        goto out_session;
+    }
+
+    if (open_policy_session(&sess, &binding, &info) != 0) {
+        goto out_session;
+    }
+    if (info.version != 1 || strcmp(info.policy_id, binding.policy_id) != 0) {
+        fprintf(stderr, "policy session info mismatch\n");
+        goto out_session;
+    }
+    if (close_policy_session(&sess) != 0) {
+        goto out_session;
+    }
+
+    tampered = binding;
+    tampered.runtime_meta_sha256[0] ^= 0x01;
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &tampered;
+    op.params[0].tmpref.size = sizeof(tampered);
+    op.params[1].tmpref.buffer = &info;
+    op.params[1].tmpref.size = sizeof(info);
+    if (expect_command_result(&sess, LLM_TZ_CMD_OPEN_POLICY_SESSION, &op, LLM_TZ_ERR_BAD_STATE) != 0) {
+        goto out_session;
+    }
+
+    printf("policy session selftest ok policy_id=%s\n", binding.policy_id);
+    rc = 0;
+
+out_session:
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+out_json:
+    free(json);
+    return rc;
+}
+
 static int provision_act_perm_meta(const struct llm_tz_act_perm_meta *meta,
                                    const char *bin_path,
                                    size_t chunk_size)
@@ -1252,6 +1385,7 @@ static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens)
     float *permuted = NULL;
     float *restored = NULL;
     const uint32_t channels = 2048;
+    int policy_open = 0;
     int rc = -1;
 
     if (n_tokens == 0 || n_tokens > 64) {
@@ -1268,6 +1402,10 @@ static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens)
     if (open_session(&ctx, &sess) != 0) {
         goto out_free;
     }
+    if (open_policy_session_from_env(&sess) != 0) {
+        goto out_session;
+    }
+    policy_open = 1;
 
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE);
@@ -1324,6 +1462,9 @@ static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens)
     rc = 0;
 
 out_session:
+    if (policy_open) {
+        close_policy_session(&sess);
+    }
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
 out_free:
@@ -1479,6 +1620,7 @@ static int command_act_group_perm_selftest(uint32_t block_index, uint32_t n_toke
     float *forward = NULL;
     const uint32_t channels = 2048;
     const uint32_t group_size = 32;
+    int policy_open = 0;
     int rc = -1;
 
     if (n_tokens == 0 || n_tokens > 64) {
@@ -1493,6 +1635,10 @@ static int command_act_group_perm_selftest(uint32_t block_index, uint32_t n_toke
     if (open_session(&ctx, &sess) != 0) {
         goto out_free;
     }
+    if (open_policy_session_from_env(&sess) != 0) {
+        goto out_session;
+    }
+    policy_open = 1;
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
         for (uint32_t c = 0; c < channels; ++c) {
@@ -1533,6 +1679,9 @@ static int command_act_group_perm_selftest(uint32_t block_index, uint32_t n_toke
     rc = 0;
 
 out_session:
+    if (policy_open) {
+        close_policy_session(&sess);
+    }
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
 out_free:
@@ -1609,6 +1758,7 @@ static int command_matmul_test(const char *meta_path)
     TEEC_Operation op;
     float *input;
     float *output;
+    int policy_open = 0;
     int rc = -1;
 
     if (load_meta(meta_path, &meta) != 0) {
@@ -1628,6 +1778,10 @@ static int command_matmul_test(const char *meta_path)
     if (open_session(&ctx, &sess) != 0) {
         goto out_free;
     }
+    if (open_policy_session_from_env(&sess) != 0) {
+        goto out_session;
+    }
+    policy_open = 1;
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
                                      TEEC_MEMREF_TEMP_OUTPUT,
@@ -1644,6 +1798,10 @@ static int command_matmul_test(const char *meta_path)
             printf("out[%u]=%.8f\n", i, output[i]);
         }
         rc = 0;
+    }
+out_session:
+    if (policy_open) {
+        close_policy_session(&sess);
     }
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
@@ -1664,6 +1822,7 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s act-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s provision-act-group-perm-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-policy policy.json [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s policy-session-selftest policy.json\n", argv0);
     fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
     fprintf(stderr, "  %s protected-linear-info [block_index]\n", argv0);
@@ -1760,6 +1919,13 @@ int main(int argc, char **argv)
             chunk_size = (size_t)strtoul(argv[3], NULL, 10);
         }
         return command_provision_policy(argv[2], chunk_size) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "policy-session-selftest") == 0) {
+        if (argc != 3) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_policy_session_selftest(argv[2]) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "protected-linear-info") == 0) {
         uint32_t block_index = 0;
