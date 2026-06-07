@@ -126,6 +126,11 @@ def write_policy_json(args, policy_path, merged_meta, pl_meta, act_meta):
             "uuid": LLM_TZ_TA_UUID,
             "command_version": LLM_TZ_POLICY_COMMAND_VERSION,
         },
+        "runner_auth": {
+            "scheme": "hmac-sha256",
+            "key_id": 1,
+            "credential": "device-local",
+        },
     }
     write_json(policy_path, policy)
 

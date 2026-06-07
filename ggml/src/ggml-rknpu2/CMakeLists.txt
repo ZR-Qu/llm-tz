@@ -14,6 +14,8 @@ ggml_add_backend_library(ggml-rknpu2
 if(GGML_RKNPU2_LLM_TZ)
     target_sources(ggml-rknpu2 PRIVATE
         llm-tz/matmul_client.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../llm-tz/common/hmac_sha256.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../examples/gguf-hash/deps/sha256/sha256.c
     )
     target_compile_definitions(ggml-rknpu2 PRIVATE GGML_RKNPU2_LLM_TZ=1)
 
@@ -46,6 +48,9 @@ if(GGML_RKNPU2_LLM_TZ)
     target_include_directories(ggml-rknpu2 PRIVATE
         ${TEEC_INCLUDE_PATH}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../../llm-tz/ta/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../llm-tz/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../examples/gguf-hash/deps
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../examples/gguf-hash/deps/sha256
     )
     target_link_libraries(ggml-rknpu2 PRIVATE ${TEEC_LIBRARY})
 endif()

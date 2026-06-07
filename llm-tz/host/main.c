@@ -8,9 +8,11 @@
 
 #include <tee_client_api.h>
 
+#include "../common/hmac_sha256.h"
 #include "../ta/include/layer_common.h"
 
 #define DEFAULT_CHUNK_SIZE (64 * 1024)
+#define LLM_TZ_RUNNER_AUTH_KEY_PATH "/etc/llm-tz/credentials/runner_auth.key"
 
 static char *read_text_file(const char *path)
 {
@@ -962,6 +964,66 @@ static int parse_policy_binding_json(const char *json, struct llm_tz_policy_bind
     return 0;
 }
 
+static int read_runner_auth_key_file(struct llm_tz_runner_auth_key *auth_key)
+{
+    FILE *f = fopen(LLM_TZ_RUNNER_AUTH_KEY_PATH, "rb");
+
+    if (!f) {
+        perror(LLM_TZ_RUNNER_AUTH_KEY_PATH);
+        return -1;
+    }
+    memset(auth_key, 0, sizeof(*auth_key));
+    auth_key->version = LLM_TZ_RUNNER_AUTH_VERSION;
+    auth_key->key_id = LLM_TZ_RUNNER_AUTH_KEY_ID;
+    if (fread(auth_key->key, 1, sizeof(auth_key->key), f) != sizeof(auth_key->key)) {
+        fclose(f);
+        fprintf(stderr, "failed to read 32-byte runner auth key: %s\n", LLM_TZ_RUNNER_AUTH_KEY_PATH);
+        return -1;
+    }
+    fclose(f);
+    return 0;
+}
+
+static void build_policy_auth_message(struct llm_tz_policy_auth_message *msg,
+                                      const struct llm_tz_policy_binding *binding,
+                                      const struct llm_tz_policy_session_challenge *challenge)
+{
+    static const uint8_t domain[LLM_TZ_RUNNER_AUTH_DOMAIN_SIZE] = {
+        'L', 'L', 'M', '-', 'T', 'Z', '-', 'A',
+        'U', 'T', 'H', '-', 'v', '1', 0, 0
+    };
+    static const uint8_t ta_uuid[16] = {
+        0x8a, 0xaa, 0xf2, 0x00, 0x24, 0x50, 0x4d, 0x0e,
+        0x8f, 0x0b, 0x2b, 0x55, 0x56, 0x6d, 0x11, 0x01
+    };
+
+    memset(msg, 0, sizeof(*msg));
+    memcpy(msg->domain, domain, sizeof(msg->domain));
+    memcpy(msg->ta_uuid, ta_uuid, sizeof(msg->ta_uuid));
+    msg->version = LLM_TZ_RUNNER_AUTH_VERSION;
+    msg->key_id = LLM_TZ_RUNNER_AUTH_KEY_ID;
+    memcpy(msg->policy_id, binding->policy_id, sizeof(msg->policy_id));
+    memcpy(msg->public_model_sha256, binding->public_model_sha256, sizeof(msg->public_model_sha256));
+    memcpy(msg->runtime_meta_sha256, binding->runtime_meta_sha256, sizeof(msg->runtime_meta_sha256));
+    memcpy(msg->session_instance_id, challenge->session_instance_id, sizeof(msg->session_instance_id));
+    memcpy(msg->nonce, challenge->nonce, sizeof(msg->nonce));
+}
+
+static int compute_policy_auth_mac(const struct llm_tz_runner_auth_key *auth_key,
+                                   const struct llm_tz_policy_binding *binding,
+                                   const struct llm_tz_policy_session_challenge *challenge,
+                                   uint8_t mac[LLM_TZ_RUNNER_AUTH_MAC_SIZE])
+{
+    struct llm_tz_policy_auth_message msg;
+    int rc;
+
+    build_policy_auth_message(&msg, binding, challenge);
+    rc = llm_tz_hmac_sha256(auth_key->key, sizeof(auth_key->key),
+                            (const uint8_t *)&msg, sizeof(msg), mac);
+    memset(&msg, 0, sizeof(msg));
+    return rc;
+}
+
 static int provision_policy_binding(const struct llm_tz_policy_binding *binding)
 {
     TEEC_Context ctx;
@@ -977,6 +1039,28 @@ static int provision_policy_binding(const struct llm_tz_policy_binding *binding)
     op.params[0].tmpref.buffer = (void *)binding;
     op.params[0].tmpref.size = sizeof(*binding);
     if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_POLICY_BINDING, &op) == 0) {
+        rc = 0;
+    }
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    return rc;
+}
+
+static int provision_runner_auth_key(const struct llm_tz_runner_auth_key *auth_key)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    int rc = -1;
+
+    if (open_session(&ctx, &sess) != 0) {
+        return -1;
+    }
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)auth_key;
+    op.params[0].tmpref.size = sizeof(*auth_key);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY, &op) == 0) {
         rc = 0;
     }
     TEEC_CloseSession(&sess);
@@ -1064,6 +1148,7 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
     char manifest_path[512];
     char act_group_manifest_path[512];
     struct llm_tz_policy_binding binding;
+    struct llm_tz_runner_auth_key auth_key;
     char *json;
     int did_any = 0;
     int rc = -1;
@@ -1086,10 +1171,14 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
         goto out;
     }
     if (parse_policy_binding_json(json, &binding) != 0 ||
-        provision_policy_binding(&binding) != 0) {
+        read_runner_auth_key_file(&auth_key) != 0 ||
+        provision_policy_binding(&binding) != 0 ||
+        provision_runner_auth_key(&auth_key) != 0) {
         goto out;
     }
     printf("provisioned policy binding: %s\n", binding.policy_id);
+    printf("provisioned runner auth key: key_id=%u\n", auth_key.key_id);
+    memset(&auth_key, 0, sizeof(auth_key));
 
     if (path_join(manifest_path, sizeof(manifest_path), secret_dir, "manifest.json") != 0 ||
         path_join(act_group_manifest_path, sizeof(act_group_manifest_path), secret_dir, "act_group_perm_manifest.json") != 0) {
@@ -1119,21 +1208,68 @@ out:
     return rc;
 }
 
-static int open_policy_session(TEEC_Session *sess,
-                               const struct llm_tz_policy_binding *binding,
-                               struct llm_tz_policy_session_info *info)
+static int open_policy_session_begin(TEEC_Session *sess,
+                                     const struct llm_tz_policy_binding *binding,
+                                     struct llm_tz_policy_session_challenge *challenge)
 {
     TEEC_Operation op;
 
-    memset(info, 0, sizeof(*info));
+    memset(challenge, 0, sizeof(*challenge));
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
                                      TEEC_NONE, TEEC_NONE);
     op.params[0].tmpref.buffer = (void *)binding;
     op.params[0].tmpref.size = sizeof(*binding);
-    op.params[1].tmpref.buffer = info;
-    op.params[1].tmpref.size = sizeof(*info);
-    return invoke_simple(sess, LLM_TZ_CMD_OPEN_POLICY_SESSION, &op);
+    op.params[1].tmpref.buffer = challenge;
+    op.params[1].tmpref.size = sizeof(*challenge);
+    return invoke_simple(sess, LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN, &op);
+}
+
+static int open_policy_session_finish(TEEC_Session *sess,
+                                      const struct llm_tz_policy_session_finish *finish)
+{
+    TEEC_Operation op;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)finish;
+    op.params[0].tmpref.size = sizeof(*finish);
+    return invoke_simple(sess, LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH, &op);
+}
+
+static int open_policy_session(TEEC_Session *sess,
+                               const struct llm_tz_policy_binding *binding)
+{
+    struct llm_tz_runner_auth_key auth_key;
+    struct llm_tz_policy_session_challenge challenge;
+    struct llm_tz_policy_session_finish finish;
+    int rc = -1;
+
+    if (read_runner_auth_key_file(&auth_key) != 0 ||
+        open_policy_session_begin(sess, binding, &challenge) != 0) {
+        goto out;
+    }
+    if (challenge.version != LLM_TZ_RUNNER_AUTH_VERSION ||
+        challenge.key_id != LLM_TZ_RUNNER_AUTH_KEY_ID ||
+        strcmp(challenge.policy_id, binding->policy_id) != 0) {
+        fprintf(stderr, "policy session challenge mismatch\n");
+        goto out;
+    }
+    memset(&finish, 0, sizeof(finish));
+    finish.version = LLM_TZ_RUNNER_AUTH_VERSION;
+    finish.key_id = LLM_TZ_RUNNER_AUTH_KEY_ID;
+    if (compute_policy_auth_mac(&auth_key, binding, &challenge, finish.mac) != 0 ||
+        open_policy_session_finish(sess, &finish) != 0) {
+        goto out;
+    }
+    rc = 0;
+
+out:
+    memset(&auth_key, 0, sizeof(auth_key));
+    memset(&challenge, 0, sizeof(challenge));
+    memset(&finish, 0, sizeof(finish));
+    return rc;
 }
 
 static int close_policy_session(TEEC_Session *sess)
@@ -1149,7 +1285,6 @@ static int open_policy_session_from_env(TEEC_Session *sess)
 {
     const char *policy_path = getenv("LLM_TZ_POLICY");
     struct llm_tz_policy_binding binding;
-    struct llm_tz_policy_session_info info;
     char *json;
     int rc;
 
@@ -1167,7 +1302,7 @@ static int open_policy_session_from_env(TEEC_Session *sess)
         fprintf(stderr, "failed to parse policy binding JSON: %s\n", policy_path);
         return -1;
     }
-    return open_policy_session(sess, &binding, &info);
+    return open_policy_session(sess, &binding);
 }
 
 static int expect_command_result(TEEC_Session *sess, uint32_t cmd,
@@ -1189,7 +1324,9 @@ static int command_policy_session_selftest(const char *policy_path)
     char policy_dir[512];
     struct llm_tz_policy_binding binding;
     struct llm_tz_policy_binding tampered;
-    struct llm_tz_policy_session_info info;
+    struct llm_tz_runner_auth_key auth_key;
+    struct llm_tz_policy_session_challenge challenge;
+    struct llm_tz_policy_session_finish finish;
     TEEC_Context ctx;
     TEEC_Session sess;
     TEEC_Operation op;
@@ -1217,14 +1354,7 @@ static int command_policy_session_selftest(const char *policy_path)
         goto out_session;
     }
 
-    if (open_policy_session(&sess, &binding, &info) != 0) {
-        goto out_session;
-    }
-    if (info.version != 1 || strcmp(info.policy_id, binding.policy_id) != 0) {
-        fprintf(stderr, "policy session info mismatch\n");
-        goto out_session;
-    }
-    if (close_policy_session(&sess) != 0) {
+    if (read_runner_auth_key_file(&auth_key) != 0) {
         goto out_session;
     }
 
@@ -1235,9 +1365,50 @@ static int command_policy_session_selftest(const char *policy_path)
                                      TEEC_NONE, TEEC_NONE);
     op.params[0].tmpref.buffer = &tampered;
     op.params[0].tmpref.size = sizeof(tampered);
-    op.params[1].tmpref.buffer = &info;
-    op.params[1].tmpref.size = sizeof(info);
-    if (expect_command_result(&sess, LLM_TZ_CMD_OPEN_POLICY_SESSION, &op, LLM_TZ_ERR_BAD_STATE) != 0) {
+    op.params[1].tmpref.buffer = &challenge;
+    op.params[1].tmpref.size = sizeof(challenge);
+    if (expect_command_result(&sess, LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN, &op, LLM_TZ_ERR_BAD_STATE) != 0) {
+        goto out_session;
+    }
+
+    if (open_policy_session_begin(&sess, &binding, &challenge) != 0) {
+        goto out_session;
+    }
+    memset(&finish, 0, sizeof(finish));
+    finish.version = LLM_TZ_RUNNER_AUTH_VERSION;
+    finish.key_id = LLM_TZ_RUNNER_AUTH_KEY_ID;
+    if (compute_policy_auth_mac(&auth_key, &binding, &challenge, finish.mac) != 0 ||
+        open_policy_session_finish(&sess, &finish) != 0) {
+        goto out_session;
+    }
+    if (close_policy_session(&sess) != 0) {
+        goto out_session;
+    }
+
+    if (open_policy_session_begin(&sess, &binding, &challenge) != 0) {
+        goto out_session;
+    }
+    finish.mac[0] ^= 0x01;
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &finish;
+    op.params[0].tmpref.size = sizeof(finish);
+    if (expect_command_result(&sess, LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH, &op, TEE_ERROR_MAC_INVALID) != 0) {
+        goto out_session;
+    }
+    if (expect_command_result(&sess, LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH, &op, LLM_TZ_ERR_BAD_STATE) != 0) {
+        goto out_session;
+    }
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &binding;
+    op.params[0].tmpref.size = sizeof(binding);
+    op.params[1].tmpref.buffer = &challenge;
+    op.params[1].tmpref.size = sizeof(challenge);
+    if (expect_command_result(&sess, LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN, &op, LLM_TZ_ERR_BAD_STATE) != 0) {
         goto out_session;
     }
 
@@ -1245,6 +1416,9 @@ static int command_policy_session_selftest(const char *policy_path)
     rc = 0;
 
 out_session:
+    memset(&auth_key, 0, sizeof(auth_key));
+    memset(&challenge, 0, sizeof(challenge));
+    memset(&finish, 0, sizeof(finish));
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
 out_json:

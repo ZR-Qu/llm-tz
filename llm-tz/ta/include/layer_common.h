@@ -32,8 +32,10 @@
 #define LLM_TZ_CMD_ACT_FORWARD_GROUPS               24
 #define LLM_TZ_CMD_PROVISION_POLICY_BINDING         25
 #define LLM_TZ_CMD_VERIFY_POLICY_BINDING            26
-#define LLM_TZ_CMD_OPEN_POLICY_SESSION              27
-#define LLM_TZ_CMD_CLOSE_POLICY_SESSION             28
+#define LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN        27
+#define LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH       28
+#define LLM_TZ_CMD_CLOSE_POLICY_SESSION             29
+#define LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY        30
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -42,7 +44,13 @@
 #define LLM_TZ_TENSOR_NAME_MAX 96
 #define LLM_TZ_POLICY_ID_MAX 128
 #define LLM_TZ_SHA256_SIZE 32
-#define LLM_TZ_POLICY_SESSION_NONCE_SIZE 16
+#define LLM_TZ_POLICY_SESSION_NONCE_SIZE 32
+#define LLM_TZ_POLICY_SESSION_INSTANCE_SIZE 16
+#define LLM_TZ_RUNNER_AUTH_KEY_SIZE 32
+#define LLM_TZ_RUNNER_AUTH_MAC_SIZE 32
+#define LLM_TZ_RUNNER_AUTH_DOMAIN_SIZE 16
+#define LLM_TZ_RUNNER_AUTH_VERSION 1
+#define LLM_TZ_RUNNER_AUTH_KEY_ID 1
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 32
 #define LLM_TZ_MAX_ACT_PERM_BLOCKS 32
@@ -168,11 +176,36 @@ struct llm_tz_policy_binding {
     uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
 };
 
-struct llm_tz_policy_session_info {
+struct llm_tz_policy_session_challenge {
     uint32_t version;
-    uint32_t reserved;
+    uint32_t key_id;
     uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
+    uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
     char policy_id[LLM_TZ_POLICY_ID_MAX];
+};
+
+struct llm_tz_policy_session_finish {
+    uint32_t version;
+    uint32_t key_id;
+    uint8_t mac[LLM_TZ_RUNNER_AUTH_MAC_SIZE];
+};
+
+struct llm_tz_runner_auth_key {
+    uint32_t version;
+    uint32_t key_id;
+    uint8_t key[LLM_TZ_RUNNER_AUTH_KEY_SIZE];
+};
+
+struct llm_tz_policy_auth_message {
+    uint8_t domain[LLM_TZ_RUNNER_AUTH_DOMAIN_SIZE];
+    uint8_t ta_uuid[16];
+    uint32_t version;
+    uint32_t key_id;
+    char policy_id[LLM_TZ_POLICY_ID_MAX];
+    uint8_t public_model_sha256[LLM_TZ_SHA256_SIZE];
+    uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
+    uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
+    uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
 };
 
 #endif

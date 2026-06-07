@@ -3,15 +3,15 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_run.sh --policy policy.json [--mode tee|public-only] [--prompt TEXT] [llama-cli args...]
+Usage: tools/llm_tz_run.sh [--policy-id ID|--policy policy.json] [--mode tee|public-only] [--prompt TEXT] [llama-cli args...]
 
 Examples:
-  tools/llm_tz_run.sh --policy /home/radxa/file/llm-tz-v2.8-work/policy.json --mode tee --prompt 'Hello' -n 64
+  tools/llm_tz_run.sh --policy-id qwen3-1.7b-v2.10 --mode tee --prompt 'Hello' -n 64
   tools/llm_tz_run.sh --policy /home/radxa/file/llm-tz-v2.8-work/policy.json --mode public-only --prompt 'Hello' -n 64
 
 Environment:
-  LLAMA_CLI can override the llama-cli path.
-  TEEC_LIB_DIR can override the OP-TEE client library directory.
+  public-only mode may use LLAMA_CLI and TEEC_LIB_DIR for local testing.
+  tee mode only uses root-owned /etc/llm-tz/runner.conf.
 EOF
 }
 
@@ -19,8 +19,10 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 LLAMA_CLI="${LLAMA_CLI:-$REPO_ROOT/build-llmtz/bin/llama-cli}"
 TEEC_LIB_DIR="${TEEC_LIB_DIR:-/home/radxa/file/darknetz-work/sdk_bundle/teec_export_usr/lib}"
+RUNNER_CONF=/etc/llm-tz/runner.conf
 
 POLICY=
+POLICY_ID=
 MODE=tee
 PROMPT=
 EXTRA_ARGS=()
@@ -29,6 +31,10 @@ while (($#)); do
   case "$1" in
     --policy)
       POLICY="${2:?missing --policy value}"
+      shift 2
+      ;;
+    --policy-id)
+      POLICY_ID="${2:?missing --policy-id value}"
       shift 2
       ;;
     --mode)
@@ -63,10 +69,67 @@ while (($#)); do
   esac
 done
 
-if [[ -z "$POLICY" ]]; then
-  usage >&2
-  exit 2
-fi
+load_runner_conf() {
+  if [[ ! -f "$RUNNER_CONF" ]]; then
+    echo "missing tee runner config: $RUNNER_CONF" >&2
+    echo "run: tools/llm_tz_deploy.sh" >&2
+    exit 1
+  fi
+  local owner mode
+  owner="$(stat -c '%u' "$RUNNER_CONF")"
+  mode="$(stat -c '%a' "$RUNNER_CONF")"
+  if [[ "$owner" != "0" ]] || (( (8#$mode & 022) != 0 )); then
+    echo "unsafe tee runner config permissions: $RUNNER_CONF" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  . "$RUNNER_CONF"
+  : "${LLAMA_CLI:?missing LLAMA_CLI in runner.conf}"
+  : "${TEEC_LIBRARY_PATH:?missing TEEC_LIBRARY_PATH in runner.conf}"
+  : "${POLICY_DIR:?missing POLICY_DIR in runner.conf}"
+}
+
+resolve_policy_id() {
+  local id="$1"
+  if [[ ! "$id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "invalid policy id: $id" >&2
+    exit 2
+  fi
+  POLICY="$POLICY_DIR/$id/policy.json"
+}
+
+case "$MODE" in
+  tee)
+    if [[ -n "$POLICY" ]]; then
+      echo "tee mode does not accept arbitrary --policy paths; use --policy-id" >&2
+      exit 2
+    fi
+    load_runner_conf
+    if [[ -z "$POLICY_ID" ]]; then
+      POLICY_ID="${DEFAULT_POLICY_ID:-}"
+    fi
+    if [[ -z "$POLICY_ID" ]]; then
+      echo "missing --policy-id and DEFAULT_POLICY_ID is empty in $RUNNER_CONF" >&2
+      exit 2
+    fi
+    resolve_policy_id "$POLICY_ID"
+    ;;
+  public-only)
+    if [[ -z "$POLICY" && -n "$POLICY_ID" ]]; then
+      load_runner_conf
+      resolve_policy_id "$POLICY_ID"
+    fi
+    if [[ -z "$POLICY" ]]; then
+      usage >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "unknown mode: $MODE" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
 
 validate_runtime_hashes() {
   python3 - "$POLICY" <<'PY'
@@ -147,6 +210,9 @@ ACT_GROUP_BLOCKS="$(policy_value activation_group_permutation.blocks)"
 
 validate_runtime_hashes
 
+if [[ "$MODE" == "tee" ]]; then
+  TEEC_LIB_DIR="$TEEC_LIBRARY_PATH"
+fi
 if [[ -d "$TEEC_LIB_DIR" ]]; then
   export LD_LIBRARY_PATH="$TEEC_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
@@ -156,6 +222,7 @@ set_sysfs_value() {
   shift
   local path
   local found=0
+  local got
   for path in "$@"; do
     [[ -e "$path" ]] || continue
     found=1
@@ -163,6 +230,11 @@ set_sysfs_value() {
       printf '%s\n' "$value" > "$path" || { echo "failed to write $path" >&2; exit 1; }
     else
       printf '%s\n' "$value" | sudo tee "$path" >/dev/null || { echo "failed to write $path via sudo" >&2; exit 1; }
+    fi
+    got="$(cat "$path")"
+    if [[ "$got" != "$value" ]]; then
+      echo "failed to set $path: expected $value, got $got" >&2
+      exit 1
     fi
   done
   if [[ "$found" == "0" ]]; then
@@ -173,6 +245,10 @@ set_sysfs_value() {
 
 setup_performance_profile() {
   ulimit -n 65536
+  if (( $(ulimit -n) < 65536 )); then
+    echo "failed to set open-file limit to 65536" >&2
+    exit 1
+  fi
 
   shopt -s nullglob
   local cpu_governors=(/sys/bus/cpu/devices/cpu[0-7]/cpufreq/scaling_governor)
@@ -187,12 +263,7 @@ setup_performance_profile
 
 case "$MODE" in
   tee)
-    export LLM_TZ_POLICY="$POLICY"
-    export LLM_TZ_META="$RUNTIME_META"
-    export LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS="$ACT_GROUP_BLOCKS"
-    unset LLM_TZ_ACT_GROUP_PERMUTE_BLOCK
-    unset LLM_TZ_ACT_PERMUTE_BLOCK
-    unset LLM_TZ_DISABLE_ACT_INVERSE
+    :
     ;;
   public-only)
     unset LLM_TZ_POLICY
@@ -215,4 +286,25 @@ if [[ -n "$PROMPT" ]]; then
 fi
 cmd+=("${EXTRA_ARGS[@]}")
 
-exec "${cmd[@]}"
+if [[ "$MODE" == "tee" ]]; then
+  tee_env=(
+    env -i
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    LD_LIBRARY_PATH="$TEEC_LIB_DIR"
+    LLM_TZ_POLICY="$POLICY"
+    LLM_TZ_META="$RUNTIME_META"
+    LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS="$ACT_GROUP_BLOCKS"
+  )
+  if [[ "$(id -un)" == "llmtz-runner" ]]; then
+    ulimit -n 65536
+    if (( $(ulimit -n) < 65536 )); then
+      echo "failed to set llmtz-runner open-file limit to 65536" >&2
+      exit 1
+    fi
+    exec "${tee_env[@]}" "${cmd[@]}"
+  fi
+  exec sudo -u llmtz-runner "${tee_env[@]}" \
+    bash -c 'ulimit -n 65536 || exit 1; if [ "$(ulimit -n)" -lt 65536 ]; then echo "failed to set llmtz-runner open-file limit to 65536" >&2; exit 1; fi; exec "$@"' bash "${cmd[@]}"
+else
+  exec "${cmd[@]}"
+fi

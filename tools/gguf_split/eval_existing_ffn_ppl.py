@@ -35,6 +35,21 @@ def write_csv(path, rows):
             writer.writerow({field: row.get(field) for field in fields})
 
 
+def run_ppl_with_prefix(argv_prefix, llama_perplexity, model, eval_file, ctx_size, log_path, env, timeout, extra_args):
+    argv = [
+        *argv_prefix,
+        str(llama_perplexity),
+        "-m",
+        str(model),
+        "-f",
+        str(eval_file),
+        "-c",
+        str(ctx_size),
+    ]
+    argv.extend(extra_args)
+    return run_command(argv, env, log_path, timeout)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate an existing obfuscated FFN model with PPL.")
     parser.add_argument("original_model", type=Path, help="original GGUF model")
@@ -46,6 +61,7 @@ def main():
     parser.add_argument("--nofile", type=int, default=65536)
     parser.add_argument("--timeout", type=int, default=0, help="seconds per command, 0 disables timeout")
     parser.add_argument("--llama-perplexity", type=Path, default=REPO_ROOT / "build-llmtz/bin/llama-perplexity")
+    parser.add_argument("--tee-runner-user", default=None, help="run public+TEE llama-perplexity as this user")
     parser.add_argument("--host-bin", type=Path, default=REPO_ROOT / "llm-tz/host/llm_tz_host")
     parser.add_argument("--secret-dir", type=Path, default=None)
     parser.add_argument("--provision", action="store_true", help="provision --secret-dir before public+TEE PPL")
@@ -153,7 +169,34 @@ def main():
     if not args.skip_tee:
         print("computing public+TEE PPL...")
         tee_log = logs_dir / "public_tee.ppl.log"
-        tee_rc, tee_elapsed, tee_out = run_ppl(
+        tee_runner_prefix = []
+        if args.tee_runner_user:
+            runner_env = [
+                "HOME=/nonexistent",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+            ]
+            for key in (
+                "LD_LIBRARY_PATH",
+                "LLM_TZ_POLICY",
+                "LLM_TZ_META",
+                "LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS",
+            ):
+                if key in tee_env:
+                    runner_env.append(f"{key}={tee_env[key]}")
+            tee_runner_prefix = [
+                "sudo",
+                "-u", args.tee_runner_user,
+                "env", "-i",
+                *runner_env,
+                "bash", "-c",
+                "ulimit -n 65536 || exit 1; "
+                "if [ \"$(ulimit -n)\" -lt 65536 ]; then "
+                "echo \"failed to set llmtz-runner open-file limit to 65536\" >&2; exit 1; "
+                "fi; exec \"$@\"",
+                "bash",
+            ]
+        tee_rc, tee_elapsed, tee_out = run_ppl_with_prefix(
+            tee_runner_prefix,
             args.llama_perplexity,
             args.public_model,
             eval_file,
