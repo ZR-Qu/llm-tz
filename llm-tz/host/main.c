@@ -1068,6 +1068,54 @@ static int provision_runner_auth_key(const struct llm_tz_runner_auth_key *auth_k
     return rc;
 }
 
+static int provision_rknpu_measurement(
+    const struct llm_tz_rknpu_measurement_baseline *baseline)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    int rc = -1;
+
+    if (open_session(&ctx, &sess) != 0) {
+        return -1;
+    }
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)baseline;
+    op.params[0].tmpref.size = sizeof(*baseline);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT, &op) == 0) {
+        rc = 0;
+    }
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    return rc;
+}
+
+static int command_provision_rknpu_measurement(const char *driver_version_code,
+                                               const char *text_size,
+                                               const char *text_sha256)
+{
+    struct llm_tz_rknpu_measurement_baseline baseline;
+
+    memset(&baseline, 0, sizeof(baseline));
+    baseline.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    baseline.driver_version_code = (uint32_t)strtoul(driver_version_code, NULL, 0);
+    baseline.text_size = strtoull(text_size, NULL, 0);
+    if (parse_sha256_hex(text_sha256, baseline.text_sha256) != 0 ||
+        baseline.driver_version_code == 0 ||
+        baseline.text_size == 0) {
+        fprintf(stderr, "bad RKNPU measurement baseline\n");
+        return -1;
+    }
+    if (provision_rknpu_measurement(&baseline) != 0) {
+        return -1;
+    }
+    printf("provisioned RKNPU measurement baseline: driver_version_code=%u text_size=%llu\n",
+           baseline.driver_version_code,
+           (unsigned long long)baseline.text_size);
+    return 0;
+}
+
 static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size);
 
 static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_size)
@@ -1996,6 +2044,7 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s act-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s provision-act-group-perm-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-policy policy.json [chunk_size]\n", argv0);
+    fprintf(stderr, "  %s provision-rknpu-measurement driver_version_code text_size text_sha256\n", argv0);
     fprintf(stderr, "  %s policy-session-selftest policy.json\n", argv0);
     fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
@@ -2093,6 +2142,13 @@ int main(int argc, char **argv)
             chunk_size = (size_t)strtoul(argv[3], NULL, 10);
         }
         return command_provision_policy(argv[2], chunk_size) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "provision-rknpu-measurement") == 0) {
+        if (argc != 5) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_provision_rknpu_measurement(argv[2], argv[3], argv[4]) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "policy-session-selftest") == 0) {
         if (argc != 3) {
