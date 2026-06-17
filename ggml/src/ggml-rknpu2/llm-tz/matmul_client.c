@@ -1,9 +1,14 @@
 #include "matmul_client.h"
 
 #include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <tee_client_api.h>
 
@@ -11,6 +16,38 @@
 #include "../../../../llm-tz/ta/include/layer_common.h"
 
 #define LLM_TZ_RUNNER_AUTH_KEY_PATH "/etc/llm-tz/credentials/runner_auth.key"
+#define DRM_COMMAND_BASE 0x40
+#define RKNPU_LLM_TZ_PREPARE_SESSION 0x06
+#define RKNPU_LLM_TZ_GET_MEASUREMENT 0x07
+#define RKNPU_LLM_TZ_ACTIVATE_SESSION 0x08
+#define RKNPU_LLM_TZ_CLOSE_SESSION 0x09
+
+struct rknpu_llm_tz_prepare_session {
+    uint32_t version;
+    uint32_t flags;
+    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
+    uint32_t reserved[8];
+};
+
+struct rknpu_llm_tz_session_control {
+    uint32_t version;
+    uint32_t flags;
+    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
+    uint32_t reserved[8];
+};
+
+#define DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_PREPARE_SESSION, \
+          struct rknpu_llm_tz_prepare_session)
+#define DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_GET_MEASUREMENT, \
+          struct llm_tz_rknpu_measurement)
+#define DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_ACTIVATE_SESSION, \
+          struct rknpu_llm_tz_session_control)
+#define DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_CLOSE_SESSION, \
+          struct rknpu_llm_tz_session_control)
 
 static TEEC_Context g_ctx;
 static TEEC_Session g_sess;
@@ -25,6 +62,8 @@ static struct llm_tz_policy_binding g_policy_binding;
 static int g_have_policy_binding;
 static int g_state;
 static int g_mode;
+static int g_rknpu_fd = -1;
+static uint8_t g_rknpu_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
 static uint32_t g_probe_last_m;
 
 #define LLM_TZ_MODE_LAYER 1
@@ -242,6 +281,120 @@ static int compute_policy_auth_mac(const struct llm_tz_runner_auth_key *auth_key
                             (const uint8_t *)&msg, sizeof(msg), mac);
     memset(&msg, 0, sizeof(msg));
     return rc;
+}
+
+static void close_rknpu_fd(void)
+{
+    if (g_rknpu_fd >= 0) {
+        close(g_rknpu_fd);
+        g_rknpu_fd = -1;
+    }
+    memset(g_rknpu_session_id, 0, sizeof(g_rknpu_session_id));
+}
+
+static int control_rknpu_session(unsigned long request, const char *name)
+{
+    struct rknpu_llm_tz_session_control control;
+
+    if (g_rknpu_fd < 0) {
+        fprintf(stderr, "LLM-TZ: RKNPU %s requested without active fd\n", name);
+        return -1;
+    }
+
+    memset(&control, 0, sizeof(control));
+    control.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    memcpy(control.driver_session_id, g_rknpu_session_id,
+           sizeof(control.driver_session_id));
+    if (ioctl(g_rknpu_fd, request, &control) != 0) {
+        fprintf(stderr, "LLM-TZ: RKNPU %s failed: %s\n", name, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int activate_rknpu_session(void)
+{
+    return control_rknpu_session(DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
+                                 "ACTIVATE_SESSION");
+}
+
+static int close_rknpu_session(void)
+{
+    return control_rknpu_session(DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION,
+                                 "CLOSE_SESSION");
+}
+
+static int open_rknpu_measurement_session(struct llm_tz_rknpu_measurement *measurement)
+{
+    DIR *dir;
+    struct dirent *ent;
+    char path[128];
+
+    dir = opendir("/dev/dri");
+    if (!dir) {
+        perror("/dev/dri");
+        return -1;
+    }
+
+    while ((ent = readdir(dir)) != NULL) {
+        struct rknpu_llm_tz_prepare_session prepare;
+        int fd;
+
+        if (strncmp(ent->d_name, "renderD", 7) != 0) {
+            continue;
+        }
+        if (strlen(ent->d_name) + strlen("/dev/dri/") >= sizeof(path)) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "/dev/dri/%s", ent->d_name);
+        fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+
+        memset(&prepare, 0, sizeof(prepare));
+        prepare.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+        if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION, &prepare) != 0) {
+            int saved_errno = errno;
+            close(fd);
+            if (saved_errno == ENOTTY) {
+                continue;
+            }
+            fprintf(stderr, "LLM-TZ: RKNPU PREPARE_SESSION failed on %s: %s\n",
+                    path, strerror(saved_errno));
+            closedir(dir);
+            return -1;
+        }
+
+        memset(measurement, 0, sizeof(*measurement));
+        measurement->version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+        if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT, measurement) != 0) {
+            int saved_errno = errno;
+            close(fd);
+            fprintf(stderr, "LLM-TZ: RKNPU GET_MEASUREMENT failed on %s: %s\n",
+                    path, strerror(saved_errno));
+            closedir(dir);
+            return -1;
+        }
+        if (memcmp(prepare.driver_session_id, measurement->driver_session_id,
+                   sizeof(prepare.driver_session_id)) != 0) {
+            close(fd);
+            fprintf(stderr, "LLM-TZ: RKNPU measurement session id mismatch on %s\n", path);
+            closedir(dir);
+            return -1;
+        }
+        memcpy(g_rknpu_session_id, prepare.driver_session_id,
+               sizeof(g_rknpu_session_id));
+        g_rknpu_fd = fd;
+        fprintf(stderr, "LLM-TZ: RKNPU measurement from %s: text_size=%llu\n",
+                path, (unsigned long long)measurement->text_size);
+        closedir(dir);
+        return 0;
+    }
+
+    closedir(dir);
+    fprintf(stderr, "LLM-TZ: no RKNPU render node accepted measurement ioctls\n");
+    return -1;
 }
 
 static int load_meta_json(const char *path, struct llm_tz_layer_meta *meta)
@@ -526,6 +679,12 @@ static void close_session(void)
         }
         TEEC_CloseSession(&g_sess);
         TEEC_FinalizeContext(&g_ctx);
+        if (g_rknpu_fd >= 0) {
+            if (close_rknpu_session() != 0) {
+                fprintf(stderr, "LLM-TZ: RKNPU session close failed during shutdown\n");
+            }
+            close_rknpu_fd();
+        }
         g_state = -1;
     }
 }
@@ -550,6 +709,7 @@ int llm_tz_client_init(void)
     struct llm_tz_runner_auth_key auth_key;
     struct llm_tz_policy_session_challenge policy_challenge;
     struct llm_tz_policy_session_finish policy_finish;
+    struct llm_tz_rknpu_measurement rknpu_measurement;
     uint64_t version = 0;
     char *json = NULL;
 
@@ -683,6 +843,35 @@ int llm_tz_client_init(void)
             g_state = -1;
             return -1;
         }
+
+        if (open_rknpu_measurement_session(&rknpu_measurement) != 0) {
+            TEEC_CloseSession(&g_sess);
+            TEEC_FinalizeContext(&g_ctx);
+            g_state = -1;
+            return -1;
+        }
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
+                                         TEEC_NONE, TEEC_NONE);
+        op.params[0].tmpref.buffer = &rknpu_measurement;
+        op.params[0].tmpref.size = sizeof(rknpu_measurement);
+        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT, &op, &origin);
+        memset(&rknpu_measurement, 0, sizeof(rknpu_measurement));
+        if (res != TEEC_SUCCESS) {
+            fprintf(stderr, "LLM-TZ: RKNPU measurement verification failed: 0x%x origin=0x%x\n", res, origin);
+            close_rknpu_fd();
+            TEEC_CloseSession(&g_sess);
+            TEEC_FinalizeContext(&g_ctx);
+            g_state = -1;
+            return -1;
+        }
+        if (activate_rknpu_session() != 0) {
+            close_rknpu_fd();
+            TEEC_CloseSession(&g_sess);
+            TEEC_FinalizeContext(&g_ctx);
+            g_state = -1;
+            return -1;
+        }
     }
 
     if (g_mode == LLM_TZ_MODE_LAYER) {
@@ -694,6 +883,7 @@ int llm_tz_client_init(void)
         res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_GET_INFO, &op, &origin);
         if (res != TEEC_SUCCESS) {
             fprintf(stderr, "LLM-TZ: TA is not provisioned or unavailable: 0x%x origin=0x%x\n", res, origin);
+            close_rknpu_fd();
             TEEC_CloseSession(&g_sess);
             TEEC_FinalizeContext(&g_ctx);
             g_state = -1;
@@ -705,6 +895,7 @@ int llm_tz_client_init(void)
             ta_meta.row_size_bytes != g_meta.row_size_bytes ||
             ta_meta.data_size_bytes != g_meta.data_size_bytes) {
             fprintf(stderr, "LLM-TZ: runtime meta does not match provisioned TA meta\n");
+            close_rknpu_fd();
             TEEC_CloseSession(&g_sess);
             TEEC_FinalizeContext(&g_ctx);
             g_state = -1;
@@ -723,6 +914,7 @@ int llm_tz_client_init(void)
             if (res != TEEC_SUCCESS) {
                 fprintf(stderr, "LLM-TZ: TA protected-linear block %u is not provisioned or unavailable: 0x%x origin=0x%x\n",
                         rt->block_index, res, origin);
+                close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
@@ -732,6 +924,7 @@ int llm_tz_client_init(void)
                 ta_ffn_meta.rank != rt->rank ||
                 strcmp(ta_ffn_meta.swiglu_node, rt->swiglu_node) != 0) {
                 fprintf(stderr, "LLM-TZ: runtime protected-linear meta does not match provisioned TA meta\n");
+                close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
@@ -743,6 +936,7 @@ int llm_tz_client_init(void)
                     ta_ffn_meta.tensors[i].n != rt->tensors[i].n ||
                     ta_ffn_meta.tensors[i].rank != rt->rank) {
                     fprintf(stderr, "LLM-TZ: runtime protected-linear tensor meta does not match provisioned TA meta\n");
+                    close_rknpu_fd();
                     TEEC_CloseSession(&g_sess);
                     TEEC_FinalizeContext(&g_ctx);
                     g_state = -1;
@@ -764,6 +958,7 @@ int llm_tz_client_init(void)
             if (res != TEEC_SUCCESS) {
                 fprintf(stderr, "LLM-TZ: TA activation permutation block %u location %u is not provisioned or unavailable: 0x%x origin=0x%x\n",
                         rt->block_index, rt->location_id, res, origin);
+                close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
@@ -776,6 +971,7 @@ int llm_tz_client_init(void)
                 ta_perm_meta.mode != rt->mode ||
                 ta_perm_meta.data_size_bytes != rt->data_size_bytes) {
                 fprintf(stderr, "LLM-TZ: runtime activation permutation meta does not match provisioned TA meta\n");
+                close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
@@ -795,6 +991,7 @@ int llm_tz_client_init(void)
             if (res != TEEC_SUCCESS) {
                 fprintf(stderr, "LLM-TZ: TA activation group permutation block %u location %u is not provisioned or unavailable: 0x%x origin=0x%x\n",
                         rt->block_index, rt->location_id, res, origin);
+                close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;
@@ -809,6 +1006,7 @@ int llm_tz_client_init(void)
                 ta_group_perm_meta.data_size_bytes != rt->data_size_bytes ||
                 strcmp(ta_group_perm_meta.weight_tensor, rt->weight_tensor) != 0) {
                 fprintf(stderr, "LLM-TZ: runtime activation group permutation meta does not match provisioned TA meta\n");
+                close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
                 g_state = -1;

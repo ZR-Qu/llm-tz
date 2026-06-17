@@ -11,9 +11,11 @@
 
 struct llm_tz_ta_session_ctx {
     uint32_t policy_active;
+    uint32_t driver_integrity_active;
     uint32_t challenge_pending;
     uint32_t auth_failed;
     struct llm_tz_policy_binding policy;
+    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
     uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
     uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
 };
@@ -57,7 +59,7 @@ static TEE_Result require_policy_session(void *sess_ctx)
 {
     const struct llm_tz_ta_session_ctx *ctx = (const struct llm_tz_ta_session_ctx *)sess_ctx;
 
-    if (!ctx || ctx->policy_active != 1) {
+    if (!ctx || ctx->policy_active != 1 || ctx->driver_integrity_active != 1) {
         return LLM_TZ_ERR_BAD_STATE;
     }
     return TEE_SUCCESS;
@@ -424,6 +426,20 @@ static TEE_Result cmd_provision_runner_auth_key(uint32_t param_types, TEE_Param 
     return llm_tz_policy_store_write_runner_auth_key((const struct llm_tz_runner_auth_key *)params[0].memref.buffer);
 }
 
+static TEE_Result cmd_provision_rknpu_measurement(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected ||
+        params[0].memref.size != sizeof(struct llm_tz_rknpu_measurement_baseline)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_policy_store_write_rknpu_measurement(
+        (const struct llm_tz_rknpu_measurement_baseline *)params[0].memref.buffer);
+}
+
 static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -434,6 +450,59 @@ static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param para
         return TEE_ERROR_BAD_PARAMETERS;
     }
     return llm_tz_policy_store_verify((const struct llm_tz_policy_binding *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_verify_rknpu_measurement(void *sess_ctx,
+                                               uint32_t param_types,
+                                               TEE_Param params[4])
+{
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+    const struct llm_tz_rknpu_measurement *measurement;
+    struct llm_tz_rknpu_measurement_baseline baseline;
+    size_t i;
+    TEE_Result res;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (!ctx || param_types != expected ||
+        params[0].memref.size != sizeof(struct llm_tz_rknpu_measurement)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (ctx->policy_active != 1 || ctx->driver_integrity_active != 0) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
+
+    measurement = (const struct llm_tz_rknpu_measurement *)params[0].memref.buffer;
+    if (measurement->version != LLM_TZ_RKNPU_MEASUREMENT_VERSION ||
+        measurement->flags != 0 ||
+        measurement->reserved0 != 0 ||
+        measurement->driver_version_code == 0 ||
+        measurement->text_start == 0 ||
+        measurement->text_size == 0) {
+        return LLM_TZ_ERR_BAD_FORMAT;
+    }
+    for (i = 0; i < sizeof(measurement->reserved) / sizeof(measurement->reserved[0]); i++) {
+        if (measurement->reserved[i] != 0) {
+            return LLM_TZ_ERR_BAD_FORMAT;
+        }
+    }
+
+    res = llm_tz_policy_store_read_rknpu_measurement(&baseline);
+    if (res != TEE_SUCCESS) {
+        return res;
+    }
+    if (measurement->driver_version_code != baseline.driver_version_code ||
+        measurement->text_size != baseline.text_size ||
+        TEE_MemCompare(measurement->text_sha256, baseline.text_sha256,
+                       sizeof(measurement->text_sha256)) != 0) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
+
+    TEE_MemMove(ctx->driver_session_id, measurement->driver_session_id,
+                sizeof(ctx->driver_session_id));
+    ctx->driver_integrity_active = 1;
+    return TEE_SUCCESS;
 }
 
 static void build_policy_auth_message(struct llm_tz_policy_auth_message *msg,
@@ -594,6 +663,8 @@ static TEE_Result cmd_open_policy_session_finish(void *sess_ctx,
     ctx->challenge_pending = 0;
     TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
     ctx->policy_active = 1;
+    ctx->driver_integrity_active = 0;
+    TEE_MemFill(ctx->driver_session_id, 0, sizeof(ctx->driver_session_id));
     ctx->auth_failed = 0;
     return TEE_SUCCESS;
 
@@ -603,6 +674,8 @@ fail:
     TEE_MemFill(ctx->session_instance_id, 0, sizeof(ctx->session_instance_id));
     ctx->challenge_pending = 0;
     ctx->policy_active = 0;
+    ctx->driver_integrity_active = 0;
+    TEE_MemFill(ctx->driver_session_id, 0, sizeof(ctx->driver_session_id));
     ctx->auth_failed = 1;
     return res;
 }
@@ -624,10 +697,12 @@ static TEE_Result cmd_close_policy_session(void *sess_ctx,
         return LLM_TZ_ERR_BAD_STATE;
     }
     TEE_MemFill(&ctx->policy, 0, sizeof(ctx->policy));
+    TEE_MemFill(ctx->driver_session_id, 0, sizeof(ctx->driver_session_id));
     TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
     TEE_MemFill(ctx->session_instance_id, 0, sizeof(ctx->session_instance_id));
     ctx->challenge_pending = 0;
     ctx->policy_active = 0;
+    ctx->driver_integrity_active = 0;
     ctx->auth_failed = 0;
     return TEE_SUCCESS;
 }
@@ -699,6 +774,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_provision_policy_binding(param_types, params);
     case LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY:
         return cmd_provision_runner_auth_key(param_types, params);
+    case LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT:
+        return cmd_provision_rknpu_measurement(param_types, params);
     case LLM_TZ_CMD_VERIFY_POLICY_BINDING:
         return cmd_verify_policy_binding(param_types, params);
     case LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN:
@@ -707,6 +784,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_open_policy_session_finish(sess_ctx, param_types, params);
     case LLM_TZ_CMD_CLOSE_POLICY_SESSION:
         return cmd_close_policy_session(sess_ctx, param_types, params);
+    case LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT:
+        return cmd_verify_rknpu_measurement(sess_ctx, param_types, params);
     default:
         return TEE_ERROR_NOT_SUPPORTED;
     }
