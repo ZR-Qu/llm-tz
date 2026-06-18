@@ -240,7 +240,8 @@ static TEE_Result cmd_restore_swiglu(uint32_t param_types, TEE_Param params[4])
                                      up_public,
                                      half_size,
                                      (float *)params[3].memref.buffer,
-                                     params[3].memref.size);
+                                     params[3].memref.size,
+                                     params[0].value.b);
 }
 
 static TEE_Result cmd_restore_down(uint32_t param_types, TEE_Param params[4])
@@ -264,7 +265,8 @@ static TEE_Result cmd_restore_down(uint32_t param_types, TEE_Param params[4])
                                    (const float *)params[2].memref.buffer,
                                    params[2].memref.size,
                                    (float *)params[3].memref.buffer,
-                                   params[3].memref.size);
+                                   params[3].memref.size,
+                                   params[0].value.b);
 }
 
 static TEE_Result cmd_provision_act_perm_begin(uint32_t param_types, TEE_Param params[4])
