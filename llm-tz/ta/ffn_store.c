@@ -759,6 +759,87 @@ static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_ten
     return res;
 }
 
+static void fm_xa_rank8(const float *input, const float *a, float *tmp, uint32_t m, uint32_t k)
+{
+    for (uint32_t mi = 0; mi < m; ++mi) {
+        const float *x = input + (size_t)mi * k;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        float acc4 = 0.0f;
+        float acc5 = 0.0f;
+        float acc6 = 0.0f;
+        float acc7 = 0.0f;
+
+        for (uint32_t ki = 0; ki < k; ++ki) {
+            const float xv = x[ki];
+            const float *ar = a + (size_t)ki * 8u;
+
+            acc0 += xv * ar[0];
+            acc1 += xv * ar[1];
+            acc2 += xv * ar[2];
+            acc3 += xv * ar[3];
+            acc4 += xv * ar[4];
+            acc5 += xv * ar[5];
+            acc6 += xv * ar[6];
+            acc7 += xv * ar[7];
+        }
+
+        tmp[(size_t)mi * 8u + 0] = acc0;
+        tmp[(size_t)mi * 8u + 1] = acc1;
+        tmp[(size_t)mi * 8u + 2] = acc2;
+        tmp[(size_t)mi * 8u + 3] = acc3;
+        tmp[(size_t)mi * 8u + 4] = acc4;
+        tmp[(size_t)mi * 8u + 5] = acc5;
+        tmp[(size_t)mi * 8u + 6] = acc6;
+        tmp[(size_t)mi * 8u + 7] = acc7;
+    }
+}
+
+static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_out, float alpha,
+                          float *real_out, uint32_t m, uint32_t n, uint32_t first_term)
+{
+    for (uint32_t mi = 0; mi < m; ++mi) {
+        const float *t = tmp + (size_t)mi * 8u;
+        const float *pub = public_out + (size_t)mi * n;
+        float *out = real_out + (size_t)mi * n;
+        const float t0 = t[0];
+        const float t1 = t[1];
+        const float t2 = t[2];
+        const float t3 = t[3];
+        const float t4 = t[4];
+        const float t5 = t[5];
+        const float t6 = t[6];
+        const float t7 = t[7];
+        const float *b0 = b;
+        const float *b1 = b + n;
+        const float *b2 = b + (size_t)2u * n;
+        const float *b3 = b + (size_t)3u * n;
+        const float *b4 = b + (size_t)4u * n;
+        const float *b5 = b + (size_t)5u * n;
+        const float *b6 = b + (size_t)6u * n;
+        const float *b7 = b + (size_t)7u * n;
+        uint32_t ni = 0;
+
+        for (; ni < n; ++ni) {
+            float corr = t0 * b0[ni];
+            corr += t1 * b1[ni];
+            corr += t2 * b2[ni];
+            corr += t3 * b3[ni];
+            corr += t4 * b4[ni];
+            corr += t5 * b5[ni];
+            corr += t6 * b6[ni];
+            corr += t7 * b7[ni];
+            if (first_term) {
+                out[ni] = pub[ni] - alpha * corr;
+            } else {
+                out[ni] -= alpha * corr;
+            }
+        }
+    }
+}
+
 static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
                                     const float *input, uint32_t input_size,
                                     const float *public_out, uint32_t public_size,
@@ -818,13 +899,6 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
     if (!tmp) {
         return TEE_ERROR_OUT_OF_MEMORY;
     }
-    if (profile) {
-        start_us = tee_time_us();
-    }
-    TEE_MemMove(real_out, public_out, real_size);
-    if (profile) {
-        g_profile_fm_copy_public_us += tee_time_us() - start_us;
-    }
 
     for (uint32_t term = 0; term < tm->fm_terms; ++term) {
         const struct llm_tz_ffn_fm_recipe_term *recipe = &tm->fm_recipe[term];
@@ -835,13 +909,17 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
         if (profile) {
             start_us = tee_time_us();
         }
-        for (uint32_t mi = 0; mi < m; ++mi) {
-            for (uint32_t ri = 0; ri < tm->rank; ++ri) {
-                float acc = 0.0f;
-                for (uint32_t k = 0; k < tm->k; ++k) {
-                    acc += input[(size_t)mi * tm->k + k] * a[(size_t)k * tm->rank + ri];
+        if (tm->rank == 8) {
+            fm_xa_rank8(input, a, tmp, m, tm->k);
+        } else {
+            for (uint32_t mi = 0; mi < m; ++mi) {
+                for (uint32_t ri = 0; ri < tm->rank; ++ri) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < tm->k; ++k) {
+                        acc += input[(size_t)mi * tm->k + k] * a[(size_t)k * tm->rank + ri];
+                    }
+                    tmp[(size_t)mi * tm->rank + ri] = acc;
                 }
-                tmp[(size_t)mi * tm->rank + ri] = acc;
             }
         }
         if (profile) {
@@ -849,13 +927,21 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
             start_us = tee_time_us();
         }
 
-        for (uint32_t mi = 0; mi < m; ++mi) {
-            for (uint32_t ni = 0; ni < tm->n; ++ni) {
-                float corr = 0.0f;
-                for (uint32_t ri = 0; ri < tm->rank; ++ri) {
-                    corr += tmp[(size_t)mi * tm->rank + ri] * b[(size_t)ri * tm->n + ni];
+        if (tm->rank == 8) {
+            fm_tmpb_rank8(tmp, b, public_out, alpha, real_out, m, tm->n, term == 0);
+        } else {
+            for (uint32_t mi = 0; mi < m; ++mi) {
+                for (uint32_t ni = 0; ni < tm->n; ++ni) {
+                    float corr = 0.0f;
+                    for (uint32_t ri = 0; ri < tm->rank; ++ri) {
+                        corr += tmp[(size_t)mi * tm->rank + ri] * b[(size_t)ri * tm->n + ni];
+                    }
+                    if (term == 0) {
+                        real_out[(size_t)mi * tm->n + ni] = public_out[(size_t)mi * tm->n + ni] - alpha * corr;
+                    } else {
+                        real_out[(size_t)mi * tm->n + ni] -= alpha * corr;
+                    }
                 }
-                real_out[(size_t)mi * tm->n + ni] -= alpha * corr;
             }
         }
         if (profile) {
@@ -953,6 +1039,77 @@ static float silu(float x)
     return x / (1.0f + local_expf(-x));
 }
 
+static int swiglu_fm_rank8_supported(const struct llm_tz_ffn_tensor_meta *gate,
+                                     const struct llm_tz_ffn_tensor_meta *up)
+{
+    return gate && up &&
+           gate->factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM &&
+           up->factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM &&
+           gate->rank == 8 && up->rank == 8 &&
+           gate->fm_terms == 2 && up->fm_terms == 2 &&
+           gate->k == up->k && gate->n == up->n &&
+           gate->fm_shape_class == up->fm_shape_class;
+}
+
+static TEE_Result restore_swiglu_fm_rank8(const struct llm_tz_ffn_tensor_meta *gate,
+                                          const struct llm_tz_ffn_tensor_meta *up,
+                                          uint32_t block_index,
+                                          const float *x, uint32_t x_size,
+                                          const float *gate_public, uint32_t gate_size,
+                                          const float *up_public, uint32_t up_size,
+                                          float *hidden, uint32_t hidden_size,
+                                          uint32_t profile)
+{
+    uint32_t m;
+    uint64_t start_us = 0;
+    float *up_real = NULL;
+    TEE_Result res;
+
+    if (!swiglu_fm_rank8_supported(gate, up)) {
+        return LLM_TZ_ERR_BAD_FORMAT;
+    }
+    if (x_size % (gate->k * sizeof(float)) != 0) {
+        return LLM_TZ_ERR_BAD_SHAPE;
+    }
+    m = x_size / (gate->k * sizeof(float));
+    if (m == 0 ||
+        gate_size != (uint64_t)m * gate->n * sizeof(float) ||
+        up_size != (uint64_t)m * up->n * sizeof(float) ||
+        hidden_size != (uint64_t)m * gate->n * sizeof(float)) {
+        return LLM_TZ_ERR_BAD_SHAPE;
+    }
+
+    if (profile) {
+        start_us = tee_time_us();
+    }
+    up_real = TEE_Malloc(up_size, 0);
+    if (profile) {
+        g_profile_swiglu_alloc_us += tee_time_us() - start_us;
+    }
+    if (!up_real) {
+        return TEE_ERROR_OUT_OF_MEMORY;
+    }
+
+    res = restore_linear(gate, block_index, x, x_size, gate_public, gate_size, hidden, hidden_size, profile);
+    if (res == TEE_SUCCESS) {
+        res = restore_linear(up, block_index, x, x_size, up_public, up_size, up_real, up_size, profile);
+    }
+    if (res == TEE_SUCCESS) {
+        if (profile) {
+            start_us = tee_time_us();
+        }
+        for (uint32_t i = 0; i < (uint32_t)m * gate->n; ++i) {
+            hidden[i] = silu(hidden[i]) * up_real[i];
+        }
+        if (profile) {
+            g_profile_swiglu_silu_us += tee_time_us() - start_us;
+        }
+    }
+
+    TEE_Free(up_real);
+    return TEE_SUCCESS;
+}
+
 TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
                                      const float *x, uint32_t x_size,
                                      const float *gate_public, uint32_t gate_size,
@@ -984,6 +1141,15 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
     if (profile) {
         g_profile_swiglu_calls++;
         start_us = tee_time_us();
+    }
+    if (swiglu_fm_rank8_supported(gate, up)) {
+        return restore_swiglu_fm_rank8(gate, up,
+                                       meta->block_index,
+                                       x, x_size,
+                                       gate_public, gate_size,
+                                       up_public, up_size,
+                                       hidden, hidden_size,
+                                       profile);
     }
     gate_real = TEE_Malloc(gate_size, 0);
     up_real = TEE_Malloc(up_size, 0);
