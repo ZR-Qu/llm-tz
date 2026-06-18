@@ -25,6 +25,14 @@ struct ffn_fm_cache_entry {
 
 static struct ffn_fm_cache_entry g_fm_cache[LLM_TZ_FFN_FM_MAX_SHAPES];
 
+static uint64_t tee_time_us(void)
+{
+    TEE_Time now;
+
+    TEE_GetSystemTime(&now);
+    return (uint64_t)now.seconds * 1000000ull + (uint64_t)now.millis * 1000ull;
+}
+
 static void make_ffn_object_id(uint32_t block_index, const char *suffix, char *object_id, size_t object_id_size)
 {
     snprintf(object_id, object_id_size, "llm_tz_ffn_%u.%s", block_index, suffix);
@@ -172,7 +180,6 @@ TEE_Result llm_tz_ffn_store_begin(const struct llm_tz_ffn_meta *meta)
     if (res != TEE_SUCCESS) {
         return res;
     }
-
     make_ffn_object_id(meta->block_index, "meta", meta_id, sizeof(meta_id));
     make_ffn_object_id(meta->block_index, "secret", secret_id, sizeof(secret_id));
 
@@ -635,9 +642,15 @@ static TEE_Result load_fm_shape(uint32_t shape_class, const struct llm_tz_ffn_fm
     return TEE_SUCCESS;
 }
 
-static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_tensor_meta *tm, float **a, float **b)
+static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_tensor_meta *tm,
+                               float **a, float **b, uint32_t profile)
 {
     TEE_Result res;
+    uint64_t start_us = 0;
+
+    if (profile) {
+        start_us = tee_time_us();
+    }
 
     *a = TEE_Malloc((size_t)tm->a_bytes, 0);
     *b = TEE_Malloc((size_t)tm->b_bytes, 0);
@@ -657,6 +670,15 @@ static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_ten
         TEE_Free(*b);
         *a = NULL;
         *b = NULL;
+    }
+    if (profile) {
+        printf("LLM_TZ_PROFILE_TA\tload_factors_block=%u\ttensor=%s\tstatus=0x%x\ta_bytes=%llu\tb_bytes=%llu\telapsed_us=%llu\n",
+               block_index,
+               tm->tensor_name,
+               res,
+               (unsigned long long)tm->a_bytes,
+               (unsigned long long)tm->b_bytes,
+               (unsigned long long)(tee_time_us() - start_us));
     }
     return res;
 }
@@ -742,7 +764,8 @@ static TEE_Result restore_linear(const struct llm_tz_ffn_tensor_meta *tm,
                                  uint32_t block_index,
                                  const float *input, uint32_t input_size,
                                  const float *public_out, uint32_t public_size,
-                                 float *real_out, uint32_t real_size)
+                                 float *real_out, uint32_t real_size,
+                                 uint32_t profile)
 {
     float *a = NULL;
     float *b = NULL;
@@ -770,7 +793,7 @@ static TEE_Result restore_linear(const struct llm_tz_ffn_tensor_meta *tm,
     if (!tmp) {
         return TEE_ERROR_OUT_OF_MEMORY;
     }
-    res = load_factors(block_index, tm, &a, &b);
+    res = load_factors(block_index, tm, &a, &b, profile);
     if (res != TEE_SUCCESS) {
         TEE_Free(tmp);
         return res;
@@ -827,7 +850,8 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
                                      const float *x, uint32_t x_size,
                                      const float *gate_public, uint32_t gate_size,
                                      const float *up_public, uint32_t up_size,
-                                     float *hidden, uint32_t hidden_size)
+                                     float *hidden, uint32_t hidden_size,
+                                     uint32_t profile)
 {
     const struct llm_tz_ffn_tensor_meta *gate = &meta->tensors[0];
     const struct llm_tz_ffn_tensor_meta *up = &meta->tensors[1];
@@ -857,9 +881,9 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
         return TEE_ERROR_OUT_OF_MEMORY;
     }
 
-    res = restore_linear(gate, meta->block_index, x, x_size, gate_public, gate_size, gate_real, gate_size);
+    res = restore_linear(gate, meta->block_index, x, x_size, gate_public, gate_size, gate_real, gate_size, profile);
     if (res == TEE_SUCCESS) {
-        res = restore_linear(up, meta->block_index, x, x_size, up_public, up_size, up_real, up_size);
+        res = restore_linear(up, meta->block_index, x, x_size, up_public, up_size, up_real, up_size, profile);
     }
     if (res == TEE_SUCCESS) {
         for (uint32_t i = 0; i < m * gate->n; ++i) {
@@ -875,10 +899,11 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
 TEE_Result llm_tz_ffn_restore_down(const struct llm_tz_ffn_meta *meta,
                                    const float *hidden, uint32_t hidden_size,
                                    const float *down_public, uint32_t down_size,
-                                   float *out, uint32_t out_size)
+                                   float *out, uint32_t out_size,
+                                   uint32_t profile)
 {
     if (!meta || !hidden || !down_public || !out) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
-    return restore_linear(&meta->tensors[2], meta->block_index, hidden, hidden_size, down_public, down_size, out, out_size);
+    return restore_linear(&meta->tensors[2], meta->block_index, hidden, hidden_size, down_public, down_size, out, out_size, profile);
 }

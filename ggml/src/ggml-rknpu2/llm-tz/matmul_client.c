@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <tee_client_api.h>
@@ -65,6 +66,10 @@ static int g_mode;
 static int g_rknpu_fd = -1;
 static uint8_t g_rknpu_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
 static uint32_t g_probe_last_m;
+static uint64_t g_profile_restore_swiglu_calls;
+static uint64_t g_profile_restore_swiglu_ns;
+static uint64_t g_profile_restore_down_calls;
+static uint64_t g_profile_restore_down_ns;
 
 #define LLM_TZ_MODE_LAYER 1
 #define LLM_TZ_MODE_FFN   2
@@ -81,6 +86,40 @@ static uint64_t act_perm_expected_size(uint32_t channels)
 static uint64_t act_group_perm_expected_size(uint32_t n_groups)
 {
     return 72 + (uint64_t)n_groups * 2 * sizeof(uint16_t);
+}
+
+static int llm_tz_profile_enabled(void)
+{
+    const char *env = getenv("LLM_TZ_PROFILE");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void print_profile_summary(void)
+{
+    if (!llm_tz_profile_enabled()) {
+        return;
+    }
+    if (g_profile_restore_swiglu_calls) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE\trestore_swiglu_calls=%llu\trestore_swiglu_total_ms=%.3f\trestore_swiglu_avg_us=%.3f\n",
+                (unsigned long long)g_profile_restore_swiglu_calls,
+                (double)g_profile_restore_swiglu_ns / 1000000.0,
+                (double)g_profile_restore_swiglu_ns / (double)g_profile_restore_swiglu_calls / 1000.0);
+    }
+    if (g_profile_restore_down_calls) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE\trestore_down_calls=%llu\trestore_down_total_ms=%.3f\trestore_down_avg_us=%.3f\n",
+                (unsigned long long)g_profile_restore_down_calls,
+                (double)g_profile_restore_down_ns / 1000000.0,
+                (double)g_profile_restore_down_ns / (double)g_profile_restore_down_calls / 1000.0);
+    }
 }
 
 static char *read_text_file(const char *path)
@@ -671,6 +710,7 @@ static void close_session(void)
         TEEC_Result res;
         uint32_t origin = 0;
 
+        print_profile_summary();
         memset(&op, 0, sizeof(op));
         op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
         res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_CLOSE_POLICY_SESSION, &op, &origin);
@@ -1029,6 +1069,9 @@ int llm_tz_client_init(void)
         if (g_act_group_n_perms > 0) {
             fprintf(stderr, "LLM-TZ: enabled activation group permutation forward blocks=%u\n", g_act_group_n_perms);
         }
+        fprintf(stderr,
+                "LLM-TZ: protection active: TA secret restore gate, RKNPU measurement verified, FFN blocks=%u, activation group blocks=%u\n",
+                g_ffn_n_blocks, g_act_group_n_perms);
     }
     return 0;
 }
@@ -1133,6 +1176,12 @@ static uint32_t ffn_chunk_m(void)
     return (uint32_t)v;
 }
 
+static int llm_tz_debug_enabled(void)
+{
+    const char *env = getenv("LLM_TZ_DEBUG");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
 static int invoke_restore_swiglu_chunk(const float *x, const float *gate_public, const float *up_public,
                                        float *hidden, uint32_t block_index, uint32_t m, uint32_t k, uint32_t n)
 {
@@ -1141,6 +1190,7 @@ static int invoke_restore_swiglu_chunk(const float *x, const float *gate_public,
     uint32_t origin = 0;
     size_t part_size = (size_t)m * n * sizeof(float);
     float *gate_up = (float *)malloc(part_size * 2);
+    uint64_t start_ns = 0;
 
     if (!gate_up) {
         return -1;
@@ -1154,6 +1204,7 @@ static int invoke_restore_swiglu_chunk(const float *x, const float *gate_public,
                                      TEEC_MEMREF_TEMP_INPUT,
                                      TEEC_MEMREF_TEMP_OUTPUT);
     op.params[0].value.a = block_index;
+    op.params[0].value.b = llm_tz_profile_enabled() ? 1u : 0u;
     op.params[1].tmpref.buffer = (void *)(uintptr_t)x;
     op.params[1].tmpref.size = (size_t)m * k * sizeof(float);
     op.params[2].tmpref.buffer = gate_up;
@@ -1161,7 +1212,14 @@ static int invoke_restore_swiglu_chunk(const float *x, const float *gate_public,
     op.params[3].tmpref.buffer = hidden;
     op.params[3].tmpref.size = (size_t)m * n * sizeof(float);
 
+    if (llm_tz_profile_enabled()) {
+        start_ns = monotonic_ns();
+    }
     res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_RESTORE_SWIGLU, &op, &origin);
+    if (start_ns) {
+        g_profile_restore_swiglu_calls++;
+        g_profile_restore_swiglu_ns += monotonic_ns() - start_ns;
+    }
     free(gate_up);
     if (res != TEEC_SUCCESS) {
         fprintf(stderr, "LLM-TZ: restore_swiglu block=%u failed: 0x%x origin=0x%x\n",
@@ -1186,7 +1244,7 @@ int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const
     }
 
     chunk_m = ffn_chunk_m();
-    if (m > chunk_m) {
+    if (m > chunk_m && llm_tz_debug_enabled()) {
         fprintf(stderr, "LLM-TZ: restore_swiglu chunking M=%u chunk=%u\n", m, chunk_m);
     }
     while (off < m) {
@@ -1209,6 +1267,7 @@ static int invoke_restore_down_chunk(const float *hidden, const float *down_publ
     TEEC_Operation op;
     TEEC_Result res;
     uint32_t origin = 0;
+    uint64_t start_ns = 0;
 
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
@@ -1216,6 +1275,7 @@ static int invoke_restore_down_chunk(const float *hidden, const float *down_publ
                                      TEEC_MEMREF_TEMP_INPUT,
                                      TEEC_MEMREF_TEMP_OUTPUT);
     op.params[0].value.a = block_index;
+    op.params[0].value.b = llm_tz_profile_enabled() ? 1u : 0u;
     op.params[1].tmpref.buffer = (void *)(uintptr_t)hidden;
     op.params[1].tmpref.size = (size_t)m * k * sizeof(float);
     op.params[2].tmpref.buffer = (void *)(uintptr_t)down_public;
@@ -1223,7 +1283,14 @@ static int invoke_restore_down_chunk(const float *hidden, const float *down_publ
     op.params[3].tmpref.buffer = out;
     op.params[3].tmpref.size = (size_t)m * n * sizeof(float);
 
+    if (llm_tz_profile_enabled()) {
+        start_ns = monotonic_ns();
+    }
     res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_RESTORE_DOWN, &op, &origin);
+    if (start_ns) {
+        g_profile_restore_down_calls++;
+        g_profile_restore_down_ns += monotonic_ns() - start_ns;
+    }
     if (res != TEEC_SUCCESS) {
         fprintf(stderr, "LLM-TZ: restore_down block=%u failed: 0x%x origin=0x%x\n",
                 block_index, res, origin);
@@ -1247,7 +1314,7 @@ int llm_tz_client_restore_down(const float *hidden, const float *down_public, fl
     }
 
     chunk_m = ffn_chunk_m();
-    if (m > chunk_m) {
+    if (m > chunk_m && llm_tz_debug_enabled()) {
         fprintf(stderr, "LLM-TZ: restore_down chunking M=%u chunk=%u\n", m, chunk_m);
     }
     while (off < m) {
