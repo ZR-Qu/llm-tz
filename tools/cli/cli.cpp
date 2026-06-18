@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -631,6 +632,20 @@ int main(int argc, char ** argv) {
             console::log("\n");
             console::log("[ Prompt: %.1f t/s | Generation: %.1f t/s ]\n", timings.prompt_per_second, timings.predicted_per_second);
             console::set_display(DISPLAY_TYPE_RESET);
+        }
+
+        if (std::getenv("LLM_TZ_BENCH")) {
+            const char * label = std::getenv("LLM_TZ_BENCH_LABEL");
+            const double total_ms = timings.prompt_ms + timings.predicted_ms;
+            fprintf(stderr,
+                    "\nLLM_TZ_BENCH\tlabel=%s\tprompt_n=%d\tgenerated_n=%d\tttft_ms=%.3f\tgeneration_ms=%.3f\ttotal_ms=%.3f\tthroughput_tps=%.6f\n",
+                    label && label[0] ? label : "unknown",
+                    timings.prompt_n,
+                    timings.predicted_n,
+                    timings.prompt_ms,
+                    timings.predicted_ms,
+                    total_ms,
+                    timings.predicted_per_second);
         }
 
         if (params.single_turn) {

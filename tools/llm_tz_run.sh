@@ -259,7 +259,9 @@ setup_performance_profile() {
   set_sysfs_value performance /sys/class/devfreq/fdab0000.npu/governor
 }
 
-setup_performance_profile
+if [[ "${LLM_TZ_SKIP_PERF_PROFILE:-0}" != "1" ]]; then
+  setup_performance_profile
+fi
 
 case "$MODE" in
   tee)
@@ -294,6 +296,9 @@ if [[ "$MODE" == "tee" ]]; then
     LLM_TZ_POLICY="$POLICY"
     LLM_TZ_META="$RUNTIME_META"
     LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS="$ACT_GROUP_BLOCKS"
+    LLM_TZ_BENCH="${LLM_TZ_BENCH:-}"
+    LLM_TZ_BENCH_LABEL="${LLM_TZ_BENCH_LABEL:-}"
+    LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-}"
   )
   if [[ "$(id -un)" == "llmtz-runner" ]]; then
     ulimit -n 65536
