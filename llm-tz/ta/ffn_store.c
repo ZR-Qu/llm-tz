@@ -23,7 +23,23 @@ struct ffn_fm_cache_entry {
     float *b;
 };
 
+struct ffn_meta_cache_entry {
+    uint32_t valid;
+    struct llm_tz_ffn_meta meta;
+};
+
 static struct ffn_fm_cache_entry g_fm_cache[LLM_TZ_FFN_FM_MAX_SHAPES];
+static struct ffn_meta_cache_entry g_meta_cache[LLM_TZ_MAX_FFN_BLOCKS];
+
+static uint64_t g_profile_fm_calls;
+static uint64_t g_profile_fm_load_shape_us;
+static uint64_t g_profile_fm_alloc_tmp_us;
+static uint64_t g_profile_fm_copy_public_us;
+static uint64_t g_profile_fm_xa_us;
+static uint64_t g_profile_fm_tmpb_us;
+static uint64_t g_profile_swiglu_calls;
+static uint64_t g_profile_swiglu_alloc_us;
+static uint64_t g_profile_swiglu_silu_us;
 
 static uint64_t tee_time_us(void)
 {
@@ -31,6 +47,41 @@ static uint64_t tee_time_us(void)
 
     TEE_GetSystemTime(&now);
     return (uint64_t)now.seconds * 1000000ull + (uint64_t)now.millis * 1000ull;
+}
+
+void llm_tz_ffn_profile_print(void)
+{
+    if (g_profile_fm_calls) {
+        printf("LLM_TZ_PROFILE_TA\tfm_calls=%llu\tload_shape_ms=%.3f\talloc_tmp_ms=%.3f\tcopy_public_ms=%.3f\txa_ms=%.3f\ttmpb_ms=%.3f\n",
+               (unsigned long long)g_profile_fm_calls,
+               (double)g_profile_fm_load_shape_us / 1000.0,
+               (double)g_profile_fm_alloc_tmp_us / 1000.0,
+               (double)g_profile_fm_copy_public_us / 1000.0,
+               (double)g_profile_fm_xa_us / 1000.0,
+               (double)g_profile_fm_tmpb_us / 1000.0);
+    }
+    if (g_profile_swiglu_calls) {
+        printf("LLM_TZ_PROFILE_TA\tswiglu_calls=%llu\talloc_ms=%.3f\tsilu_ms=%.3f\n",
+               (unsigned long long)g_profile_swiglu_calls,
+               (double)g_profile_swiglu_alloc_us / 1000.0,
+               (double)g_profile_swiglu_silu_us / 1000.0);
+    }
+}
+
+void llm_tz_ffn_profile_snapshot(struct llm_tz_ffn_profile *profile)
+{
+    if (!profile) {
+        return;
+    }
+    profile->fm_calls = g_profile_fm_calls;
+    profile->fm_load_shape_us = g_profile_fm_load_shape_us;
+    profile->fm_alloc_tmp_us = g_profile_fm_alloc_tmp_us;
+    profile->fm_copy_public_us = g_profile_fm_copy_public_us;
+    profile->fm_xa_us = g_profile_fm_xa_us;
+    profile->fm_tmpb_us = g_profile_fm_tmpb_us;
+    profile->swiglu_calls = g_profile_swiglu_calls;
+    profile->swiglu_alloc_us = g_profile_swiglu_alloc_us;
+    profile->swiglu_silu_us = g_profile_swiglu_silu_us;
 }
 
 static void make_ffn_object_id(uint32_t block_index, const char *suffix, char *object_id, size_t object_id_size)
@@ -60,6 +111,21 @@ static void clear_fm_cache(void)
         TEE_Free(g_fm_cache[i].a);
         TEE_Free(g_fm_cache[i].b);
         TEE_MemFill(&g_fm_cache[i], 0, sizeof(g_fm_cache[i]));
+    }
+}
+
+static void invalidate_meta_cache(uint32_t block_index)
+{
+    if (block_index < LLM_TZ_MAX_FFN_BLOCKS) {
+        TEE_MemFill(&g_meta_cache[block_index], 0, sizeof(g_meta_cache[block_index]));
+    }
+}
+
+static void update_meta_cache(const struct llm_tz_ffn_meta *meta)
+{
+    if (meta && meta->block_index < LLM_TZ_MAX_FFN_BLOCKS && meta->provisioned == 1) {
+        g_meta_cache[meta->block_index].meta = *meta;
+        g_meta_cache[meta->block_index].valid = 1;
     }
 }
 
@@ -180,6 +246,7 @@ TEE_Result llm_tz_ffn_store_begin(const struct llm_tz_ffn_meta *meta)
     if (res != TEE_SUCCESS) {
         return res;
     }
+    invalidate_meta_cache(meta->block_index);
     make_ffn_object_id(meta->block_index, "meta", meta_id, sizeof(meta_id));
     make_ffn_object_id(meta->block_index, "secret", secret_id, sizeof(secret_id));
 
@@ -296,6 +363,7 @@ TEE_Result llm_tz_ffn_store_commit(void)
                                      &meta_obj);
     if (res == TEE_SUCCESS) {
         TEE_CloseObject(meta_obj);
+        update_meta_cache(&g_pending_meta);
     }
 
     g_in_progress = 0;
@@ -437,6 +505,10 @@ TEE_Result llm_tz_ffn_store_read_meta(uint32_t block_index, struct llm_tz_ffn_me
     if (block_index >= LLM_TZ_MAX_FFN_BLOCKS) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
+    if (g_meta_cache[block_index].valid) {
+        *meta = g_meta_cache[block_index].meta;
+        return TEE_SUCCESS;
+    }
     make_ffn_object_id(block_index, "meta", meta_id, sizeof(meta_id));
     TEE_Result res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE,
                                               meta_id, strlen(meta_id),
@@ -454,7 +526,11 @@ TEE_Result llm_tz_ffn_store_read_meta(uint32_t block_index, struct llm_tz_ffn_me
     if (read_bytes != sizeof(*meta) || meta->provisioned != 1) {
         return LLM_TZ_ERR_NOT_PROVISIONED;
     }
-    return validate_ffn_meta(meta);
+    res = validate_ffn_meta(meta);
+    if (res == TEE_SUCCESS) {
+        update_meta_cache(meta);
+    }
+    return res;
 }
 
 static TEE_Result read_secret(uint32_t block_index, uint64_t offset, void *dst, uint64_t size)
@@ -686,7 +762,8 @@ static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_ten
 static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
                                     const float *input, uint32_t input_size,
                                     const float *public_out, uint32_t public_size,
-                                    float *real_out, uint32_t real_size)
+                                    float *real_out, uint32_t real_size,
+                                    uint32_t profile)
 {
     const struct llm_tz_ffn_fm_shape_meta *shape = NULL;
     const float *a_pool = NULL;
@@ -694,6 +771,7 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
     float *tmp = NULL;
     TEE_Result res;
     uint32_t m;
+    uint64_t start_us = 0;
 
     if (!tm || !input || !public_out || !real_out) {
         return LLM_TZ_ERR_BAD_FORMAT;
@@ -709,7 +787,14 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
         return LLM_TZ_ERR_BAD_SHAPE;
     }
 
+    if (profile) {
+        g_profile_fm_calls++;
+        start_us = tee_time_us();
+    }
     res = load_fm_shape(tm->fm_shape_class, &shape, &a_pool, &b_pool);
+    if (profile) {
+        g_profile_fm_load_shape_us += tee_time_us() - start_us;
+    }
     if (res != TEE_SUCCESS) {
         return res;
     }
@@ -723,11 +808,23 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
         }
     }
 
+    if (profile) {
+        start_us = tee_time_us();
+    }
     tmp = TEE_Malloc((size_t)m * tm->rank * sizeof(float), 0);
+    if (profile) {
+        g_profile_fm_alloc_tmp_us += tee_time_us() - start_us;
+    }
     if (!tmp) {
         return TEE_ERROR_OUT_OF_MEMORY;
     }
+    if (profile) {
+        start_us = tee_time_us();
+    }
     TEE_MemMove(real_out, public_out, real_size);
+    if (profile) {
+        g_profile_fm_copy_public_us += tee_time_us() - start_us;
+    }
 
     for (uint32_t term = 0; term < tm->fm_terms; ++term) {
         const struct llm_tz_ffn_fm_recipe_term *recipe = &tm->fm_recipe[term];
@@ -735,6 +832,9 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
         const float *b = b_pool + (size_t)recipe->b_index * tm->rank * tm->n;
         float alpha = recipe->alpha;
 
+        if (profile) {
+            start_us = tee_time_us();
+        }
         for (uint32_t mi = 0; mi < m; ++mi) {
             for (uint32_t ri = 0; ri < tm->rank; ++ri) {
                 float acc = 0.0f;
@@ -743,6 +843,10 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
                 }
                 tmp[(size_t)mi * tm->rank + ri] = acc;
             }
+        }
+        if (profile) {
+            g_profile_fm_xa_us += tee_time_us() - start_us;
+            start_us = tee_time_us();
         }
 
         for (uint32_t mi = 0; mi < m; ++mi) {
@@ -753,6 +857,9 @@ static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,
                 }
                 real_out[(size_t)mi * tm->n + ni] -= alpha * corr;
             }
+        }
+        if (profile) {
+            g_profile_fm_tmpb_us += tee_time_us() - start_us;
         }
     }
 
@@ -777,7 +884,7 @@ static TEE_Result restore_linear(const struct llm_tz_ffn_tensor_meta *tm,
         return LLM_TZ_ERR_BAD_FORMAT;
     }
     if (tm->factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM) {
-        return restore_linear_fm(tm, input, input_size, public_out, public_size, real_out, real_size);
+        return restore_linear_fm(tm, input, input_size, public_out, public_size, real_out, real_size, profile);
     }
     if (input_size % (tm->k * sizeof(float)) != 0) {
         return LLM_TZ_ERR_BAD_SHAPE;
@@ -859,6 +966,7 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
     float *up_real = NULL;
     uint32_t m;
     TEE_Result res;
+    uint64_t start_us = 0;
 
     if (!meta || !x || !gate_public || !up_public || !hidden) {
         return LLM_TZ_ERR_BAD_FORMAT;
@@ -873,8 +981,15 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
         return LLM_TZ_ERR_BAD_SHAPE;
     }
 
+    if (profile) {
+        g_profile_swiglu_calls++;
+        start_us = tee_time_us();
+    }
     gate_real = TEE_Malloc(gate_size, 0);
     up_real = TEE_Malloc(up_size, 0);
+    if (profile) {
+        g_profile_swiglu_alloc_us += tee_time_us() - start_us;
+    }
     if (!gate_real || !up_real) {
         TEE_Free(gate_real);
         TEE_Free(up_real);
@@ -886,8 +1001,14 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
         res = restore_linear(up, meta->block_index, x, x_size, up_public, up_size, up_real, up_size, profile);
     }
     if (res == TEE_SUCCESS) {
+        if (profile) {
+            start_us = tee_time_us();
+        }
         for (uint32_t i = 0; i < m * gate->n; ++i) {
             hidden[i] = silu(gate_real[i]) * up_real[i];
+        }
+        if (profile) {
+            g_profile_swiglu_silu_us += tee_time_us() - start_us;
         }
     }
 

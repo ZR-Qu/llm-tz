@@ -25,5 +25,7 @@ TEE_Result llm_tz_ffn_restore_down(const struct llm_tz_ffn_meta *meta,
                                    const float *down_public, uint32_t down_size,
                                    float *out, uint32_t out_size,
                                    uint32_t profile);
+void llm_tz_ffn_profile_print(void);
+void llm_tz_ffn_profile_snapshot(struct llm_tz_ffn_profile *profile);
 
 #endif
