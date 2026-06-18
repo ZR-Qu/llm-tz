@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_deploy.sh --policy-id ID --work-dir DIR --llama-cli PATH --host PATH --teec-lib-dir DIR
+Usage: tools/llm_tz_deploy.sh --policy-id ID --work-dir DIR --llama-cli PATH --host PATH --teec-lib-dir DIR [--reuse-installed-artifacts]
 
 Installs the LLM-TZ runtime package and provisions the matching TA policy.
 
@@ -25,6 +25,7 @@ LLAMA_PERPLEXITY=
 LLM_TZ_HOST=
 TEEC_LIB_DIR=
 PREFIX=/opt/llm-tz
+REUSE_INSTALLED_ARTIFACTS=0
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 while (($#)); do
@@ -57,6 +58,10 @@ while (($#)); do
       PREFIX="${2:?missing --prefix value}"
       shift 2
       ;;
+    --reuse-installed-artifacts)
+      REUSE_INSTALLED_ARTIFACTS=1
+      shift
+      ;;
     --help|-h)
       usage
       exit 0
@@ -80,17 +85,27 @@ if [[ ! "$POLICY_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 2
 fi
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-  exec sudo -- "$0" \
-    --policy-id "$POLICY_ID" \
-    --work-dir "$WORK_DIR" \
-    --llama-cli "$LLAMA_CLI" \
-    --llama-perplexity "$LLAMA_PERPLEXITY" \
-    --host "$LLM_TZ_HOST" \
-    --teec-lib-dir "$TEEC_LIB_DIR" \
+  sudo_args=(
+    "$0"
+    --policy-id "$POLICY_ID"
+    --work-dir "$WORK_DIR"
+    --llama-cli "$LLAMA_CLI"
+    --llama-perplexity "$LLAMA_PERPLEXITY"
+    --host "$LLM_TZ_HOST"
+    --teec-lib-dir "$TEEC_LIB_DIR"
     --prefix "$PREFIX"
+  )
+  if [[ "$REUSE_INSTALLED_ARTIFACTS" == "1" ]]; then
+    sudo_args+=(--reuse-installed-artifacts)
+  fi
+  exec sudo -- "${sudo_args[@]}"
 fi
 
 POLICY_SRC="$WORK_DIR/policy.json"
+BIN_DIR="$PREFIX/bin"
+LIB_DIR="$PREFIX/lib"
+POLICY_DIR="$PREFIX/policies/$POLICY_ID"
+
 for path in "$POLICY_SRC" "$LLAMA_CLI" "$LLAMA_PERPLEXITY" "$LLM_TZ_HOST"; do
   if [[ ! -e "$path" ]]; then
     echo "missing required file: $path" >&2
@@ -160,12 +175,53 @@ PY
 )
 MODEL_SRC="${POLICY_PATHS[0]}"
 META_SRC="${POLICY_PATHS[1]}"
-for path in "$MODEL_SRC" "$META_SRC"; do
-  if [[ ! -f "$path" ]]; then
-    echo "missing policy artifact: $path" >&2
+MODEL_NAME="$(basename "$MODEL_SRC")"
+META_NAME="$(basename "$META_SRC")"
+POLICY_COMPLETE=1
+if [[ ! -f "$MODEL_SRC" || ! -f "$META_SRC" ]]; then
+  POLICY_COMPLETE=0
+  if [[ "$REUSE_INSTALLED_ARTIFACTS" != "1" ]]; then
+    [[ -f "$MODEL_SRC" ]] || echo "missing policy artifact: $MODEL_SRC" >&2
+    [[ -f "$META_SRC" ]] || echo "missing policy artifact: $META_SRC" >&2
+    echo "use --reuse-installed-artifacts to update runtime files while reusing installed policy artifacts" >&2
     exit 1
   fi
-done
+
+  if [[ ! -f "$POLICY_DIR/policy.json" ]]; then
+    echo "cannot reuse installed artifacts: missing $POLICY_DIR/policy.json" >&2
+    exit 1
+  fi
+
+  mapfile -t INSTALLED_POLICY_PATHS < <(python3 - "$POLICY_DIR/policy.json" <<'PY'
+import json
+import os
+import sys
+
+policy = os.path.abspath(sys.argv[1])
+base = os.path.dirname(policy)
+with open(policy, "r", encoding="utf-8") as f:
+    obj = json.load(f)
+
+def resolve(ref):
+    return ref if os.path.isabs(ref) else os.path.abspath(os.path.join(base, ref))
+
+print(resolve(obj["model"]))
+print(resolve(obj["runtime_meta"]))
+PY
+)
+  MODEL_SRC="${INSTALLED_POLICY_PATHS[0]}"
+  META_SRC="${INSTALLED_POLICY_PATHS[1]}"
+  MODEL_NAME="$(basename "$MODEL_SRC")"
+  META_NAME="$(basename "$META_SRC")"
+
+  for path in "$MODEL_SRC" "$META_SRC"; do
+    if [[ ! -f "$path" ]]; then
+      echo "cannot reuse installed artifact: $path" >&2
+      exit 1
+    fi
+  done
+  echo "reusing installed policy artifacts from $POLICY_DIR" >&2
+fi
 
 if ! getent group llmtz-runner >/dev/null; then
   groupadd --system llmtz-runner
@@ -190,10 +246,6 @@ fi
 chown root:llmtz-runner /etc/llm-tz/credentials/runner_auth.key
 chmod 0640 /etc/llm-tz/credentials/runner_auth.key
 
-BIN_DIR="$PREFIX/bin"
-LIB_DIR="$PREFIX/lib"
-POLICY_DIR="$PREFIX/policies/$POLICY_ID"
-
 install -d -o root -g root -m 0755 "$BIN_DIR" "$LIB_DIR" "$PREFIX/policies" "$POLICY_DIR"
 install -o root -g root -m 0755 "$LLAMA_CLI" "$BIN_DIR/llama-cli"
 install -o root -g root -m 0755 "$LLAMA_PERPLEXITY" "$BIN_DIR/llama-perplexity"
@@ -217,12 +269,11 @@ done < <(ldd "$LLAMA_CLI" | awk '/=> \// { print $3 }')
 chown -h root:root "$LIB_DIR"/*.so*
 find "$LIB_DIR" -type f -name '*.so*' -exec chmod 0644 {} \;
 
-MODEL_NAME="$(basename "$MODEL_SRC")"
-META_NAME="$(basename "$META_SRC")"
 install -o root -g root -m 0644 "$MODEL_SRC" "$POLICY_DIR/$MODEL_NAME"
 install -o root -g root -m 0644 "$META_SRC" "$POLICY_DIR/$META_NAME"
 
-python3 - "$PROVISION_POLICY" "$POLICY_DIR/policy.json" "$MODEL_NAME" "$META_NAME" <<'PY'
+if [[ "$POLICY_COMPLETE" == "1" ]]; then
+  python3 - "$PROVISION_POLICY" "$POLICY_DIR/policy.json" "$MODEL_NAME" "$META_NAME" <<'PY'
 import json
 import sys
 
@@ -245,8 +296,11 @@ with open(dst, "w", encoding="utf-8") as f:
     json.dump(obj, f, indent=2)
     f.write("\n")
 PY
-chown root:root "$POLICY_DIR/policy.json"
-chmod 0644 "$POLICY_DIR/policy.json"
+  chown root:root "$POLICY_DIR/policy.json"
+  chmod 0644 "$POLICY_DIR/policy.json"
+else
+  echo "keeping installed policy.json because work-dir policy artifacts are incomplete" >&2
+fi
 
 cat >/etc/llm-tz/runner.conf <<EOF
 LLAMA_CLI=$BIN_DIR/llama-cli
@@ -286,7 +340,11 @@ for path_key, hash_key in (
         raise SystemExit(f"hash mismatch for {path_key}: expected={expected} actual={actual}")
 PY
 
-env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" provision-policy "$PROVISION_POLICY"
+if [[ "$POLICY_COMPLETE" == "1" ]]; then
+  env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" provision-policy "$PROVISION_POLICY"
+else
+  echo "skipping TA policy provision because installed policy artifacts were reused" >&2
+fi
 
 runuser -u llmtz-runner -- env -i \
   HOME=/nonexistent \
