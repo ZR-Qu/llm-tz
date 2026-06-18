@@ -30,8 +30,74 @@
 #include <sys/mman.h>
 #include <sstream>
 #include <cstdint>
+#include <cstdlib>
+#include <time.h>
 
 #define UNUSED(x) (void)(x)
+
+#ifdef GGML_RKNPU2_LLM_TZ
+static uint64_t llm_tz_backend_profile_get_x_ns;
+static uint64_t llm_tz_backend_profile_get_gate_ns;
+static uint64_t llm_tz_backend_profile_get_up_ns;
+static uint64_t llm_tz_backend_profile_get_down_ns;
+static uint64_t llm_tz_backend_profile_set_hidden_ns;
+static uint64_t llm_tz_backend_profile_set_out_ns;
+static uint64_t llm_tz_backend_profile_restore_swiglu_ns;
+static uint64_t llm_tz_backend_profile_restore_down_ns;
+static uint64_t llm_tz_backend_profile_get_x_calls;
+static uint64_t llm_tz_backend_profile_get_gate_calls;
+static uint64_t llm_tz_backend_profile_get_up_calls;
+static uint64_t llm_tz_backend_profile_get_down_calls;
+static uint64_t llm_tz_backend_profile_set_hidden_calls;
+static uint64_t llm_tz_backend_profile_set_out_calls;
+static uint64_t llm_tz_backend_profile_restore_swiglu_calls;
+static uint64_t llm_tz_backend_profile_restore_down_calls;
+
+static bool llm_tz_backend_profile_enabled() {
+    const char * env = std::getenv("LLM_TZ_PROFILE");
+    return env && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+static uint64_t llm_tz_backend_profile_now_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static void llm_tz_backend_profile_print() {
+    if (!llm_tz_backend_profile_enabled()) {
+        return;
+    }
+    fprintf(stderr,
+            "LLM_TZ_PROFILE_HOST\tget_x_calls=%llu\tget_x_ms=%.3f\tget_gate_calls=%llu\tget_gate_ms=%.3f\tget_up_calls=%llu\tget_up_ms=%.3f\tget_down_calls=%llu\tget_down_ms=%.3f\n",
+            (unsigned long long) llm_tz_backend_profile_get_x_calls,
+            (double) llm_tz_backend_profile_get_x_ns / 1000000.0,
+            (unsigned long long) llm_tz_backend_profile_get_gate_calls,
+            (double) llm_tz_backend_profile_get_gate_ns / 1000000.0,
+            (unsigned long long) llm_tz_backend_profile_get_up_calls,
+            (double) llm_tz_backend_profile_get_up_ns / 1000000.0,
+            (unsigned long long) llm_tz_backend_profile_get_down_calls,
+            (double) llm_tz_backend_profile_get_down_ns / 1000000.0);
+    fprintf(stderr,
+            "LLM_TZ_PROFILE_HOST\tset_hidden_calls=%llu\tset_hidden_ms=%.3f\tset_out_calls=%llu\tset_out_ms=%.3f\trestore_swiglu_calls=%llu\trestore_swiglu_outer_ms=%.3f\trestore_down_calls=%llu\trestore_down_outer_ms=%.3f\n",
+            (unsigned long long) llm_tz_backend_profile_set_hidden_calls,
+            (double) llm_tz_backend_profile_set_hidden_ns / 1000000.0,
+            (unsigned long long) llm_tz_backend_profile_set_out_calls,
+            (double) llm_tz_backend_profile_set_out_ns / 1000000.0,
+            (unsigned long long) llm_tz_backend_profile_restore_swiglu_calls,
+            (double) llm_tz_backend_profile_restore_swiglu_ns / 1000000.0,
+            (unsigned long long) llm_tz_backend_profile_restore_down_calls,
+            (double) llm_tz_backend_profile_restore_down_ns / 1000000.0);
+}
+
+static void llm_tz_backend_profile_register() {
+    static bool registered = false;
+    if (!registered && llm_tz_backend_profile_enabled()) {
+        std::atexit(llm_tz_backend_profile_print);
+        registered = true;
+    }
+}
+#endif
 
 // --- IOMMU Domain Manager ---
 
@@ -638,6 +704,24 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 return GGML_STATUS_FAILED;
             }
             llm_tz_ffn.hidden.resize((size_t)M * K);
+            llm_tz_backend_profile_register();
+            if (llm_tz_backend_profile_enabled()) {
+                uint64_t start_ns = llm_tz_backend_profile_now_ns();
+                if (llm_tz_client_restore_swiglu(llm_tz_ffn.x.data(),
+                                                 llm_tz_ffn.gate_public.data(),
+                                                 llm_tz_ffn.up_public.data(),
+                                                 llm_tz_ffn.hidden.data(),
+                                                 (uint32_t)llm_tz_ffn_down_block,
+                                                 (uint32_t)M, llm_tz_ffn.input_k, (uint32_t)K) != 0) {
+                    return GGML_STATUS_FAILED;
+                }
+                llm_tz_backend_profile_restore_swiglu_calls++;
+                llm_tz_backend_profile_restore_swiglu_ns += llm_tz_backend_profile_now_ns() - start_ns;
+                start_ns = llm_tz_backend_profile_now_ns();
+                ggml_backend_tensor_set(src1, llm_tz_ffn.hidden.data(), 0, llm_tz_ffn.hidden.size() * sizeof(float));
+                llm_tz_backend_profile_set_hidden_calls++;
+                llm_tz_backend_profile_set_hidden_ns += llm_tz_backend_profile_now_ns() - start_ns;
+            } else {
             if (llm_tz_client_restore_swiglu(llm_tz_ffn.x.data(),
                                              llm_tz_ffn.gate_public.data(),
                                              llm_tz_ffn.up_public.data(),
@@ -647,6 +731,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 return GGML_STATUS_FAILED;
             }
             ggml_backend_tensor_set(src1, llm_tz_ffn.hidden.data(), 0, llm_tz_ffn.hidden.size() * sizeof(float));
+            }
         }
 #endif
 
@@ -977,8 +1062,20 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             llm_tz_ffn.block_index = llm_tz_ffn_gate_block;
             llm_tz_ffn.x.resize((size_t)M * K);
             llm_tz_ffn.gate_public.resize((size_t)M * N);
-            ggml_backend_tensor_get(src1, llm_tz_ffn.x.data(), 0, llm_tz_ffn.x.size() * sizeof(float));
-            ggml_backend_tensor_get(dst, llm_tz_ffn.gate_public.data(), 0, llm_tz_ffn.gate_public.size() * sizeof(float));
+            llm_tz_backend_profile_register();
+            if (llm_tz_backend_profile_enabled()) {
+                uint64_t start_ns = llm_tz_backend_profile_now_ns();
+                ggml_backend_tensor_get(src1, llm_tz_ffn.x.data(), 0, llm_tz_ffn.x.size() * sizeof(float));
+                llm_tz_backend_profile_get_x_calls++;
+                llm_tz_backend_profile_get_x_ns += llm_tz_backend_profile_now_ns() - start_ns;
+                start_ns = llm_tz_backend_profile_now_ns();
+                ggml_backend_tensor_get(dst, llm_tz_ffn.gate_public.data(), 0, llm_tz_ffn.gate_public.size() * sizeof(float));
+                llm_tz_backend_profile_get_gate_calls++;
+                llm_tz_backend_profile_get_gate_ns += llm_tz_backend_profile_now_ns() - start_ns;
+            } else {
+                ggml_backend_tensor_get(src1, llm_tz_ffn.x.data(), 0, llm_tz_ffn.x.size() * sizeof(float));
+                ggml_backend_tensor_get(dst, llm_tz_ffn.gate_public.data(), 0, llm_tz_ffn.gate_public.size() * sizeof(float));
+            }
             llm_tz_ffn.m = (uint32_t)M;
             llm_tz_ffn.input_k = (uint32_t)K;
             llm_tz_ffn.hidden_n = (uint32_t)N;
@@ -999,7 +1096,15 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 return GGML_STATUS_FAILED;
             }
             llm_tz_ffn.up_public.resize((size_t)M * N);
-            ggml_backend_tensor_get(dst, llm_tz_ffn.up_public.data(), 0, llm_tz_ffn.up_public.size() * sizeof(float));
+            llm_tz_backend_profile_register();
+            if (llm_tz_backend_profile_enabled()) {
+                uint64_t start_ns = llm_tz_backend_profile_now_ns();
+                ggml_backend_tensor_get(dst, llm_tz_ffn.up_public.data(), 0, llm_tz_ffn.up_public.size() * sizeof(float));
+                llm_tz_backend_profile_get_up_calls++;
+                llm_tz_backend_profile_get_up_ns += llm_tz_backend_profile_now_ns() - start_ns;
+            } else {
+                ggml_backend_tensor_get(dst, llm_tz_ffn.up_public.data(), 0, llm_tz_ffn.up_public.size() * sizeof(float));
+            }
             llm_tz_ffn.m = (uint32_t)M;
             llm_tz_ffn.input_k = (uint32_t)K;
             llm_tz_ffn.hidden_n = (uint32_t)N;
@@ -1018,12 +1123,31 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
             std::vector<float> down_public_host((size_t)M * N);
             std::vector<float> out_host((size_t)M * N);
-            ggml_backend_tensor_get(dst, down_public_host.data(), 0, down_public_host.size() * sizeof(float));
-            if (llm_tz_client_restore_down(llm_tz_ffn.hidden.data(), down_public_host.data(), out_host.data(),
-                                           (uint32_t)llm_tz_ffn_down_block, (uint32_t)M, (uint32_t)K, (uint32_t)N) != 0) {
-                return GGML_STATUS_FAILED;
+            llm_tz_backend_profile_register();
+            if (llm_tz_backend_profile_enabled()) {
+                uint64_t start_ns = llm_tz_backend_profile_now_ns();
+                ggml_backend_tensor_get(dst, down_public_host.data(), 0, down_public_host.size() * sizeof(float));
+                llm_tz_backend_profile_get_down_calls++;
+                llm_tz_backend_profile_get_down_ns += llm_tz_backend_profile_now_ns() - start_ns;
+                start_ns = llm_tz_backend_profile_now_ns();
+                if (llm_tz_client_restore_down(llm_tz_ffn.hidden.data(), down_public_host.data(), out_host.data(),
+                                               (uint32_t)llm_tz_ffn_down_block, (uint32_t)M, (uint32_t)K, (uint32_t)N) != 0) {
+                    return GGML_STATUS_FAILED;
+                }
+                llm_tz_backend_profile_restore_down_calls++;
+                llm_tz_backend_profile_restore_down_ns += llm_tz_backend_profile_now_ns() - start_ns;
+                start_ns = llm_tz_backend_profile_now_ns();
+                ggml_backend_tensor_set(dst, out_host.data(), 0, out_host.size() * sizeof(float));
+                llm_tz_backend_profile_set_out_calls++;
+                llm_tz_backend_profile_set_out_ns += llm_tz_backend_profile_now_ns() - start_ns;
+            } else {
+                ggml_backend_tensor_get(dst, down_public_host.data(), 0, down_public_host.size() * sizeof(float));
+                if (llm_tz_client_restore_down(llm_tz_ffn.hidden.data(), down_public_host.data(), out_host.data(),
+                                               (uint32_t)llm_tz_ffn_down_block, (uint32_t)M, (uint32_t)K, (uint32_t)N) != 0) {
+                    return GGML_STATUS_FAILED;
+                }
+                ggml_backend_tensor_set(dst, out_host.data(), 0, out_host.size() * sizeof(float));
             }
-            ggml_backend_tensor_set(dst, out_host.data(), 0, out_host.size() * sizeof(float));
             llm_tz_ffn.x.clear();
             llm_tz_ffn.gate_public.clear();
             llm_tz_ffn.up_public.clear();

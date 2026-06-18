@@ -122,6 +122,55 @@ static void print_profile_summary(void)
     }
 }
 
+static void print_ta_profile_summary(void)
+{
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+    struct llm_tz_ffn_profile profile;
+
+    if (!llm_tz_profile_enabled()) {
+        return;
+    }
+    memset(&profile, 0, sizeof(profile));
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &profile;
+    op.params[0].tmpref.size = sizeof(profile);
+    res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_GET_FFN_PROFILE, &op, &origin);
+    if (res != TEEC_SUCCESS) {
+        fprintf(stderr, "LLM_TZ_PROFILE_TA\tget_profile_failed=0x%x\torigin=0x%x\n", res, origin);
+        return;
+    }
+    if (profile.fm_calls) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_TA\tfm_calls=%llu\tload_shape_ms=%.3f\talloc_tmp_ms=%.3f\tcopy_public_ms=%.3f\txa_ms=%.3f\ttmpb_ms=%.3f\n",
+                (unsigned long long)profile.fm_calls,
+                (double)profile.fm_load_shape_us / 1000.0,
+                (double)profile.fm_alloc_tmp_us / 1000.0,
+                (double)profile.fm_copy_public_us / 1000.0,
+                (double)profile.fm_xa_us / 1000.0,
+                (double)profile.fm_tmpb_us / 1000.0);
+    }
+    if (profile.swiglu_calls) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_TA\tswiglu_calls=%llu\talloc_ms=%.3f\tsilu_ms=%.3f\n",
+                (unsigned long long)profile.swiglu_calls,
+                (double)profile.swiglu_alloc_us / 1000.0,
+                (double)profile.swiglu_silu_us / 1000.0);
+    }
+    if (profile.cmd_swiglu_calls || profile.cmd_down_calls) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_TA\tcmd_swiglu_calls=%llu\tcmd_swiglu_total_ms=%.3f\tcmd_swiglu_read_meta_ms=%.3f\tcmd_down_calls=%llu\tcmd_down_total_ms=%.3f\tcmd_down_read_meta_ms=%.3f\n",
+                (unsigned long long)profile.cmd_swiglu_calls,
+                (double)profile.cmd_swiglu_total_us / 1000.0,
+                (double)profile.cmd_swiglu_read_meta_us / 1000.0,
+                (unsigned long long)profile.cmd_down_calls,
+                (double)profile.cmd_down_total_us / 1000.0,
+                (double)profile.cmd_down_read_meta_us / 1000.0);
+    }
+}
+
 static char *read_text_file(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -711,6 +760,7 @@ static void close_session(void)
         uint32_t origin = 0;
 
         print_profile_summary();
+        print_ta_profile_summary();
         memset(&op, 0, sizeof(op));
         op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
         res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_CLOSE_POLICY_SESSION, &op, &origin);

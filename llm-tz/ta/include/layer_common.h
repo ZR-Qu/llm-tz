@@ -38,6 +38,7 @@
 #define LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY        30
 #define LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT      31
 #define LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT         32
+#define LLM_TZ_CMD_GET_FFN_PROFILE                  33
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -141,6 +142,24 @@ struct llm_tz_ffn_fm_meta {
     uint64_t data_size_bytes;
     struct llm_tz_ffn_fm_shape_meta shapes[LLM_TZ_FFN_FM_MAX_SHAPES];
     uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
+};
+
+struct llm_tz_ffn_profile {
+    uint64_t fm_calls;
+    uint64_t fm_load_shape_us;
+    uint64_t fm_alloc_tmp_us;
+    uint64_t fm_copy_public_us;
+    uint64_t fm_xa_us;
+    uint64_t fm_tmpb_us;
+    uint64_t swiglu_calls;
+    uint64_t swiglu_alloc_us;
+    uint64_t swiglu_silu_us;
+    uint64_t cmd_swiglu_calls;
+    uint64_t cmd_swiglu_total_us;
+    uint64_t cmd_swiglu_read_meta_us;
+    uint64_t cmd_down_calls;
+    uint64_t cmd_down_total_us;
+    uint64_t cmd_down_read_meta_us;
 };
 
 struct llm_tz_act_perm_meta {

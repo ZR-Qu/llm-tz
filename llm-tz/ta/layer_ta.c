@@ -20,6 +20,21 @@ struct llm_tz_ta_session_ctx {
     uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
 };
 
+static uint64_t g_profile_cmd_swiglu_calls;
+static uint64_t g_profile_cmd_swiglu_total_us;
+static uint64_t g_profile_cmd_swiglu_read_meta_us;
+static uint64_t g_profile_cmd_down_calls;
+static uint64_t g_profile_cmd_down_total_us;
+static uint64_t g_profile_cmd_down_read_meta_us;
+
+static uint64_t ta_time_us(void)
+{
+    TEE_Time now;
+
+    TEE_GetSystemTime(&now);
+    return (uint64_t)now.seconds * 1000000ull + (uint64_t)now.millis * 1000ull;
+}
+
 TEE_Result TA_CreateEntryPoint(void)
 {
     return TEE_SUCCESS;
@@ -208,6 +223,28 @@ static TEE_Result cmd_get_ffn_info(uint32_t param_types, TEE_Param params[4])
     return llm_tz_ffn_store_read_meta(params[0].value.a, (struct llm_tz_ffn_meta *)params[1].memref.buffer);
 }
 
+static TEE_Result cmd_get_ffn_profile(uint32_t param_types, TEE_Param params[4])
+{
+    struct llm_tz_ffn_profile *profile;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size < sizeof(struct llm_tz_ffn_profile)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    profile = (struct llm_tz_ffn_profile *)params[0].memref.buffer;
+    llm_tz_ffn_profile_snapshot(profile);
+    profile->cmd_swiglu_calls = g_profile_cmd_swiglu_calls;
+    profile->cmd_swiglu_total_us = g_profile_cmd_swiglu_total_us;
+    profile->cmd_swiglu_read_meta_us = g_profile_cmd_swiglu_read_meta_us;
+    profile->cmd_down_calls = g_profile_cmd_down_calls;
+    profile->cmd_down_total_us = g_profile_cmd_down_total_us;
+    profile->cmd_down_read_meta_us = g_profile_cmd_down_read_meta_us;
+    params[0].memref.size = sizeof(struct llm_tz_ffn_profile);
+    return TEE_SUCCESS;
+}
+
 static TEE_Result cmd_restore_swiglu(uint32_t param_types, TEE_Param params[4])
 {
     struct llm_tz_ffn_meta meta;
@@ -215,6 +252,9 @@ static TEE_Result cmd_restore_swiglu(uint32_t param_types, TEE_Param params[4])
     uint32_t half_size;
     const float *gate_public;
     const float *up_public;
+    uint32_t profile;
+    uint64_t cmd_start_us = 0;
+    uint64_t read_start_us = 0;
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
                                              TEE_PARAM_TYPE_MEMREF_INPUT,
                                              TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -225,29 +265,48 @@ static TEE_Result cmd_restore_swiglu(uint32_t param_types, TEE_Param params[4])
     if ((params[2].memref.size % (2 * sizeof(float))) != 0) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
+    profile = params[0].value.b;
+    if (profile) {
+        g_profile_cmd_swiglu_calls++;
+        cmd_start_us = ta_time_us();
+        read_start_us = cmd_start_us;
+    }
     res = llm_tz_ffn_store_read_meta(params[0].value.a, &meta);
+    if (profile) {
+        g_profile_cmd_swiglu_read_meta_us += ta_time_us() - read_start_us;
+    }
     if (res != TEE_SUCCESS) {
+        if (profile) {
+            g_profile_cmd_swiglu_total_us += ta_time_us() - cmd_start_us;
+        }
         return res;
     }
     half_size = params[2].memref.size / 2;
     gate_public = (const float *)params[2].memref.buffer;
     up_public = gate_public + half_size / sizeof(float);
-    return llm_tz_ffn_restore_swiglu(&meta,
-                                     (const float *)params[1].memref.buffer,
-                                     params[1].memref.size,
-                                     gate_public,
-                                     half_size,
-                                     up_public,
-                                     half_size,
-                                     (float *)params[3].memref.buffer,
-                                     params[3].memref.size,
-                                     params[0].value.b);
+    res = llm_tz_ffn_restore_swiglu(&meta,
+                                    (const float *)params[1].memref.buffer,
+                                    params[1].memref.size,
+                                    gate_public,
+                                    half_size,
+                                    up_public,
+                                    half_size,
+                                    (float *)params[3].memref.buffer,
+                                    params[3].memref.size,
+                                    profile);
+    if (profile) {
+        g_profile_cmd_swiglu_total_us += ta_time_us() - cmd_start_us;
+    }
+    return res;
 }
 
 static TEE_Result cmd_restore_down(uint32_t param_types, TEE_Param params[4])
 {
     struct llm_tz_ffn_meta meta;
     TEE_Result res;
+    uint32_t profile;
+    uint64_t cmd_start_us = 0;
+    uint64_t read_start_us = 0;
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
                                              TEE_PARAM_TYPE_MEMREF_INPUT,
                                              TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -255,18 +314,34 @@ static TEE_Result cmd_restore_down(uint32_t param_types, TEE_Param params[4])
     if (param_types != expected) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
+    profile = params[0].value.b;
+    if (profile) {
+        g_profile_cmd_down_calls++;
+        cmd_start_us = ta_time_us();
+        read_start_us = cmd_start_us;
+    }
     res = llm_tz_ffn_store_read_meta(params[0].value.a, &meta);
+    if (profile) {
+        g_profile_cmd_down_read_meta_us += ta_time_us() - read_start_us;
+    }
     if (res != TEE_SUCCESS) {
+        if (profile) {
+            g_profile_cmd_down_total_us += ta_time_us() - cmd_start_us;
+        }
         return res;
     }
-    return llm_tz_ffn_restore_down(&meta,
-                                   (const float *)params[1].memref.buffer,
-                                   params[1].memref.size,
-                                   (const float *)params[2].memref.buffer,
-                                   params[2].memref.size,
-                                   (float *)params[3].memref.buffer,
-                                   params[3].memref.size,
-                                   params[0].value.b);
+    res = llm_tz_ffn_restore_down(&meta,
+                                  (const float *)params[1].memref.buffer,
+                                  params[1].memref.size,
+                                  (const float *)params[2].memref.buffer,
+                                  params[2].memref.size,
+                                  (float *)params[3].memref.buffer,
+                                  params[3].memref.size,
+                                  profile);
+    if (profile) {
+        g_profile_cmd_down_total_us += ta_time_us() - cmd_start_us;
+    }
+    return res;
 }
 
 static TEE_Result cmd_provision_act_perm_begin(uint32_t param_types, TEE_Param params[4])
@@ -698,6 +773,7 @@ static TEE_Result cmd_close_policy_session(void *sess_ctx,
     if (!ctx->policy_active) {
         return LLM_TZ_ERR_BAD_STATE;
     }
+    llm_tz_ffn_profile_print();
     TEE_MemFill(&ctx->policy, 0, sizeof(ctx->policy));
     TEE_MemFill(ctx->driver_session_id, 0, sizeof(ctx->driver_session_id));
     TEE_MemFill(ctx->nonce, 0, sizeof(ctx->nonce));
@@ -746,6 +822,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return llm_tz_ffn_fm_store_commit();
     case LLM_TZ_CMD_GET_FFN_INFO:
         return cmd_get_ffn_info(param_types, params);
+    case LLM_TZ_CMD_GET_FFN_PROFILE:
+        return cmd_get_ffn_profile(param_types, params);
     case LLM_TZ_CMD_RESTORE_SWIGLU:
         return cmd_restore_swiglu(param_types, params);
     case LLM_TZ_CMD_RESTORE_DOWN:
