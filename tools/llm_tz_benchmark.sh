@@ -222,6 +222,7 @@ python3 - "$TMP_OUT" "$MODE" <<'PY'
 import re
 import statistics
 import sys
+import unicodedata
 
 path, mode = sys.argv[1:3]
 rows = []
@@ -246,12 +247,36 @@ def vals(key):
 def mean(key):
     return statistics.fmean(vals(key))
 
+ttft_ms_avg = mean("ttft_ms")
+total_ms_avg = mean("total_ms")
+throughput_tps_avg = mean("throughput_tps")
+
 print(
     "LLM_TZ_BENCH_SUMMARY"
     f"\tmode={mode}"
     f"\truns={len(rows)}"
-    f"\tttft_ms_avg={mean('ttft_ms'):.3f}"
-    f"\ttotal_ms_avg={mean('total_ms'):.3f}"
-    f"\tthroughput_tps_avg={mean('throughput_tps'):.6f}"
+    f"\tttft_ms_avg={ttft_ms_avg:.3f}"
+    f"\ttotal_ms_avg={total_ms_avg:.3f}"
+    f"\tthroughput_tps_avg={throughput_tps_avg:.6f}"
 )
+
+print()
+print("---LLM-TZ Benchmark---")
+
+def display_width(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+def pad_cell(text, width):
+    return text + " " * max(0, width - display_width(text))
+
+label_width = 14
+value_width = 18
+border = "+" + "-" * (label_width + 2) + "+" + "-" * (value_width + 2) + "+"
+print(border)
+print(f"| {pad_cell('指标', label_width)} | {pad_cell('数值', value_width)} |")
+print(border)
+print(f"| {pad_cell('首token延迟', label_width)} | {pad_cell(f'{ttft_ms_avg:.3f} ms', value_width)} |")
+print(f"| {pad_cell('单样本推理时间', label_width)} | {pad_cell(f'{total_ms_avg:.3f} ms', value_width)} |")
+print(f"| {pad_cell('吞吐量', label_width)} | {pad_cell(f'{throughput_tps_avg:.6f} tok/s', value_width)} |")
+print(border)
 PY

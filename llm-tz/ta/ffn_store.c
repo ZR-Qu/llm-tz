@@ -1107,7 +1107,7 @@ static TEE_Result restore_swiglu_fm_rank8(const struct llm_tz_ffn_tensor_meta *g
     }
 
     TEE_Free(up_real);
-    return TEE_SUCCESS;
+    return res;
 }
 
 TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
