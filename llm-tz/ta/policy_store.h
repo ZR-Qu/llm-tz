@@ -13,5 +13,7 @@ TEE_Result llm_tz_policy_store_write_rknpu_measurement(
     const struct llm_tz_rknpu_measurement_baseline *baseline);
 TEE_Result llm_tz_policy_store_read_rknpu_measurement(
     struct llm_tz_rknpu_measurement_baseline *baseline);
+TEE_Result llm_tz_policy_store_is_sealed(void);
+TEE_Result llm_tz_policy_store_seal(void);
 
 #endif

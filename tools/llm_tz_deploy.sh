@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_deploy.sh --policy-id ID --work-dir DIR --llama-cli PATH --host PATH --teec-lib-dir DIR [--reuse-installed-artifacts]
+Usage: tools/llm_tz_deploy.sh --policy-id ID --work-dir DIR --llama-cli PATH --host PATH --teec-lib-dir DIR [--seal]
 
 Installs the LLM-TZ runtime package and provisions the matching TA policy.
 
@@ -25,7 +25,7 @@ LLAMA_PERPLEXITY=
 LLM_TZ_HOST=
 TEEC_LIB_DIR=
 PREFIX=/opt/llm-tz
-REUSE_INSTALLED_ARTIFACTS=0
+SEAL_PROVISIONING=0
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 while (($#)); do
@@ -58,9 +58,13 @@ while (($#)); do
       PREFIX="${2:?missing --prefix value}"
       shift 2
       ;;
-    --reuse-installed-artifacts)
-      REUSE_INSTALLED_ARTIFACTS=1
+    --seal)
+      SEAL_PROVISIONING=1
       shift
+      ;;
+    --reuse-installed-artifacts)
+      echo "--reuse-installed-artifacts is no longer supported; provide a complete work-dir" >&2
+      exit 2
       ;;
     --help|-h)
       usage
@@ -95,8 +99,8 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     --teec-lib-dir "$TEEC_LIB_DIR"
     --prefix "$PREFIX"
   )
-  if [[ "$REUSE_INSTALLED_ARTIFACTS" == "1" ]]; then
-    sudo_args+=(--reuse-installed-artifacts)
+  if [[ "$SEAL_PROVISIONING" == "1" ]]; then
+    sudo_args+=(--seal)
   fi
   exec sudo -- "${sudo_args[@]}"
 fi
@@ -177,50 +181,11 @@ MODEL_SRC="${POLICY_PATHS[0]}"
 META_SRC="${POLICY_PATHS[1]}"
 MODEL_NAME="$(basename "$MODEL_SRC")"
 META_NAME="$(basename "$META_SRC")"
-POLICY_COMPLETE=1
 if [[ ! -f "$MODEL_SRC" || ! -f "$META_SRC" ]]; then
-  POLICY_COMPLETE=0
-  if [[ "$REUSE_INSTALLED_ARTIFACTS" != "1" ]]; then
-    [[ -f "$MODEL_SRC" ]] || echo "missing policy artifact: $MODEL_SRC" >&2
-    [[ -f "$META_SRC" ]] || echo "missing policy artifact: $META_SRC" >&2
-    echo "use --reuse-installed-artifacts to update runtime files while reusing installed policy artifacts" >&2
-    exit 1
-  fi
-
-  if [[ ! -f "$POLICY_DIR/policy.json" ]]; then
-    echo "cannot reuse installed artifacts: missing $POLICY_DIR/policy.json" >&2
-    exit 1
-  fi
-
-  mapfile -t INSTALLED_POLICY_PATHS < <(python3 - "$POLICY_DIR/policy.json" <<'PY'
-import json
-import os
-import sys
-
-policy = os.path.abspath(sys.argv[1])
-base = os.path.dirname(policy)
-with open(policy, "r", encoding="utf-8") as f:
-    obj = json.load(f)
-
-def resolve(ref):
-    return ref if os.path.isabs(ref) else os.path.abspath(os.path.join(base, ref))
-
-print(resolve(obj["model"]))
-print(resolve(obj["runtime_meta"]))
-PY
-)
-  MODEL_SRC="${INSTALLED_POLICY_PATHS[0]}"
-  META_SRC="${INSTALLED_POLICY_PATHS[1]}"
-  MODEL_NAME="$(basename "$MODEL_SRC")"
-  META_NAME="$(basename "$META_SRC")"
-
-  for path in "$MODEL_SRC" "$META_SRC"; do
-    if [[ ! -f "$path" ]]; then
-      echo "cannot reuse installed artifact: $path" >&2
-      exit 1
-    fi
-  done
-  echo "reusing installed policy artifacts from $POLICY_DIR" >&2
+  [[ -f "$MODEL_SRC" ]] || echo "missing policy artifact: $MODEL_SRC" >&2
+  [[ -f "$META_SRC" ]] || echo "missing policy artifact: $META_SRC" >&2
+  echo "provide a complete work-dir with policy artifacts" >&2
+  exit 1
 fi
 
 if ! getent group llmtz-runner >/dev/null; then
@@ -272,8 +237,7 @@ find "$LIB_DIR" -type f -name '*.so*' -exec chmod 0644 {} \;
 install -o root -g root -m 0644 "$MODEL_SRC" "$POLICY_DIR/$MODEL_NAME"
 install -o root -g root -m 0644 "$META_SRC" "$POLICY_DIR/$META_NAME"
 
-if [[ "$POLICY_COMPLETE" == "1" ]]; then
-  python3 - "$PROVISION_POLICY" "$POLICY_DIR/policy.json" "$MODEL_NAME" "$META_NAME" <<'PY'
+python3 - "$PROVISION_POLICY" "$POLICY_DIR/policy.json" "$MODEL_NAME" "$META_NAME" <<'PY'
 import json
 import sys
 
@@ -296,11 +260,8 @@ with open(dst, "w", encoding="utf-8") as f:
     json.dump(obj, f, indent=2)
     f.write("\n")
 PY
-  chown root:root "$POLICY_DIR/policy.json"
-  chmod 0644 "$POLICY_DIR/policy.json"
-else
-  echo "keeping installed policy.json because work-dir policy artifacts are incomplete" >&2
-fi
+chown root:root "$POLICY_DIR/policy.json"
+chmod 0644 "$POLICY_DIR/policy.json"
 
 cat >/etc/llm-tz/runner.conf <<EOF
 LLAMA_CLI=$BIN_DIR/llama-cli
@@ -337,20 +298,20 @@ for path_key, hash_key in (
     actual = sha256_file(path)
     expected = obj[hash_key]
     if actual != expected:
-        raise SystemExit(f"hash mismatch for {path_key}: expected={expected} actual={actual}")
+        raise SystemExit(f"hash mismatch for {path_key}")
 PY
 
-if [[ "$POLICY_COMPLETE" == "1" ]]; then
-  env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" provision-policy "$PROVISION_POLICY"
-else
-  echo "skipping TA policy provision because installed policy artifacts were reused" >&2
-fi
+env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" provision-policy "$PROVISION_POLICY"
 
 runuser -u llmtz-runner -- env -i \
   HOME=/nonexistent \
   PATH=/usr/bin:/bin \
   LD_LIBRARY_PATH="$LIB_DIR" \
   "$BIN_DIR/llm_tz_host" policy-session-selftest "$POLICY_DIR/policy.json"
+
+if [[ "$SEAL_PROVISIONING" == "1" ]]; then
+  env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" seal-provisioning
+fi
 
 echo "deployed LLM-TZ policy '$POLICY_ID'"
 echo "run: /usr/local/bin/llm-tz-run --mode tee --policy-id $POLICY_ID --prompt 'Hello' -n 64"
