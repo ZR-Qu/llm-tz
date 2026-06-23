@@ -95,6 +95,33 @@ static int cmd_requires_policy_session(uint32_t cmd_id)
     }
 }
 
+static int cmd_is_provisioning(uint32_t cmd_id)
+{
+    switch (cmd_id) {
+    case LLM_TZ_CMD_PROVISION_BEGIN:
+    case LLM_TZ_CMD_PROVISION_WRITE:
+    case LLM_TZ_CMD_PROVISION_COMMIT:
+    case LLM_TZ_CMD_PROVISION_FFN_BEGIN:
+    case LLM_TZ_CMD_PROVISION_FFN_WRITE:
+    case LLM_TZ_CMD_PROVISION_FFN_COMMIT:
+    case LLM_TZ_CMD_PROVISION_FFN_FM_BEGIN:
+    case LLM_TZ_CMD_PROVISION_FFN_FM_WRITE:
+    case LLM_TZ_CMD_PROVISION_FFN_FM_COMMIT:
+    case LLM_TZ_CMD_PROVISION_ACT_PERM_BEGIN:
+    case LLM_TZ_CMD_PROVISION_ACT_PERM_WRITE:
+    case LLM_TZ_CMD_PROVISION_ACT_PERM_COMMIT:
+    case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_BEGIN:
+    case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_WRITE:
+    case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_COMMIT:
+    case LLM_TZ_CMD_PROVISION_POLICY_BINDING:
+    case LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY:
+    case LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static TEE_Result cmd_provision_begin(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -517,6 +544,18 @@ static TEE_Result cmd_provision_rknpu_measurement(uint32_t param_types, TEE_Para
         (const struct llm_tz_rknpu_measurement_baseline *)params[0].memref.buffer);
 }
 
+static TEE_Result cmd_seal_provisioning(uint32_t param_types)
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_policy_store_seal();
+}
+
 static TEE_Result cmd_verify_policy_binding(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -790,6 +829,10 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                                       uint32_t param_types,
                                       TEE_Param params[4])
 {
+    if (cmd_is_provisioning(cmd_id) &&
+        llm_tz_policy_store_is_sealed() == TEE_SUCCESS) {
+        return LLM_TZ_ERR_BAD_STATE;
+    }
     if (cmd_requires_policy_session(cmd_id)) {
         TEE_Result res = require_policy_session(sess_ctx);
         if (res != TEE_SUCCESS) {
@@ -856,6 +899,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_provision_runner_auth_key(param_types, params);
     case LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT:
         return cmd_provision_rknpu_measurement(param_types, params);
+    case LLM_TZ_CMD_SEAL_PROVISIONING:
+        return cmd_seal_provisioning(param_types);
     case LLM_TZ_CMD_VERIFY_POLICY_BINDING:
         return cmd_verify_policy_binding(param_types, params);
     case LLM_TZ_CMD_OPEN_POLICY_SESSION_BEGIN:

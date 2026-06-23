@@ -162,8 +162,6 @@ for path_key, hash_key in (
     actual = sha256_file(path)
     if actual != expected:
         print(f"policy hash mismatch for {path}", file=sys.stderr)
-        print(f"expected={expected}", file=sys.stderr)
-        print(f"actual  ={actual}", file=sys.stderr)
         sys.exit(1)
 PY
 }
