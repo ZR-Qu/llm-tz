@@ -299,6 +299,7 @@ if [[ "$MODE" == "tee" ]]; then
     LLM_TZ_BENCH="${LLM_TZ_BENCH:-}"
     LLM_TZ_BENCH_LABEL="${LLM_TZ_BENCH_LABEL:-}"
     LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-}"
+    LLM_TZ_FFN_CHUNK_M="${LLM_TZ_FFN_CHUNK_M:-}"
   )
   if [[ "$(id -un)" == "llmtz-runner" ]]; then
     ulimit -n 65536

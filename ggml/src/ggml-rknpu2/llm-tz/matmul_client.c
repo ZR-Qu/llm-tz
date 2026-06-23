@@ -75,7 +75,8 @@ static uint64_t g_profile_restore_down_ns;
 #define LLM_TZ_MODE_FFN   2
 #define LLM_TZ_MODE_ACT_PERM 4
 #define LLM_TZ_MODE_ACT_GROUP_PERM 8
-#define LLM_TZ_FFN_DEFAULT_CHUNK_M 4
+#define LLM_TZ_FFN_DEFAULT_CHUNK_M 32
+#define LLM_TZ_FFN_MAX_CHUNK_M 32
 #define LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M 64
 
 static uint64_t act_perm_expected_size(uint32_t channels)
@@ -1217,11 +1218,15 @@ static uint32_t ffn_chunk_m(void)
 {
     const char *env = getenv("LLM_TZ_FFN_CHUNK_M");
     unsigned long v = 0;
-    if (env && env[0] != '\0') {
-        v = strtoul(env, NULL, 10);
-    }
-    if (v == 0 || v > 64) {
+
+    if (!env || env[0] == '\0') {
         return LLM_TZ_FFN_DEFAULT_CHUNK_M;
+    }
+    v = strtoul(env, NULL, 10);
+    if (v == 0 || v > LLM_TZ_FFN_MAX_CHUNK_M) {
+        fprintf(stderr, "LLM-TZ: invalid LLM_TZ_FFN_CHUNK_M=%s, valid range is 1..%u\n",
+                env, (unsigned)LLM_TZ_FFN_MAX_CHUNK_M);
+        return 0;
     }
     return (uint32_t)v;
 }
@@ -1294,6 +1299,9 @@ int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const
     }
 
     chunk_m = ffn_chunk_m();
+    if (chunk_m == 0) {
+        return -1;
+    }
     if (m > chunk_m && llm_tz_debug_enabled()) {
         fprintf(stderr, "LLM-TZ: restore_swiglu chunking M=%u chunk=%u\n", m, chunk_m);
     }
@@ -1364,6 +1372,9 @@ int llm_tz_client_restore_down(const float *hidden, const float *down_public, fl
     }
 
     chunk_m = ffn_chunk_m();
+    if (chunk_m == 0) {
+        return -1;
+    }
     if (m > chunk_m && llm_tz_debug_enabled()) {
         fprintf(stderr, "LLM-TZ: restore_down chunking M=%u chunk=%u\n", m, chunk_m);
     }

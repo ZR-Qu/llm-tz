@@ -30,6 +30,10 @@ struct ffn_meta_cache_entry {
 
 static struct ffn_fm_cache_entry g_fm_cache[LLM_TZ_FFN_FM_MAX_SHAPES];
 static struct ffn_meta_cache_entry g_meta_cache[LLM_TZ_MAX_FFN_BLOCKS];
+static float *g_swiglu_up_scratch;
+static uint32_t g_swiglu_up_scratch_bytes;
+static float g_silu_sigmoid_lut[4097];
+static uint32_t g_silu_sigmoid_lut_ready;
 
 static uint64_t g_profile_fm_calls;
 static uint64_t g_profile_fm_load_shape_us;
@@ -112,6 +116,40 @@ static void clear_fm_cache(void)
         TEE_Free(g_fm_cache[i].b);
         TEE_MemFill(&g_fm_cache[i], 0, sizeof(g_fm_cache[i]));
     }
+    TEE_Free(g_swiglu_up_scratch);
+    g_swiglu_up_scratch = NULL;
+    g_swiglu_up_scratch_bytes = 0;
+}
+
+static TEE_Result ensure_swiglu_up_scratch(uint32_t size, float **scratch, uint32_t profile)
+{
+    uint64_t start_us = 0;
+    float *buf;
+
+    if (!scratch || size == 0) {
+        return LLM_TZ_ERR_BAD_SHAPE;
+    }
+    if (g_swiglu_up_scratch && g_swiglu_up_scratch_bytes >= size) {
+        *scratch = g_swiglu_up_scratch;
+        return TEE_SUCCESS;
+    }
+
+    if (profile) {
+        start_us = tee_time_us();
+    }
+    buf = TEE_Malloc(size, 0);
+    if (profile) {
+        g_profile_swiglu_alloc_us += tee_time_us() - start_us;
+    }
+    if (!buf) {
+        return TEE_ERROR_OUT_OF_MEMORY;
+    }
+
+    TEE_Free(g_swiglu_up_scratch);
+    g_swiglu_up_scratch = buf;
+    g_swiglu_up_scratch_bytes = size;
+    *scratch = g_swiglu_up_scratch;
+    return TEE_SUCCESS;
 }
 
 static void invalidate_meta_cache(uint32_t block_index)
@@ -804,14 +842,14 @@ static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_
         const float *t = tmp + (size_t)mi * 8u;
         const float *pub = public_out + (size_t)mi * n;
         float *out = real_out + (size_t)mi * n;
-        const float t0 = t[0];
-        const float t1 = t[1];
-        const float t2 = t[2];
-        const float t3 = t[3];
-        const float t4 = t[4];
-        const float t5 = t[5];
-        const float t6 = t[6];
-        const float t7 = t[7];
+        const float t0 = alpha * t[0];
+        const float t1 = alpha * t[1];
+        const float t2 = alpha * t[2];
+        const float t3 = alpha * t[3];
+        const float t4 = alpha * t[4];
+        const float t5 = alpha * t[5];
+        const float t6 = alpha * t[6];
+        const float t7 = alpha * t[7];
         const float *b0 = b;
         const float *b1 = b + n;
         const float *b2 = b + (size_t)2u * n;
@@ -821,6 +859,54 @@ static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_
         const float *b6 = b + (size_t)6u * n;
         const float *b7 = b + (size_t)7u * n;
         uint32_t ni = 0;
+
+        for (; ni + 3u < n; ni += 4u) {
+            float corr0 = t0 * b0[ni + 0u];
+            float corr1 = t0 * b0[ni + 1u];
+            float corr2 = t0 * b0[ni + 2u];
+            float corr3 = t0 * b0[ni + 3u];
+
+            corr0 += t1 * b1[ni + 0u];
+            corr1 += t1 * b1[ni + 1u];
+            corr2 += t1 * b1[ni + 2u];
+            corr3 += t1 * b1[ni + 3u];
+            corr0 += t2 * b2[ni + 0u];
+            corr1 += t2 * b2[ni + 1u];
+            corr2 += t2 * b2[ni + 2u];
+            corr3 += t2 * b2[ni + 3u];
+            corr0 += t3 * b3[ni + 0u];
+            corr1 += t3 * b3[ni + 1u];
+            corr2 += t3 * b3[ni + 2u];
+            corr3 += t3 * b3[ni + 3u];
+            corr0 += t4 * b4[ni + 0u];
+            corr1 += t4 * b4[ni + 1u];
+            corr2 += t4 * b4[ni + 2u];
+            corr3 += t4 * b4[ni + 3u];
+            corr0 += t5 * b5[ni + 0u];
+            corr1 += t5 * b5[ni + 1u];
+            corr2 += t5 * b5[ni + 2u];
+            corr3 += t5 * b5[ni + 3u];
+            corr0 += t6 * b6[ni + 0u];
+            corr1 += t6 * b6[ni + 1u];
+            corr2 += t6 * b6[ni + 2u];
+            corr3 += t6 * b6[ni + 3u];
+            corr0 += t7 * b7[ni + 0u];
+            corr1 += t7 * b7[ni + 1u];
+            corr2 += t7 * b7[ni + 2u];
+            corr3 += t7 * b7[ni + 3u];
+
+            if (first_term) {
+                out[ni + 0u] = pub[ni + 0u] - corr0;
+                out[ni + 1u] = pub[ni + 1u] - corr1;
+                out[ni + 2u] = pub[ni + 2u] - corr2;
+                out[ni + 3u] = pub[ni + 3u] - corr3;
+            } else {
+                out[ni + 0u] -= corr0;
+                out[ni + 1u] -= corr1;
+                out[ni + 2u] -= corr2;
+                out[ni + 3u] -= corr3;
+            }
+        }
 
         for (; ni < n; ++ni) {
             float corr = t0 * b0[ni];
@@ -832,9 +918,9 @@ static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_
             corr += t6 * b6[ni];
             corr += t7 * b7[ni];
             if (first_term) {
-                out[ni] = pub[ni] - alpha * corr;
+                out[ni] = pub[ni] - corr;
             } else {
-                out[ni] -= alpha * corr;
+                out[ni] -= corr;
             }
         }
     }
@@ -1039,6 +1125,41 @@ static float silu(float x)
     return x / (1.0f + local_expf(-x));
 }
 
+static void init_silu_sigmoid_lut(void)
+{
+    if (g_silu_sigmoid_lut_ready) {
+        return;
+    }
+    for (uint32_t i = 0; i < 4097u; ++i) {
+        float x = -20.0f + (float)i * (40.0f / 4096.0f);
+        g_silu_sigmoid_lut[i] = 1.0f / (1.0f + local_expf(-x));
+    }
+    g_silu_sigmoid_lut_ready = 1;
+}
+
+static float silu_fast(float x)
+{
+    float pos;
+    uint32_t idx;
+    float frac;
+    float a;
+    float b;
+
+    if (x <= -20.0f) {
+        return 0.0f;
+    }
+    if (x >= 20.0f) {
+        return x;
+    }
+
+    pos = (x + 20.0f) * (4096.0f / 40.0f);
+    idx = (uint32_t)pos;
+    frac = pos - (float)idx;
+    a = g_silu_sigmoid_lut[idx];
+    b = g_silu_sigmoid_lut[idx + 1u];
+    return x * (a + (b - a) * frac);
+}
+
 static int swiglu_fm_rank8_supported(const struct llm_tz_ffn_tensor_meta *gate,
                                      const struct llm_tz_ffn_tensor_meta *up)
 {
@@ -1079,15 +1200,9 @@ static TEE_Result restore_swiglu_fm_rank8(const struct llm_tz_ffn_tensor_meta *g
         return LLM_TZ_ERR_BAD_SHAPE;
     }
 
-    if (profile) {
-        start_us = tee_time_us();
-    }
-    up_real = TEE_Malloc(up_size, 0);
-    if (profile) {
-        g_profile_swiglu_alloc_us += tee_time_us() - start_us;
-    }
-    if (!up_real) {
-        return TEE_ERROR_OUT_OF_MEMORY;
+    res = ensure_swiglu_up_scratch(up_size, &up_real, profile);
+    if (res != TEE_SUCCESS) {
+        return res;
     }
 
     res = restore_linear(gate, block_index, x, x_size, gate_public, gate_size, hidden, hidden_size, profile);
@@ -1098,15 +1213,15 @@ static TEE_Result restore_swiglu_fm_rank8(const struct llm_tz_ffn_tensor_meta *g
         if (profile) {
             start_us = tee_time_us();
         }
+        init_silu_sigmoid_lut();
         for (uint32_t i = 0; i < (uint32_t)m * gate->n; ++i) {
-            hidden[i] = silu(hidden[i]) * up_real[i];
+            hidden[i] = silu_fast(hidden[i]) * up_real[i];
         }
         if (profile) {
             g_profile_swiglu_silu_us += tee_time_us() - start_us;
         }
     }
 
-    TEE_Free(up_real);
     return res;
 }
 
