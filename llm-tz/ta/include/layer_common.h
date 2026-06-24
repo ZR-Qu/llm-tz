@@ -40,6 +40,7 @@
 #define LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT         32
 #define LLM_TZ_CMD_GET_FFN_PROFILE                  33
 #define LLM_TZ_CMD_SEAL_PROVISIONING                34
+#define LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES            35
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2

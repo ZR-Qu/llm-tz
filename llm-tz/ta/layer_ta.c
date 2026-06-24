@@ -86,6 +86,7 @@ static int cmd_requires_policy_session(uint32_t cmd_id)
     case LLM_TZ_CMD_MATMUL:
     case LLM_TZ_CMD_RESTORE_SWIGLU:
     case LLM_TZ_CMD_RESTORE_DOWN:
+    case LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES:
     case LLM_TZ_CMD_ACT_INVERSE_CHANNELS:
     case LLM_TZ_CMD_ACT_FORWARD_CHANNEL_PERM:
     case LLM_TZ_CMD_ACT_FORWARD_GROUPS:
@@ -270,6 +271,18 @@ static TEE_Result cmd_get_ffn_profile(uint32_t param_types, TEE_Param params[4])
     profile->cmd_down_read_meta_us = g_profile_cmd_down_read_meta_us;
     params[0].memref.size = sizeof(struct llm_tz_ffn_profile);
     return TEE_SUCCESS;
+}
+
+static TEE_Result cmd_preload_ffn_fm_shapes(uint32_t param_types)
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    return llm_tz_ffn_fm_preload_shapes();
 }
 
 static TEE_Result cmd_restore_swiglu(uint32_t param_types, TEE_Param params[4])
@@ -867,6 +880,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_get_ffn_info(param_types, params);
     case LLM_TZ_CMD_GET_FFN_PROFILE:
         return cmd_get_ffn_profile(param_types, params);
+    case LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES:
+        return cmd_preload_ffn_fm_shapes(param_types);
     case LLM_TZ_CMD_RESTORE_SWIGLU:
         return cmd_restore_swiglu(param_types, params);
     case LLM_TZ_CMD_RESTORE_DOWN:

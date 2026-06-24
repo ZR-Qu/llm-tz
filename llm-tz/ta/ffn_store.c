@@ -797,6 +797,28 @@ static TEE_Result load_factors(uint32_t block_index, const struct llm_tz_ffn_ten
     return res;
 }
 
+TEE_Result llm_tz_ffn_fm_preload_shapes(void)
+{
+    struct llm_tz_ffn_fm_meta fm_meta;
+    TEE_Result res;
+
+    res = read_fm_meta(&fm_meta);
+    if (res != TEE_SUCCESS) {
+        return res;
+    }
+    for (uint32_t i = 0; i < fm_meta.n_shape_classes; ++i) {
+        const struct llm_tz_ffn_fm_shape_meta *shape = NULL;
+        const float *a = NULL;
+        const float *b = NULL;
+
+        res = load_fm_shape(fm_meta.shapes[i].shape_class, &shape, &a, &b);
+        if (res != TEE_SUCCESS) {
+            return res;
+        }
+    }
+    return TEE_SUCCESS;
+}
+
 static void fm_xa_rank8(const float *input, const float *a, float *tmp, uint32_t m, uint32_t k)
 {
     for (uint32_t mi = 0; mi < m; ++mi) {
