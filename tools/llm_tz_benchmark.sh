@@ -15,6 +15,8 @@ Options:
   --llama-cli PATH      direct llama-cli path for baseline mode
   --baseline-model PATH original GGUF for baseline mode
   --skip-perf-profile   do not set CPU/GPU/NPU governors before running
+  --warm-request        measure the second request in the same llama-cli process
+  --warmup-prompt TEXT  warmup prompt for --warm-request (default: Hello)
 EOF
 }
 
@@ -28,6 +30,8 @@ LLM_TZ_RUN=/usr/local/bin/llm-tz-run
 LLAMA_CLI=
 BASELINE_MODEL=/home/radxa/file/model/Qwen3-1.7B-Q8_0.gguf
 SKIP_PERF_PROFILE=0
+WARM_REQUEST=0
+WARMUP_PROMPT=Hello
 
 EXTRA_ARGS=()
 BENCH_ARGS=(--single-turn --no-display-prompt --no-perf --skip-chat-parsing --simple-io)
@@ -73,6 +77,14 @@ while (($#)); do
       SKIP_PERF_PROFILE=1
       shift
       ;;
+    --warm-request)
+      WARM_REQUEST=1
+      shift
+      ;;
+    --warmup-prompt)
+      WARMUP_PROMPT="${2:?missing --warmup-prompt value}"
+      shift 2
+      ;;
     --help|-h)
       usage
       exit 0
@@ -93,6 +105,28 @@ if [[ -z "$MODE" ]]; then
   usage >&2
   exit 2
 fi
+
+if [[ "$WARM_REQUEST" == "1" ]]; then
+  BENCH_ARGS=(--no-display-prompt --no-perf --skip-chat-parsing --simple-io)
+fi
+
+write_warm_input() {
+  local path="$1"
+  local prompt="$2"
+
+  {
+    printf '/clear\n'
+    python3 - "$prompt" <<'PY'
+import sys
+prompt = sys.argv[1]
+lines = prompt.splitlines() or [""]
+for line in lines[:-1]:
+    print(line + "\\")
+print(lines[-1] + "/")
+PY
+    printf '/exit\n'
+  } > "$path"
+}
 
 set_sysfs_value() {
   local value="$1"
@@ -179,6 +213,9 @@ case "$MODE" in
 esac
 
 echo "mode=${MODE} policy_id=${POLICY_ID} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
+if [[ "$WARM_REQUEST" == "1" ]]; then
+  echo "warm_request=1 warmup_prompt=${WARMUP_PROMPT@Q}" >&2
+fi
 
 TMP_OUT="$(mktemp)"
 trap 'rm -f "$TMP_OUT"' EXIT
@@ -187,7 +224,34 @@ for i in $(seq 1 "$REPS"); do
   label="${MODE}-${i}"
   run_log="$(mktemp)"
   if [[ "$MODE" == "baseline" ]]; then
-    if LLM_TZ_BENCH=1 \
+    if [[ "$WARM_REQUEST" == "1" ]]; then
+      run_input="$(mktemp)"
+      write_warm_input "$run_input" "$PROMPT"
+      if LLM_TZ_BENCH=1 \
+        LLM_TZ_BENCH_LABEL="$label" \
+        "${CMD[@]}" -m "$BASELINE_MODEL" -p "$WARMUP_PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" < "$run_input" >"$run_log" 2>&1; then
+        python3 - "$run_log" "$TMP_OUT" <<'PY'
+import re
+import sys
+src, dst = sys.argv[1:3]
+text = open(src, "r", encoding="utf-8", errors="replace").read()
+matches = list(re.finditer(r"LLM_TZ_BENCH[ \t]+[^\n\r]*", text))
+if len(matches) < 2:
+    print("warm-request expected at least two LLM_TZ_BENCH rows", file=sys.stderr)
+    sys.exit(1)
+with open(dst, "a", encoding="utf-8") as f:
+    f.write(matches[-1].group(0) + "\n")
+PY
+        cat "$run_log"
+      else
+        status=$?
+        cat "$run_log"
+        cat "$run_log" >> "$TMP_OUT"
+        rm -f "$run_log" "$run_input"
+        exit "$status"
+      fi
+      rm -f "$run_input"
+    elif LLM_TZ_BENCH=1 \
       LLM_TZ_BENCH_LABEL="$label" \
       "${CMD[@]}" -m "$BASELINE_MODEL" -p "$PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" >"$run_log" 2>&1; then
       cat "$run_log"
@@ -200,7 +264,36 @@ for i in $(seq 1 "$REPS"); do
       exit "$status"
     fi
   else
-    if LLM_TZ_BENCH=1 \
+    if [[ "$WARM_REQUEST" == "1" ]]; then
+      run_input="$(mktemp)"
+      write_warm_input "$run_input" "$PROMPT"
+      if LLM_TZ_BENCH=1 \
+        LLM_TZ_BENCH_LABEL="$label" \
+        LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-}" \
+        LLM_TZ_SKIP_PERF_PROFILE=1 \
+        "${CMD[@]}" --prompt "$WARMUP_PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" < "$run_input" >"$run_log" 2>&1; then
+        python3 - "$run_log" "$TMP_OUT" <<'PY'
+import re
+import sys
+src, dst = sys.argv[1:3]
+text = open(src, "r", encoding="utf-8", errors="replace").read()
+matches = list(re.finditer(r"LLM_TZ_BENCH[ \t]+[^\n\r]*", text))
+if len(matches) < 2:
+    print("warm-request expected at least two LLM_TZ_BENCH rows", file=sys.stderr)
+    sys.exit(1)
+with open(dst, "a", encoding="utf-8") as f:
+    f.write(matches[-1].group(0) + "\n")
+PY
+        cat "$run_log"
+      else
+        status=$?
+        cat "$run_log"
+        cat "$run_log" >> "$TMP_OUT"
+        rm -f "$run_log" "$run_input"
+        exit "$status"
+      fi
+      rm -f "$run_input"
+    elif LLM_TZ_BENCH=1 \
       LLM_TZ_BENCH_LABEL="$label" \
       LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-}" \
       LLM_TZ_SKIP_PERF_PROFILE=1 \

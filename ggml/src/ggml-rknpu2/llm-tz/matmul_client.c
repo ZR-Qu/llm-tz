@@ -172,6 +172,22 @@ static void print_ta_profile_summary(void)
     }
 }
 
+static int preload_ffn_fm_shapes(void)
+{
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES, &op, &origin);
+    if (res != TEEC_SUCCESS) {
+        fprintf(stderr, "LLM-TZ: preload FFN FM shapes failed: 0x%x origin=0x%x\n", res, origin);
+        return -1;
+    }
+    return 0;
+}
+
 static char *read_text_file(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -1097,6 +1113,15 @@ int llm_tz_client_init(void)
                 ta_group_perm_meta.data_size_bytes != rt->data_size_bytes ||
                 strcmp(ta_group_perm_meta.weight_tensor, rt->weight_tensor) != 0) {
                 fprintf(stderr, "LLM-TZ: runtime activation group permutation meta does not match provisioned TA meta\n");
+                close_rknpu_fd();
+                TEEC_CloseSession(&g_sess);
+                TEEC_FinalizeContext(&g_ctx);
+                g_state = -1;
+                return -1;
+            }
+        }
+        if ((g_mode & LLM_TZ_MODE_FFN) && g_ffn_n_blocks > 0) {
+            if (preload_ffn_fm_shapes() != 0) {
                 close_rknpu_fd();
                 TEEC_CloseSession(&g_sess);
                 TEEC_FinalizeContext(&g_ctx);
