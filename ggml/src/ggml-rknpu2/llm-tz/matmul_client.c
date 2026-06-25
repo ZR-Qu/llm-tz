@@ -75,8 +75,8 @@ static uint64_t g_profile_restore_down_ns;
 #define LLM_TZ_MODE_FFN   2
 #define LLM_TZ_MODE_ACT_PERM 4
 #define LLM_TZ_MODE_ACT_GROUP_PERM 8
-#define LLM_TZ_FFN_DEFAULT_CHUNK_M 32
-#define LLM_TZ_FFN_MAX_CHUNK_M 32
+#define LLM_TZ_FFN_DEFAULT_CHUNK_M 64
+#define LLM_TZ_FFN_MAX_CHUNK_M 64
 #define LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M 64
 
 static uint64_t act_perm_expected_size(uint32_t channels)
@@ -747,8 +747,9 @@ static int load_ffn_runtime_meta_json(const char *path)
                 strcmp(runtime_transform, "tee_forward_group_permutation") != 0) {
                 goto fail;
             }
-            if (meta->channels != 2048 || meta->group_size != 32 ||
-                meta->n_groups != 64) {
+            if (meta->group_size != 32 ||
+                meta->channels % meta->group_size != 0 ||
+                meta->n_groups != meta->channels / meta->group_size) {
                 goto fail;
             }
             meta->data_size_bytes = act_group_perm_expected_size(meta->n_groups);
@@ -1327,6 +1328,11 @@ int llm_tz_client_restore_swiglu(const float *x, const float *gate_public, const
     if (chunk_m == 0) {
         return -1;
     }
+    if (llm_tz_profile_enabled()) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_SHAPE\tkind=swiglu\tblock=%u\tM=%u\tK=%u\tN=%u\tchunk_m=%u\n",
+                block_index, m, k, n, chunk_m);
+    }
     if (m > chunk_m && llm_tz_debug_enabled()) {
         fprintf(stderr, "LLM-TZ: restore_swiglu chunking M=%u chunk=%u\n", m, chunk_m);
     }
@@ -1399,6 +1405,11 @@ int llm_tz_client_restore_down(const float *hidden, const float *down_public, fl
     chunk_m = ffn_chunk_m();
     if (chunk_m == 0) {
         return -1;
+    }
+    if (llm_tz_profile_enabled()) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_SHAPE\tkind=down\tblock=%u\tM=%u\tK=%u\tN=%u\tchunk_m=%u\n",
+                block_index, m, k, n, chunk_m);
     }
     if (m > chunk_m && llm_tz_debug_enabled()) {
         fprintf(stderr, "LLM-TZ: restore_down chunking M=%u chunk=%u\n", m, chunk_m);

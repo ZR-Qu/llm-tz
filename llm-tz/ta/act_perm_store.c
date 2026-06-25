@@ -5,9 +5,6 @@
 
 #include "act_perm_store.h"
 
-#define LLM_TZ_ACT_PERM_C2_BLOCK      0
-#define LLM_TZ_ACT_PERM_C2_CHANNELS   2048
-#define LLM_TZ_ACT_PERM_C2_TOKENS     64
 #define LLM_TZ_ACT_PERM_BLOB_MAGIC    0x31504341u
 #define LLM_TZ_ACT_PERM_BLOB_VERSION  1u
 #define LLM_TZ_ACT_PERM_SEED_SIZE     32u
@@ -59,10 +56,10 @@ static TEE_Result delete_object_if_exists(const char *object_id)
 static TEE_Result validate_act_perm_meta(const struct llm_tz_act_perm_meta *meta)
 {
     if (!meta || meta->version != LLM_TZ_ACT_PERM_META_VERSION ||
-        meta->block_index != LLM_TZ_ACT_PERM_C2_BLOCK ||
+        meta->block_index >= LLM_TZ_MAX_ACT_PERM_BLOCKS ||
         meta->location_id != LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
-        meta->channels != LLM_TZ_ACT_PERM_C2_CHANNELS ||
-        meta->max_runtime_tokens != LLM_TZ_ACT_PERM_C2_TOKENS ||
+        meta->channels == 0 ||
+        meta->max_runtime_tokens == 0 ||
         meta->mode != LLM_TZ_ACT_PERM_MODE_RANDOM ||
         meta->data_size_bytes != expected_data_size(meta->channels)) {
         return LLM_TZ_ERR_BAD_FORMAT;

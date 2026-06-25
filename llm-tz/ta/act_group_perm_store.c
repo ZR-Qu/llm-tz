@@ -5,9 +5,6 @@
 
 #include "act_group_perm_store.h"
 
-#define LLM_TZ_ACT_GROUP_PERM_V26_CHANNELS    2048
-#define LLM_TZ_ACT_GROUP_PERM_V26_GROUP_SIZE  32
-#define LLM_TZ_ACT_GROUP_PERM_V26_GROUPS      64
 #define LLM_TZ_ACT_GROUP_PERM_BLOB_MAGIC      0x31504741u
 #define LLM_TZ_ACT_GROUP_PERM_BLOB_VERSION    1u
 #define LLM_TZ_ACT_GROUP_PERM_SEED_SIZE       32u
@@ -67,9 +64,9 @@ static TEE_Result validate_meta(const struct llm_tz_act_group_perm_meta *meta)
     snprintf(expected_tensor, sizeof(expected_tensor), "blk.%u.attn_output.weight", meta->block_index);
     if (!meta || meta->version != LLM_TZ_ACT_GROUP_PERM_META_VERSION ||
         meta->location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
-        meta->channels != LLM_TZ_ACT_GROUP_PERM_V26_CHANNELS ||
-        meta->group_size != LLM_TZ_ACT_GROUP_PERM_V26_GROUP_SIZE ||
-        meta->n_groups != LLM_TZ_ACT_GROUP_PERM_V26_GROUPS ||
+        meta->channels == 0 || meta->group_size == 0 ||
+        meta->channels % meta->group_size != 0 ||
+        meta->n_groups != meta->channels / meta->group_size ||
         meta->mode != LLM_TZ_ACT_GROUP_PERM_MODE_RANDOM ||
         meta->data_size_bytes != expected_data_size(meta->n_groups) ||
         strcmp(meta->weight_tensor, expected_tensor) != 0) {

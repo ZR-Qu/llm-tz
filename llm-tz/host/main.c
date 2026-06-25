@@ -1601,11 +1601,11 @@ static int command_provision_act_perm_bundle(const char *bundle_dir, size_t chun
         fprintf(stderr, "failed to parse activation permutation manifest: %s\n", manifest_path);
         goto out;
     }
-    if (meta.block_index != 0 ||
+    if (meta.block_index >= LLM_TZ_MAX_ACT_PERM_BLOCKS ||
         meta.location_id != LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
-        meta.channels != 2048 ||
-        meta.max_runtime_tokens != 64) {
-        fprintf(stderr, "v2.5 supports activation permutation block 0 channels=2048 max_runtime_tokens=64 only\n");
+        meta.channels == 0 ||
+        meta.max_runtime_tokens == 0) {
+        fprintf(stderr, "activation permutation provision requires channels>0 max_runtime_tokens>0\n");
         goto out;
     }
     if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
@@ -1620,7 +1620,7 @@ out:
     return rc;
 }
 
-static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens)
+static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens, uint32_t channels)
 {
     TEEC_Context ctx;
     TEEC_Session sess;
@@ -1629,7 +1629,6 @@ static int command_act_perm_selftest(uint32_t block_index, uint32_t n_tokens)
     float *original = NULL;
     float *permuted = NULL;
     float *restored = NULL;
-    const uint32_t channels = 2048;
     int policy_open = 0;
     int rc = -1;
 
@@ -1827,11 +1826,11 @@ static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_
             goto out;
         }
         if (meta.location_id != LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO ||
-            meta.channels != 2048 ||
-            meta.group_size != 32 ||
-            meta.n_groups != 64) {
-            fprintf(stderr, "v2.8 supports activation group permutation blocks<%u channels=2048 group_size=32 only\n",
-                    LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS);
+            meta.channels == 0 || meta.group_size == 0 ||
+            meta.channels % meta.group_size != 0 ||
+            meta.n_groups != meta.channels / meta.group_size) {
+            fprintf(stderr, "activation group permutation provision requires channels%%group_size==0 (got channels=%u group_size=%u)\n",
+                    meta.channels, meta.group_size);
             goto out;
         }
         if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
@@ -1856,14 +1855,13 @@ out:
     return rc;
 }
 
-static int command_act_group_perm_selftest(uint32_t block_index, uint32_t n_tokens)
+static int command_act_group_perm_selftest(uint32_t block_index, uint32_t n_tokens, uint32_t channels)
 {
     TEEC_Context ctx;
     TEEC_Session sess;
     TEEC_Operation op;
     float *original = NULL;
     float *forward = NULL;
-    const uint32_t channels = 2048;
     const uint32_t group_size = 32;
     int policy_open = 0;
     int rc = -1;
@@ -2064,13 +2062,13 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s provision-protected-linear protected_linear.meta.json protected_linear.bin [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-protected-linear-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-act-perm-bundle secrets_dir [chunk_size]\n", argv0);
-    fprintf(stderr, "  %s act-perm-selftest block_index n_tokens\n", argv0);
+    fprintf(stderr, "  %s act-perm-selftest block_index n_tokens [channels]\n", argv0);
     fprintf(stderr, "  %s provision-act-group-perm-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-policy policy.json [chunk_size]\n", argv0);
     fprintf(stderr, "  %s seal-provisioning\n", argv0);
     fprintf(stderr, "  %s provision-rknpu-measurement driver_version_code text_size text_sha256\n", argv0);
     fprintf(stderr, "  %s policy-session-selftest policy.json\n", argv0);
-    fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens\n", argv0);
+    fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens [channels]\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
     fprintf(stderr, "  %s protected-linear-info [block_index]\n", argv0);
     fprintf(stderr, "  %s matmul-test protected_layer.meta.json\n", argv0);
@@ -2130,12 +2128,17 @@ int main(int argc, char **argv)
         return command_provision_act_perm_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "act-perm-selftest") == 0) {
-        if (argc != 4) {
+        uint32_t channels = 2048;
+        if (argc < 4 || argc > 5) {
             usage(argv[0]);
             return 1;
         }
+        if (argc == 5) {
+            channels = (uint32_t)strtoul(argv[4], NULL, 10);
+        }
         return command_act_perm_selftest((uint32_t)strtoul(argv[2], NULL, 10),
-                                         (uint32_t)strtoul(argv[3], NULL, 10)) == 0 ? 0 : 1;
+                                         (uint32_t)strtoul(argv[3], NULL, 10),
+                                         channels) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "provision-act-group-perm-bundle") == 0) {
         size_t chunk_size = DEFAULT_CHUNK_SIZE;
@@ -2149,12 +2152,17 @@ int main(int argc, char **argv)
         return command_provision_act_group_perm_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "act-group-perm-selftest") == 0) {
-        if (argc != 4) {
+        uint32_t channels = 2048;
+        if (argc < 4 || argc > 5) {
             usage(argv[0]);
             return 1;
         }
+        if (argc == 5) {
+            channels = (uint32_t)strtoul(argv[4], NULL, 10);
+        }
         return command_act_group_perm_selftest((uint32_t)strtoul(argv[2], NULL, 10),
-                                               (uint32_t)strtoul(argv[3], NULL, 10)) == 0 ? 0 : 1;
+                                               (uint32_t)strtoul(argv[3], NULL, 10),
+                                               channels) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "provision-policy") == 0) {
         size_t chunk_size = DEFAULT_CHUNK_SIZE;

@@ -154,8 +154,6 @@ def main():
     parser.add_argument("--seed", type=int, default=20260601)
     args = parser.parse_args()
 
-    if args.channels != 2048 or args.group_size != Q8_0_QK:
-        raise SystemExit("v2.8 supports channels=2048 group_size=32 only")
     if args.channels % args.group_size != 0:
         raise SystemExit("channels must be divisible by group-size")
 
@@ -173,8 +171,8 @@ def main():
         if args.block < 0:
             raise SystemExit("--block must be non-negative")
         block_indices = [args.block]
-    if any(block >= 32 for block in block_indices):
-        raise SystemExit("v2.6 runtime supports block indices < 32")
+    if any(block >= 48 for block in block_indices):
+        raise SystemExit("v2.6 runtime supports block indices < 48")
 
     shutil.copyfile(args.model, args.public_model)
 
@@ -192,8 +190,8 @@ def main():
         if cols != args.channels:
             raise SystemExit(f"{tensor.name}: expected input channels={args.channels}, got {cols}")
         n_groups = cols // args.group_size
-        if n_groups != 64:
-            raise SystemExit(f"{tensor.name}: expected 64 Q8_0 groups, got {n_groups}")
+        if cols % args.group_size != 0:
+            raise SystemExit(f"{tensor.name}: channels {cols} not divisible by group-size {args.group_size}")
 
         seed_material = hashlib.sha256(f"{args.seed}|{tensor_name}|group-perm".encode("utf-8")).digest()
         perm, inv_perm = build_perm(n_groups, int.from_bytes(seed_material[:8], "little", signed=False))

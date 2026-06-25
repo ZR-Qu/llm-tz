@@ -99,10 +99,8 @@ def main():
 
     if args.block != 0:
         raise SystemExit("v2.5 supports block 0 only")
-    if args.channels != 2048:
-        raise SystemExit("v2.5 supports channels=2048 only")
-    if args.max_runtime_tokens != 64:
-        raise SystemExit("v2.5 supports max_runtime_tokens=64 only")
+    if args.channels % 32 != 0:
+        raise SystemExit("channels must be divisible by 32 (group_size)")
 
     location_id = LOCATION_ATTN_OUT_BEFORE_WO
     if args.seed_hex is None:
