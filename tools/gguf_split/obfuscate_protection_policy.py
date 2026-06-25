@@ -8,10 +8,26 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "gguf-py"))
 PROTECTED_LINEAR_TOOL = Path(__file__).resolve().with_name("obfuscate_protected_linear.py")
 ACTIVATION_PERM_TOOL = Path(__file__).resolve().with_name("obfuscate_activation_permutation.py")
 LLM_TZ_TA_UUID = "8aaaf200-2450-4d0e-8f0b-2b55566d1101"
 LLM_TZ_POLICY_COMMAND_VERSION = 1
+
+
+def read_gguf_attn_output_channels(model_path):
+    """Return the activation channels before Wo by reading blk.0.attn_output.weight shape[0]."""
+    try:
+        from gguf.gguf_reader import GGUFReader
+        reader = GGUFReader(model_path)
+        for tensor in reader.tensors:
+            if tensor.name == "blk.0.attn_output.weight":
+                channels = int(tensor.shape[0])
+                print(f"auto-detected activation channels from blk.0.attn_output.weight shape[0]: {channels}", flush=True)
+                return channels
+        raise SystemExit(f"tensor blk.0.attn_output.weight not found in: {model_path}")
+    except ImportError:
+        raise SystemExit("cannot auto-detect --channels: gguf-py not available; pass --channels explicitly")
 
 
 def run_step(argv):
@@ -155,6 +171,8 @@ def main():
     parser.add_argument("--delta-limit-ratio", type=float, default=0.25)
     parser.add_argument("--cornerstone-count", type=int, default=4)
     parser.add_argument("--fm-terms", type=int, default=2)
+    parser.add_argument("--channels", type=int, default=0, help="activation embedding channels; auto-detected from model if 0 (default)")
+    parser.add_argument("--group-size", type=int, default=32, help="activation group permutation group size")
     parser.add_argument("--protected-linear-seed", type=int, default=20260526)
     parser.add_argument("--activation-seed", type=int, default=20260601)
     parser.add_argument("--keep-intermediate", action="store_true", help="keep the intermediate protected-linear GGUF")
@@ -175,6 +193,9 @@ def main():
 
     if args.model is None:
         raise SystemExit("model is required unless --policy-only is used")
+
+    channels = args.channels if args.channels != 0 else read_gguf_attn_output_channels(args.model)
+    print(f"activation channels: {channels} (group_size={args.group_size})", flush=True)
 
     stem = args.public_model.stem
     tmp_model = args.public_model.with_name(f".{stem}.protected_linear.tmp.gguf")
@@ -210,8 +231,8 @@ def main():
         "--secret-dir", args.secret_dir,
         "--runtime-meta", act_meta_path,
         "--blocks", args.act_blocks,
-        "--channels", 2048,
-        "--group-size", 32,
+        "--channels", channels,
+        "--group-size", args.group_size,
         "--max-runtime-tokens", 64,
         "--seed", args.activation_seed,
     ]

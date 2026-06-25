@@ -20,7 +20,7 @@ from gguf.gguf_reader import GGUFReader  # noqa: E402
 
 Q8_0_BLOCK_SIZE = 34
 Q8_0_QK = 32
-MAX_FFN_BLOCKS = 32
+MAX_FFN_BLOCKS = 48
 EPS = 1e-8
 FACTOR_MODE_LOW_RANK = 0
 FACTOR_MODE_FM = 1
