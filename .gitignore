@@ -145,3 +145,16 @@ poetry.toml
 /.windsurf/
 # emscripten
 a.out.*
+
+# LLM-TZ demo local dependencies and build outputs
+/demo/backend/.venv/
+/demo/backend/__pycache__/
+/demo/backend/*/__pycache__/
+/demo/frontend/node_modules/
+/demo/frontend/dist/
+
+# LLM-TZ attack validation runtime outputs
+/AttackValidation/reports/latest.json
+/AttackValidation/reports/samples/*.log
+/AttackValidation/tmp/*
+!/AttackValidation/tmp/.gitkeep
