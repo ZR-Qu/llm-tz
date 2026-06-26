@@ -1,0 +1,33 @@
+project_root: /home/radxa/file/rk-llama.cpp
+
+commands:
+  llama_cli: /home/radxa/file/rk-llama.cpp/build-llmtz/bin/llama-cli
+  llm_tz_run: sudo -n /usr/local/bin/llm-tz-run
+
+models:
+  default: qwen3_1_7b
+  qwen3_1_7b:
+    display_name: Qwen3-1.7B-Q8_0
+    baseline_model: /home/radxa/file/model/Qwen3-1.7B-Q8_0.gguf
+    policy_id: qwen3-1.7b-v2.13-eval
+    protected_ffn_blocks: 28
+    activation_group_blocks: 3
+  qwen3_4b:
+    display_name: Qwen3-4B-Q8_0
+    baseline_model: /home/radxa/Qwen3-4B-Q8_0.gguf
+    policy_id: qwen3-4b-act3
+    protected_ffn_blocks: 36
+    activation_group_blocks: 3
+
+timeouts:
+  infer_seconds: 300
+  compare_seconds: 600
+
+demo:
+  default_mode: tee
+  infer_default_n_predict: 2048
+  public_only_compare_n_predict: 48
+  protected_default_n_predict: 2048
+  protected_max_n_predict: 2048
+  public_only_idle_seconds: 8
+  max_log_lines: 100
