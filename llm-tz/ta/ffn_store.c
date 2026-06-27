@@ -819,7 +819,43 @@ TEE_Result llm_tz_ffn_fm_preload_shapes(void)
     return TEE_SUCCESS;
 }
 
-static void fm_xa_rank8(const float *input, const float *a, float *tmp, uint32_t m, uint32_t k)
+static void fm_xa_rank8_decode(const float *input, const float *a, float *tmp, uint32_t k)
+{
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    float acc4 = 0.0f;
+    float acc5 = 0.0f;
+    float acc6 = 0.0f;
+    float acc7 = 0.0f;
+
+    for (uint32_t ki = 0; ki < k; ++ki) {
+        const float xv = input[ki];
+        const float *ar = a + (size_t)ki * 8u;
+
+        acc0 += xv * ar[0];
+        acc1 += xv * ar[1];
+        acc2 += xv * ar[2];
+        acc3 += xv * ar[3];
+        acc4 += xv * ar[4];
+        acc5 += xv * ar[5];
+        acc6 += xv * ar[6];
+        acc7 += xv * ar[7];
+    }
+
+    tmp[0] = acc0;
+    tmp[1] = acc1;
+    tmp[2] = acc2;
+    tmp[3] = acc3;
+    tmp[4] = acc4;
+    tmp[5] = acc5;
+    tmp[6] = acc6;
+    tmp[7] = acc7;
+}
+
+static void __attribute__((optimize("O1")))
+fm_xa_rank8_prefill(const float *input, const float *a, float *tmp, uint32_t m, uint32_t k)
 {
     for (uint32_t mi = 0; mi < m; ++mi) {
         const float *x = input + (size_t)mi * k;
@@ -857,8 +893,104 @@ static void fm_xa_rank8(const float *input, const float *a, float *tmp, uint32_t
     }
 }
 
-static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_out, float alpha,
-                          float *real_out, uint32_t m, uint32_t n, uint32_t first_term)
+static void fm_xa_rank8(const float *input, const float *a, float *tmp, uint32_t m, uint32_t k)
+{
+    if (m == 1) {
+        fm_xa_rank8_decode(input, a, tmp, k);
+        return;
+    }
+    fm_xa_rank8_prefill(input, a, tmp, m, k);
+}
+
+static void fm_tmpb_rank8_decode(const float *tmp, const float *b, const float *public_out, float alpha,
+                                 float *real_out, uint32_t n, uint32_t first_term)
+{
+    const float t0 = alpha * tmp[0];
+    const float t1 = alpha * tmp[1];
+    const float t2 = alpha * tmp[2];
+    const float t3 = alpha * tmp[3];
+    const float t4 = alpha * tmp[4];
+    const float t5 = alpha * tmp[5];
+    const float t6 = alpha * tmp[6];
+    const float t7 = alpha * tmp[7];
+    const float *b0 = b;
+    const float *b1 = b + n;
+    const float *b2 = b + (size_t)2u * n;
+    const float *b3 = b + (size_t)3u * n;
+    const float *b4 = b + (size_t)4u * n;
+    const float *b5 = b + (size_t)5u * n;
+    const float *b6 = b + (size_t)6u * n;
+    const float *b7 = b + (size_t)7u * n;
+    uint32_t ni = 0;
+
+    for (; ni + 3u < n; ni += 4u) {
+        float corr0 = t0 * b0[ni + 0u];
+        float corr1 = t0 * b0[ni + 1u];
+        float corr2 = t0 * b0[ni + 2u];
+        float corr3 = t0 * b0[ni + 3u];
+
+        corr0 += t1 * b1[ni + 0u];
+        corr1 += t1 * b1[ni + 1u];
+        corr2 += t1 * b1[ni + 2u];
+        corr3 += t1 * b1[ni + 3u];
+        corr0 += t2 * b2[ni + 0u];
+        corr1 += t2 * b2[ni + 1u];
+        corr2 += t2 * b2[ni + 2u];
+        corr3 += t2 * b2[ni + 3u];
+        corr0 += t3 * b3[ni + 0u];
+        corr1 += t3 * b3[ni + 1u];
+        corr2 += t3 * b3[ni + 2u];
+        corr3 += t3 * b3[ni + 3u];
+        corr0 += t4 * b4[ni + 0u];
+        corr1 += t4 * b4[ni + 1u];
+        corr2 += t4 * b4[ni + 2u];
+        corr3 += t4 * b4[ni + 3u];
+        corr0 += t5 * b5[ni + 0u];
+        corr1 += t5 * b5[ni + 1u];
+        corr2 += t5 * b5[ni + 2u];
+        corr3 += t5 * b5[ni + 3u];
+        corr0 += t6 * b6[ni + 0u];
+        corr1 += t6 * b6[ni + 1u];
+        corr2 += t6 * b6[ni + 2u];
+        corr3 += t6 * b6[ni + 3u];
+        corr0 += t7 * b7[ni + 0u];
+        corr1 += t7 * b7[ni + 1u];
+        corr2 += t7 * b7[ni + 2u];
+        corr3 += t7 * b7[ni + 3u];
+
+        if (first_term) {
+            real_out[ni + 0u] = public_out[ni + 0u] - corr0;
+            real_out[ni + 1u] = public_out[ni + 1u] - corr1;
+            real_out[ni + 2u] = public_out[ni + 2u] - corr2;
+            real_out[ni + 3u] = public_out[ni + 3u] - corr3;
+        } else {
+            real_out[ni + 0u] -= corr0;
+            real_out[ni + 1u] -= corr1;
+            real_out[ni + 2u] -= corr2;
+            real_out[ni + 3u] -= corr3;
+        }
+    }
+
+    for (; ni < n; ++ni) {
+        float corr = t0 * b0[ni];
+        corr += t1 * b1[ni];
+        corr += t2 * b2[ni];
+        corr += t3 * b3[ni];
+        corr += t4 * b4[ni];
+        corr += t5 * b5[ni];
+        corr += t6 * b6[ni];
+        corr += t7 * b7[ni];
+        if (first_term) {
+            real_out[ni] = public_out[ni] - corr;
+        } else {
+            real_out[ni] -= corr;
+        }
+    }
+}
+
+static void __attribute__((optimize("O1")))
+fm_tmpb_rank8_prefill(const float *tmp, const float *b, const float *public_out, float alpha,
+                      float *real_out, uint32_t m, uint32_t n, uint32_t first_term)
 {
     for (uint32_t mi = 0; mi < m; ++mi) {
         const float *t = tmp + (size_t)mi * 8u;
@@ -946,6 +1078,16 @@ static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_
             }
         }
     }
+}
+
+static void fm_tmpb_rank8(const float *tmp, const float *b, const float *public_out, float alpha,
+                          float *real_out, uint32_t m, uint32_t n, uint32_t first_term)
+{
+    if (m == 1) {
+        fm_tmpb_rank8_decode(tmp, b, public_out, alpha, real_out, n, first_term);
+        return;
+    }
+    fm_tmpb_rank8_prefill(tmp, b, public_out, alpha, real_out, m, n, first_term);
 }
 
 static TEE_Result restore_linear_fm(const struct llm_tz_ffn_tensor_meta *tm,

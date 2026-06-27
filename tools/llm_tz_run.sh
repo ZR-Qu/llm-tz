@@ -296,9 +296,17 @@ if [[ "$MODE" == "tee" ]]; then
     LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS="$ACT_GROUP_BLOCKS"
     LLM_TZ_BENCH="${LLM_TZ_BENCH:-}"
     LLM_TZ_BENCH_LABEL="${LLM_TZ_BENCH_LABEL:-}"
-    LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-}"
     LLM_TZ_FFN_CHUNK_M="${LLM_TZ_FFN_CHUNK_M:-}"
   )
+  if [[ -n "${LLM_TZ_PROFILE:-}" ]]; then
+    tee_env+=(LLM_TZ_PROFILE="$LLM_TZ_PROFILE")
+  fi
+  if [[ -n "${LLM_TZ_PROFILE_SCHED:-}" ]]; then
+    tee_env+=(LLM_TZ_PROFILE_SCHED="$LLM_TZ_PROFILE_SCHED")
+  fi
+  if [[ -n "${LLM_TZ_PROFILE_SCHED_SPLITS:-}" ]]; then
+    tee_env+=(LLM_TZ_PROFILE_SCHED_SPLITS="$LLM_TZ_PROFILE_SCHED_SPLITS")
+  fi
   if [[ "$(id -un)" == "llmtz-runner" ]]; then
     ulimit -n 65536
     if (( $(ulimit -n) < 65536 )); then
