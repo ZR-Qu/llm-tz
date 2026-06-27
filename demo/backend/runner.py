@@ -126,12 +126,18 @@ class CommandRunner:
         t = threading.Thread(target=reader, daemon=True)
         t.start()
         try:
+            started_at = time.monotonic()
             last_data = 0.0
             while True:
                 try:
                     chunk = q.get(timeout=0.1)
                 except Empty:
                     if proc.poll() is not None:
+                        break
+                    if not last_data and time.monotonic() - started_at > timeout:
+                        stop_event.set()
+                        self._terminate_proc(proc)
+                        yield f"\n[推理超时：{timeout} 秒无数据输出，进程已中止]\n"
                         break
                     if last_data and time.monotonic() - last_data > idle_timeout:
                         stop_event.set()

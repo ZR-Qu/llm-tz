@@ -2,18 +2,20 @@ import { FileText, MessageSquareText, Settings, ShieldCheck, TerminalSquare } fr
 import type { Mode } from "../api/client";
 
 const navItems = [
-  { label: "Chat Demo", icon: MessageSquareText, active: true },
+  { id: "chat", label: "Chat Demo", icon: MessageSquareText },
   { label: "系统概览", icon: ShieldCheck },
   { label: "Logs", icon: TerminalSquare },
-  { label: "Attack Lab", icon: FileText, planned: true },
+  { id: "attack", label: "Attack Lab", icon: FileText },
   { label: "设置", icon: Settings },
 ];
 
 type Props = {
   mode: Mode;
+  activeView: "chat" | "attack";
+  onViewChange: (view: "chat" | "attack") => void;
 };
 
-export function Sidebar({ mode }: Props) {
+export function Sidebar({ mode, activeView, onViewChange }: Props) {
   return (
     <aside className="flex h-screen w-[232px] shrink-0 flex-col border-r border-zinc-200 bg-[#fbfbfb] px-3 py-4">
       <div className="mb-7 flex items-center gap-3 px-2">
@@ -29,23 +31,24 @@ export function Sidebar({ mode }: Props) {
       <nav className="space-y-1">
         {navItems.map((item) => {
           const Icon = item.icon;
+          const active = item.id === activeView;
           return (
             <button
               key={item.label}
               className={`flex h-10 w-full items-center justify-between rounded-lg px-3 text-sm transition ${
-                item.active ? "bg-[#eef5f0] text-zinc-950" : "text-zinc-600 hover:bg-zinc-100"
+                active ? "bg-[#eef5f0] text-zinc-950" : "text-zinc-600 hover:bg-zinc-100"
               }`}
               type="button"
+              onClick={() => {
+                if (item.id === "chat" || item.id === "attack") {
+                  onViewChange(item.id);
+                }
+              }}
             >
               <span className="flex items-center gap-3">
                 <Icon size={17} strokeWidth={1.5} />
                 {item.label}
               </span>
-              {item.planned ? (
-                <span className="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] text-zinc-500">
-                  Planned
-                </span>
-              ) : null}
             </button>
           );
         })}

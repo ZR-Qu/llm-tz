@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from config import load_config
 from log_parser import extract_output, parse_evidence, parse_metrics, parse_trust, tail_lines
 from runner import CommandRunner
-from schemas import CompareRequest, CompareResponse, CompareResult, InferRequest, InferResponse, Metrics
+from schemas import AttackName, AttackReport, AttackResult, AttackSummary, CompareRequest, CompareResponse, CompareResult, InferRequest, InferResponse, Metrics
 
 
 config = load_config()
@@ -102,29 +104,32 @@ async def infer_stream(mode: str, prompt: str, n_predict: int | None = None) -> 
 
     async def events():
         async with inference_lock:
-            combined = []
-            yield _sse("start", {"mode": mode})
-            for chunk in runner.stream(mode, prompt, count, config.infer_seconds):
-                combined.append(chunk)
-                yield _sse("chunk", {"text": chunk})
-                await asyncio.sleep(0)
-            text = "".join(combined)
-            trust = None
-            if mode == "tee":
-                trust = parse_trust(text, config.model.protected_ffn_blocks, config.model.activation_group_blocks)
-                _mark_verified()
-            result = InferResponse(
-                mode=mode,
-                status="success",
-                output=extract_output(text),
-                raw_output=_visible_text(text),
-                metrics=parse_metrics(text),
-                trust=trust,
-                evidence=parse_evidence(text),
-                logs=tail_lines(text, config.max_log_lines),
-            )
-            _remember_logs(text)
-            yield _sse("done", result.model_dump())
+            try:
+                combined = []
+                yield _sse("start", {"mode": mode})
+                for chunk in runner.stream(mode, prompt, count, config.infer_seconds):
+                    combined.append(chunk)
+                    yield _sse("chunk", {"text": chunk})
+                    await asyncio.sleep(0)
+                text = "".join(combined)
+                trust = None
+                if mode == "tee":
+                    trust = parse_trust(text, config.model.protected_ffn_blocks, config.model.activation_group_blocks)
+                    _mark_verified()
+                result = InferResponse(
+                    mode=mode,
+                    status="success",
+                    output=extract_output(text),
+                    raw_output=_visible_text(text),
+                    metrics=parse_metrics(text),
+                    trust=trust,
+                    evidence=parse_evidence(text),
+                    logs=tail_lines(text, config.max_log_lines),
+                )
+                _remember_logs(text)
+                yield _sse("done", result.model_dump())
+            finally:
+                runner.stop_current()
 
     return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -170,31 +175,34 @@ async def compare_stream(prompt: str, n_predict: int | None = None) -> Streaming
 
     async def events():
         async with inference_lock:
-            combined = []
-            for mode, semantic, count in (
-                ("public-only", "degraded", config.public_only_compare_n_predict),
-                ("tee", "restored", protected_n),
-            ):
-                yield _sse("phase_start", {"phase": mode})
-                phase_text = []
-                for line in runner.stream(mode, prompt, count, config.compare_seconds):
-                    combined.append(line)
-                    phase_text.append(line)
-                    yield _sse("chunk", {"phase": mode, "text": line})
-                    await asyncio.sleep(0)
-                metrics = parse_metrics("".join(phase_text))
-                yield _sse(
-                    "phase_done",
-                    {
-                        "phase": mode,
-                        "semantic_status": semantic,
-                        "metrics": metrics.model_dump(),
-                        "evidence": parse_evidence("".join(phase_text)),
-                    },
-                )
-            _remember_logs("".join(combined))
-            _mark_verified()
-            yield _sse("done", {"status": "success"})
+            try:
+                combined = []
+                for mode, semantic, count in (
+                    ("public-only", "degraded", config.public_only_compare_n_predict),
+                    ("tee", "restored", protected_n),
+                ):
+                    yield _sse("phase_start", {"phase": mode})
+                    phase_text = []
+                    for line in runner.stream(mode, prompt, count, config.compare_seconds):
+                        combined.append(line)
+                        phase_text.append(line)
+                        yield _sse("chunk", {"phase": mode, "text": line})
+                        await asyncio.sleep(0)
+                    metrics = parse_metrics("".join(phase_text))
+                    yield _sse(
+                        "phase_done",
+                        {
+                            "phase": mode,
+                            "semantic_status": semantic,
+                            "metrics": metrics.model_dump(),
+                            "evidence": parse_evidence("".join(phase_text)),
+                        },
+                    )
+                _remember_logs("".join(combined))
+                _mark_verified()
+                yield _sse("done", {"status": "success"})
+            finally:
+                runner.stop_current()
 
     return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -202,6 +210,30 @@ async def compare_stream(prompt: str, n_predict: int | None = None) -> Streaming
 @app.get("/api/logs/recent")
 def logs_recent() -> dict[str, object]:
     return {"logs": recent_logs[-config.max_log_lines :], "truncated": len(recent_logs) > config.max_log_lines}
+
+
+@app.post("/api/attack/recommended", response_model=AttackReport)
+async def run_attack_recommended() -> AttackReport:
+    return await _run_attack("recommended")
+
+
+@app.post("/api/attack/all", response_model=AttackReport)
+async def run_attack_all() -> AttackReport:
+    return await _run_attack("all")
+
+
+@app.get("/api/attack/latest", response_model=AttackReport)
+def attack_latest() -> AttackReport:
+    report = _load_attack_report()
+    if report is None:
+        raise HTTPException(status_code=404, detail="No attack report is available.")
+    report.fallback = True
+    return report
+
+
+@app.post("/api/attack/{name}", response_model=AttackReport)
+async def run_attack(name: AttackName) -> AttackReport:
+    return await _run_attack(name)
 
 
 def _compare_result(mode: str, semantic: str, n_predict: int, text: str) -> CompareResult:
@@ -219,6 +251,83 @@ def _compare_result(mode: str, semantic: str, n_predict: int, text: str) -> Comp
         metrics=parse_metrics(text),
         evidence=evidence,
         trust=trust,
+    )
+
+
+async def _run_attack(name: str) -> AttackReport:
+    if inference_lock.locked():
+        raise HTTPException(status_code=423, detail="Inference engine is busy. Please wait for the current task to complete.")
+    async with inference_lock:
+        proc = await asyncio.to_thread(_run_attack_process, name)
+    report = _load_attack_report()
+    if proc.returncode == 0 and report is not None:
+        report.stdout = proc.stdout
+        report.stderr = proc.stderr
+        return report
+    if report is not None:
+        report.fallback = True
+        report.stdout = proc.stdout
+        report.stderr = proc.stderr
+        return report
+    raise HTTPException(
+        status_code=500,
+        detail={
+            "error_summary": "攻击验证脚本运行失败，且没有可用的 latest fallback。",
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        },
+    )
+
+
+def _run_attack_process(name: str) -> subprocess.CompletedProcess[str]:
+    script = Path(config.project_root) / "AttackValidation" / "llm_tz_attack_demo.sh"
+    return subprocess.run(
+        [str(script), name, "--policy-id", config.model.policy_id],
+        cwd=config.project_root,
+        text=True,
+        capture_output=True,
+        timeout=config.attack_seconds,
+        check=False,
+    )
+
+
+def _load_attack_report() -> AttackReport | None:
+    path = Path(config.project_root) / "AttackValidation" / "reports" / "latest.json"
+    if not path.exists():
+        return None
+    with path.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    results = []
+    for item in raw.get("results", []):
+        raw_log = []
+        raw_log_path = item.get("raw_log_path") or ""
+        if raw_log_path:
+            log_path = Path(config.project_root) / raw_log_path
+            if log_path.exists():
+                raw_log = tail_lines(log_path.read_text(encoding="utf-8", errors="ignore"), config.max_log_lines)
+        results.append(
+            AttackResult(
+                name=item.get("name", ""),
+                title=item.get("title", ""),
+                status=item.get("status", "ready"),
+                verdict=item.get("verdict", ""),
+                summary=item.get("summary", ""),
+                stages=item.get("stages", []),
+                evidence=item.get("evidence", []),
+                raw_log_path=raw_log_path,
+                raw_log=raw_log,
+            )
+        )
+    summary = raw.get("summary") or {}
+    return AttackReport(
+        timestamp=raw.get("timestamp", ""),
+        summary=AttackSummary(
+            status=summary.get("status", "ready"),
+            passed=int(summary.get("passed", 0)),
+            total=int(summary.get("total", 0)),
+            message=summary.get("message", ""),
+        ),
+        results=results,
     )
 
 

@@ -62,3 +62,34 @@ class CompareResponse(BaseModel):
     playback: bool = False
     public_only: CompareResult
     protected: CompareResult
+
+
+AttackName = Literal["malicious-ca", "policy-tamper", "unmeasured-rknpu"]
+
+
+class AttackSummary(BaseModel):
+    status: str = "ready"
+    passed: int = 0
+    total: int = 0
+    message: str = ""
+
+
+class AttackResult(BaseModel):
+    name: str
+    title: str
+    status: str
+    verdict: str = ""
+    summary: str = ""
+    stages: list[str] = []
+    evidence: list[str] = []
+    raw_log_path: str = ""
+    raw_log: list[str] = []
+
+
+class AttackReport(BaseModel):
+    timestamp: str = ""
+    summary: AttackSummary = AttackSummary()
+    results: list[AttackResult] = []
+    fallback: bool = False
+    stdout: str = ""
+    stderr: str = ""

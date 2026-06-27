@@ -58,6 +58,36 @@ export type StatusResponse = {
   source: string;
 };
 
+export type AttackName = "malicious-ca" | "policy-tamper" | "unmeasured-rknpu";
+
+export type AttackSummary = {
+  status: string;
+  passed: number;
+  total: number;
+  message: string;
+};
+
+export type AttackResult = {
+  name: string;
+  title: string;
+  status: string;
+  verdict: string;
+  summary: string;
+  stages: string[];
+  evidence: string[];
+  raw_log_path: string;
+  raw_log: string[];
+};
+
+export type AttackReport = {
+  timestamp: string;
+  summary: AttackSummary;
+  results: AttackResult[];
+  fallback: boolean;
+  stdout?: string;
+  stderr?: string;
+};
+
 export type CompareStreamEvent =
   | { type: "phase_start"; phase: "public-only" | "tee" }
   | { type: "chunk"; phase: "public-only" | "tee"; text: string }
@@ -93,6 +123,14 @@ export function getStatus(): Promise<StatusResponse> {
 
 export function stopInference(): Promise<{ stopped: boolean }> {
   return requestJson<{ stopped: boolean }>("/api/stop", { method: "POST" });
+}
+
+export function runAttack(name: AttackName | "recommended" | "all"): Promise<AttackReport> {
+  return requestJson<AttackReport>(`/api/attack/${name}`, { method: "POST" });
+}
+
+export function getLatestAttackReport(): Promise<AttackReport> {
+  return requestJson<AttackReport>("/api/attack/latest");
 }
 
 export type InferStreamEvent =
