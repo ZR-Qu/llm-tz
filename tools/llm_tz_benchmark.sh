@@ -214,7 +214,6 @@ for i in $(seq 1 "$REPS"); do
   else
     if LLM_TZ_BENCH=1 \
       LLM_TZ_BENCH_LABEL="$label" \
-      LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-}" \
       LLM_TZ_SKIP_PERF_PROFILE=1 \
       "${CMD[@]}" --prompt "$PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" >"$run_log" 2>&1; then
       cat "$run_log"
