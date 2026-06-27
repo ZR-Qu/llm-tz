@@ -121,7 +121,7 @@ export function ChatPanel({
         <div className="rounded-2xl border border-zinc-200 bg-white p-3 shadow-[0_8px_24px_rgba(15,23,42,0.08)]">
           <textarea
             value={prompt}
-            onChange={(event) => onPromptChange(event.target.value)}
+            onChange={(event: { target: { value: string } }) => onPromptChange(event.target.value)}
             rows={2}
             className="block w-full resize-none rounded-xl border-0 bg-transparent px-2 py-2 text-sm leading-6 text-zinc-900 outline-none placeholder:text-zinc-400"
             placeholder={mode === "tee" ? "向 Protected 路径提问..." : mode === "public-only" ? "向 Public-only 路径提问（输出将退化）..." : "向 Baseline 原始模型提问..."}

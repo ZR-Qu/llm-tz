@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import type { CompareResult, InferResponse, Mode, StatusResponse } from "./api/client";
-import { compare, getStatus, stopInference, streamCompare, streamInfer } from "./api/client";
+import type { AttackName, AttackReport, CompareResult, InferResponse, Mode, StatusResponse } from "./api/client";
+import { compare, getLatestAttackReport, getStatus, runAttack, stopInference, streamCompare, streamInfer } from "./api/client";
+import { AttackLab } from "./components/AttackLab";
 import { ChatPanel } from "./components/ChatPanel";
 import { PipelineCard } from "./components/PipelineCard";
 import { Sidebar } from "./components/Sidebar";
@@ -28,6 +29,11 @@ export default function App() {
   const [toolOpen, setToolOpen] = useState(false);
   const [toolTab, setToolTab] = useState<"compare" | "evidence">("compare");
   const [playback, setPlayback] = useState(false);
+  const [activeView, setActiveView] = useState<"chat" | "attack">("chat");
+  const [attackReport, setAttackReport] = useState<AttackReport | null>(null);
+  const [attackRunning, setAttackRunning] = useState(false);
+  const [runningAttack, setRunningAttack] = useState<AttackName | "recommended" | null>(null);
+  const [activeAttack, setActiveAttack] = useState<AttackName | null>("malicious-ca");
   const [publicOnly, setPublicOnly] = useState<CompareSide>({ text: "", status: "idle" });
   const [protectedRun, setProtectedRun] = useState<CompareSide>({ text: "", status: "idle" });
   const cancelStreamRef = useRef<(() => void) | null>(null);
@@ -222,6 +228,52 @@ export default function App() {
     }
   };
 
+  const runAttackLab = async (name: AttackName | "recommended") => {
+    if (busy || attackRunning) {
+      return;
+    }
+    if (name !== "recommended") {
+      setActiveAttack(name);
+    } else if (!activeAttack) {
+      setActiveAttack("malicious-ca");
+    }
+    setAttackRunning(true);
+    setRunningAttack(name);
+    try {
+      const report = await runAttack(name);
+      setAttackReport(report);
+    } catch {
+      try {
+        const latest = await getLatestAttackReport();
+        setAttackReport({ ...latest, fallback: true });
+      } catch {
+        setAttackReport({
+          timestamp: "",
+          fallback: true,
+          summary: { status: "error", passed: 0, total: 0, message: "攻击验证运行失败，且没有最近结果" },
+          results: [],
+        });
+      }
+    } finally {
+      setAttackRunning(false);
+      setRunningAttack(null);
+    }
+  };
+
+  const loadLatestAttack = async () => {
+    try {
+      const latest = await getLatestAttackReport();
+      setAttackReport(latest);
+    } catch {
+      setAttackReport({
+        timestamp: "",
+        fallback: true,
+        summary: { status: "ready", passed: 0, total: 0, message: "没有最近一次攻击验证结果" },
+        results: [],
+      });
+    }
+  };
+
   const handleModeChange = (nextMode: Mode) => {
     if (nextMode === mode) {
       return;
@@ -230,7 +282,7 @@ export default function App() {
   };
 
   const comparing = toolOpen && (publicOnly.status === "running" || protectedRun.status === "running");
-  const busy = loading || comparing;
+  const busy = loading || comparing || attackRunning;
   const evidence = [
     ...(lastRun?.evidence || []),
     ...(publicOnly.result?.evidence || []),
@@ -242,7 +294,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#f7f7f8] text-zinc-950">
-      <Sidebar mode={mode} />
+      <Sidebar mode={mode} activeView={activeView} onViewChange={setActiveView} />
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar mode={mode} onModeChange={handleModeChange} />
         <div className="border-b border-zinc-200 bg-[#f7f7f8] px-7 py-3">
@@ -251,40 +303,54 @@ export default function App() {
           </div>
         </div>
         <div className="relative flex min-h-0 flex-1">
-          <ChatPanel
-            mode={mode}
-            prompt={prompt}
-            answer={answer}
-            metrics={metrics}
-            loading={loading}
-            busy={busy}
-            lastRun={lastRun}
-            onPromptChange={setPrompt}
-            onSubmit={runSingle}
-            onStop={() => {
-              cancelStreamRef.current?.();
-              cancelStreamRef.current = null;
-              stopInference().catch(() => {
-                // The stream finally block still performs cleanup.
-              });
-              setLoading(false);
-            }}
-            onEvidence={() => {
-              setToolOpen(true);
-              setToolTab("evidence");
-            }}
-          />
-          <ToolSheet
-            open={toolOpen}
-            activeTab={toolTab}
-            publicOnly={publicOnly}
-            protectedRun={protectedRun}
-            playback={playback}
-            evidence={evidence}
-            logs={logs}
-            onTabChange={setToolTab}
-            onClose={() => setToolOpen(false)}
-          />
+          {activeView === "attack" ? (
+            <AttackLab
+              report={attackReport}
+              running={attackRunning}
+              runningName={runningAttack}
+              activeName={activeAttack}
+              onActiveNameChange={setActiveAttack}
+              onRun={runAttackLab}
+              onLoadLatest={loadLatestAttack}
+            />
+          ) : (
+            <>
+              <ChatPanel
+                mode={mode}
+                prompt={prompt}
+                answer={answer}
+                metrics={metrics}
+                loading={loading}
+                busy={busy}
+                lastRun={lastRun}
+                onPromptChange={setPrompt}
+                onSubmit={runSingle}
+                onStop={() => {
+                  cancelStreamRef.current?.();
+                  cancelStreamRef.current = null;
+                  stopInference().catch(() => {
+                    // The stream finally block still performs cleanup.
+                  });
+                  setLoading(false);
+                }}
+                onEvidence={() => {
+                  setToolOpen(true);
+                  setToolTab("evidence");
+                }}
+              />
+              <ToolSheet
+                open={toolOpen}
+                activeTab={toolTab}
+                publicOnly={publicOnly}
+                protectedRun={protectedRun}
+                playback={playback}
+                evidence={evidence}
+                logs={logs}
+                onTabChange={setToolTab}
+                onClose={() => setToolOpen(false)}
+              />
+            </>
+          )}
         </div>
       </div>
       <StatusCard

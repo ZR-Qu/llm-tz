@@ -29,6 +29,7 @@ class AppConfig:
     model: ModelConfig
     infer_seconds: int
     compare_seconds: int
+    attack_seconds: int
     default_mode: str
     infer_default_n_predict: int
     public_only_compare_n_predict: int
@@ -71,6 +72,7 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
         model=model,
         infer_seconds=int(timeouts.get("infer_seconds", 300)),
         compare_seconds=int(timeouts.get("compare_seconds", 600)),
+        attack_seconds=int(timeouts.get("attack_seconds", 120)),
         default_mode=str(demo.get("default_mode", "tee")),
         infer_default_n_predict=int(demo.get("infer_default_n_predict", 128)),
         public_only_compare_n_predict=int(demo.get("public_only_compare_n_predict", 48)),

@@ -22,6 +22,7 @@ models:
 timeouts:
   infer_seconds: 300
   compare_seconds: 600
+  attack_seconds: 120
 
 demo:
   default_mode: tee
