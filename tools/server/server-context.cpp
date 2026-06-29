@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -2734,6 +2735,23 @@ private:
                 batch.seq_id   + i,
                 batch.logits   + i,
             };
+
+            if (std::getenv("LLM_TZ_PROFILE")) {
+                fprintf(stderr, "LLM_TZ_PROFILE_SERVER_DECODE\tn_tokens=%d", n_tokens);
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        fprintf(stderr,
+                                "\tslot=%d\tstate=%d\ti_batch=%d\tprompt_n=%d\ttask_n=%d\tdecoded=%d",
+                                slot.id,
+                                (int) slot.state,
+                                slot.i_batch,
+                                slot.prompt.n_tokens(),
+                                slot.task ? slot.task->n_tokens() : -1,
+                                slot.n_decoded);
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
 
             const int ret = llama_decode(ctx, batch_view);
 
