@@ -1224,6 +1224,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (std::getenv("LLM_TZ_PROFILE")) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_LLAMA_UBATCH\tn_tokens=%u\tn_seq_tokens=%u\tn_seqs=%u\tn_outputs=%u\tgtype=%d\n",
+                ubatch.n_tokens,
+                ubatch.n_seq_tokens,
+                ubatch.n_seqs,
+                n_outputs,
+                (int) gtype);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
