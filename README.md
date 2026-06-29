@@ -1,596 +1,385 @@
-# llama.cpp
+# 2026年全国大学生计算机系统能力大赛-操作系统设计赛(全国)-OS功能挑战赛道
 
-![llama](https://user-images.githubusercontent.com/1991296/230134379-7181e485-c521-4d23-a0d6-f7b3b61ba524.png)
+## LLM-TZ：基于 OP-TEE 与 RKNPU 的边缘大模型可信推理系统
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp)](https://github.com/ggml-org/llama.cpp/releases)
-[![Server](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml/badge.svg)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
+## 参赛信息
 
-[Manifesto](https://github.com/ggml-org/llama.cpp/discussions/205) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md)
+- 院校：华中科技大学
+- 队伍 ID：T2026104879910616
+- 队伍名称：星期四吃麦当劳
+- 赛题 ID：proj42
+- 赛题中文名称：面向终端设备的可信AI软件栈构建技术研究
+- 赛题英文名称：Research on the Construction Technology of Trusted AI Software Stack for Terminal Devices
+- 赛题类型：学术型
+- 难度等级：A
+- 项目名称：LLM-TZ：基于 OP-TEE 与 RKNPU 的边缘大模型可信推理系统
+- 作者：屈子睿、刘益冰、姚孟含
 
-LLM inference in C/C++
+## 文档说明
 
-## Recent API changes
+设计方案文档、代码说明文档、性能测试文档、稳定性测试文档、演示 PPT 和演示视频均放在 `./docs-llmtz`
 
-- [Changelog for `libllama` API](https://github.com/ggml-org/llama.cpp/issues/9289)
-- [Changelog for `llama-server` REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+## 项目简介
 
-## Hot topics
+LLM-TZ 基于 rk-llama.cpp / llama.cpp 框架开发，面向 RK3588 终端设备上的 RKNPU 大模型推理路径，引入 OP-TEE 可信执行环境，构建端侧大模型可信推理系统
 
-- **Hugging Face cache migration: models downloaded with `-hf` are now stored in the standard Hugging Face cache directory, enabling sharing with other HF tools.**
-- **[guide : using the new WebUI of llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/16938)**
-- [guide : running gpt-oss with llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/15396)
-- [[FEEDBACK] Better packaging for llama.cpp to support downstream consumers 🤗](https://github.com/ggml-org/llama.cpp/discussions/15313)
-- Support for the `gpt-oss` model with native MXFP4 format has been added | [PR](https://github.com/ggml-org/llama.cpp/pull/15091) | [Collaboration with NVIDIA](https://blogs.nvidia.com/blog/rtx-ai-garage-openai-oss) | [Comment](https://github.com/ggml-org/llama.cpp/discussions/15095)
-- Multimodal support arrived in `llama-server`: [#12898](https://github.com/ggml-org/llama.cpp/pull/12898) | [documentation](./docs/multimodal.md)
-- VS Code extension for FIM completions: https://github.com/ggml-org/llama.vscode
-- Vim/Neovim plugin for FIM completions: https://github.com/ggml-org/llama.vim
-- Hugging Face Inference Endpoints now support GGUF out of the box! https://github.com/ggml-org/llama.cpp/discussions/9669
-- Hugging Face GGUF editor: [discussion](https://github.com/ggml-org/llama.cpp/discussions/9268) | [tool](https://huggingface.co/spaces/CISCai/gguf-editor)
+项目目标是在保留 RKNPU 硬件加速效率的同时，将策略校验、私有参数、关键计算可信校正和激活保护逻辑放入 Secure World，降低公开模型文件被离线复用、运行路径被绕过以及关键中间数据被篡改的风险
 
-----
+当前端侧大模型推理已经能够在 NPU 上运行，但推理过程仍然经过 AI runtime、加速器 backend、NPU driver、模型文件加载和内存管理等多层软件栈
 
-## Quick start
+LLM-TZ 将大规模公开计算保留在 Normal World 和 RKNPU 路径中执行，将小规模可信校正和可信校验放入 OP-TEE TA 中，从而在可信保护与推理性能之间取得平衡
 
-Getting started with llama.cpp is straightforward. Here are several ways to install it on your machine:
+新增的核心实现主要位于 `./llm-tz` 目录，包含 OP-TEE TA、host provision 工具、安全存储、策略校验、关键计算可信校正和激活保护逻辑
 
-- Install `llama.cpp` using [brew, nix or winget](docs/install.md)
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+`ggml/src/ggml-rknpu2` 中包含与 RKNPU backend 的接入代码，`driver-npu/` 中包含 RKNPU 驱动可信接入模块，`tools/` 中包含部署、运行、评测和攻击验证脚本
 
-Once installed, you'll need a model to work with. Head to the [Obtaining and quantizing models](#obtaining-and-quantizing-models) section to learn more.
+项目以 Qwen、Hermes、Ministral 等量化大模型为实验对象，围绕首 token 延迟、单样本推理时间、吞吐量、PPL 恢复质量和公开模型单独运行退化效果进行验证
 
-Example command:
+代表性模型的推理性能损耗控制在赛题要求的 30% 以内
 
-```sh
-# Use a local model file
-llama-cli -m my_model.gguf
+## 系统架构
 
-# Or download and run a model directly from Hugging Face
-llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
+LLM-TZ 将推理系统划分为公开计算路径和 TEE 可信路径：
 
-# Launch OpenAI-compatible API server
-llama-server -hf ggml-org/gemma-3-1b-it-GGUF
+![系统架构图](assets/README/系统架构图.png)
+
+Normal World 负责模型加载、图执行、RKNPU 调度和大规模矩阵计算
+
+Secure World 负责保存私有参数、绑定运行策略、校验可信路径，并在关键位置完成小规模可信校正和激活保护
+
+运行时主要产物包括：
+
+```text
+public_protected.gguf       公开保护模型
+policy.json                 策略绑定文件
+runtime_public.meta.json    公开运行时元数据
+TA secure storage           TEE 中保存的私有参数
 ```
 
-## Description
+公开模型可以独立部署，但未启用 TEE 可信路径时模型质量会明显下降
 
-The main goal of `llama.cpp` is to enable LLM inference with minimal setup and state-of-the-art performance on a wide
-range of hardware - locally and in the cloud.
+启用 LLM-TZ 后，运行时通过 TA 中保存的私有参数对关键计算进行可信校正，使输出质量接近原始模型
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+## 核心技术路线
 
-The `llama.cpp` project is the main playground for developing new features for the [ggml](https://github.com/ggml-org/ggml) library.
+### 1. 可信策略绑定与安全存储
 
-<details>
-<summary>Models</summary>
+系统通过 policy package 将公开模型、运行时元数据和 TEE 中保存的私有参数绑定
 
-Typically finetunes of the base models below are supported as well.
+部署阶段将私有参数 provision 到 TA secure storage
 
-Instructions for adding support for new models: [HOWTO-add-model.md](docs/development/HOWTO-add-model.md)
+运行时通过 runner 身份认证、策略哈希校验和 RKNPU 测量验证，确认当前推理任务与已部署策略一致
 
-#### Text-only
+### 2. 关键计算可信校正与激活保护
 
-- [X] LLaMA 🦙
-- [x] LLaMA 2 🦙🦙
-- [x] LLaMA 3 🦙🦙🦙
-- [X] [Mistral 7B](https://huggingface.co/mistralai/Mistral-7B-v0.1)
-- [x] [Mixtral MoE](https://huggingface.co/models?search=mistral-ai/Mixtral)
-- [x] [DBRX](https://huggingface.co/databricks/dbrx-instruct)
-- [x] [Jamba](https://huggingface.co/ai21labs)
-- [X] [Falcon](https://huggingface.co/models?search=tiiuae/falcon)
-- [X] [Chinese LLaMA / Alpaca](https://github.com/ymcui/Chinese-LLaMA-Alpaca) and [Chinese LLaMA-2 / Alpaca-2](https://github.com/ymcui/Chinese-LLaMA-Alpaca-2)
-- [X] [Vigogne (French)](https://github.com/bofenghuang/vigogne)
-- [X] [BERT](https://github.com/ggml-org/llama.cpp/pull/5423)
-- [X] [Koala](https://bair.berkeley.edu/blog/2023/04/03/koala/)
-- [X] [Baichuan 1 & 2](https://huggingface.co/models?search=baichuan-inc/Baichuan) + [derivations](https://huggingface.co/hiyouga/baichuan-7b-sft)
-- [X] [Aquila 1 & 2](https://huggingface.co/models?search=BAAI/Aquila)
-- [X] [Starcoder models](https://github.com/ggml-org/llama.cpp/pull/3187)
-- [X] [Refact](https://huggingface.co/smallcloudai/Refact-1_6B-fim)
-- [X] [MPT](https://github.com/ggml-org/llama.cpp/pull/3417)
-- [X] [Bloom](https://github.com/ggml-org/llama.cpp/pull/3553)
-- [x] [Yi models](https://huggingface.co/models?search=01-ai/Yi)
-- [X] [StableLM models](https://huggingface.co/stabilityai)
-- [x] [Deepseek models](https://huggingface.co/models?search=deepseek-ai/deepseek)
-- [x] [Qwen models](https://huggingface.co/models?search=Qwen/Qwen)
-- [x] [PLaMo-13B](https://github.com/ggml-org/llama.cpp/pull/3557)
-- [x] [Phi models](https://huggingface.co/models?search=microsoft/phi)
-- [x] [PhiMoE](https://github.com/ggml-org/llama.cpp/pull/11003)
-- [x] [GPT-2](https://huggingface.co/gpt2)
-- [x] [Orion 14B](https://github.com/ggml-org/llama.cpp/pull/5118)
-- [x] [InternLM2](https://huggingface.co/models?search=internlm2)
-- [x] [CodeShell](https://github.com/WisdomShell/codeshell)
-- [x] [Gemma](https://ai.google.dev/gemma)
-- [x] [Mamba](https://github.com/state-spaces/mamba)
-- [x] [Grok-1](https://huggingface.co/keyfan/grok-1-hf)
-- [x] [Xverse](https://huggingface.co/models?search=xverse)
-- [x] [Command-R models](https://huggingface.co/models?search=CohereForAI/c4ai-command-r)
-- [x] [SEA-LION](https://huggingface.co/models?search=sea-lion)
-- [x] [GritLM-7B](https://huggingface.co/GritLM/GritLM-7B) + [GritLM-8x7B](https://huggingface.co/GritLM/GritLM-8x7B)
-- [x] [OLMo](https://allenai.org/olmo)
-- [x] [OLMo 2](https://allenai.org/olmo)
-- [x] [OLMoE](https://huggingface.co/allenai/OLMoE-1B-7B-0924)
-- [x] [Granite models](https://huggingface.co/collections/ibm-granite/granite-code-models-6624c5cec322e4c148c8b330)
-- [x] [GPT-NeoX](https://github.com/EleutherAI/gpt-neox) + [Pythia](https://github.com/EleutherAI/pythia)
-- [x] [Snowflake-Arctic MoE](https://huggingface.co/collections/Snowflake/arctic-66290090abe542894a5ac520)
-- [x] [Smaug](https://huggingface.co/models?search=Smaug)
-- [x] [Poro 34B](https://huggingface.co/LumiOpen/Poro-34B)
-- [x] [Bitnet b1.58 models](https://huggingface.co/1bitLLM)
-- [x] [Flan T5](https://huggingface.co/models?search=flan-t5)
-- [x] [Open Elm models](https://huggingface.co/collections/apple/openelm-instruct-models-6619ad295d7ae9f868b759ca)
-- [x] [ChatGLM3-6b](https://huggingface.co/THUDM/chatglm3-6b) + [ChatGLM4-9b](https://huggingface.co/THUDM/glm-4-9b) + [GLMEdge-1.5b](https://huggingface.co/THUDM/glm-edge-1.5b-chat) + [GLMEdge-4b](https://huggingface.co/THUDM/glm-edge-4b-chat)
-- [x] [GLM-4-0414](https://huggingface.co/collections/THUDM/glm-4-0414-67f3cbcb34dd9d252707cb2e)
-- [x] [SmolLM](https://huggingface.co/collections/HuggingFaceTB/smollm-6695016cad7167254ce15966)
-- [x] [EXAONE-3.0-7.8B-Instruct](https://huggingface.co/LGAI-EXAONE/EXAONE-3.0-7.8B-Instruct)
-- [x] [FalconMamba Models](https://huggingface.co/collections/tiiuae/falconmamba-7b-66b9a580324dd1598b0f6d4a)
-- [x] [Jais](https://huggingface.co/inceptionai/jais-13b-chat)
-- [x] [Bielik-11B-v2.3](https://huggingface.co/collections/speakleash/bielik-11b-v23-66ee813238d9b526a072408a)
-- [x] [RWKV-7](https://huggingface.co/collections/shoumenchougou/rwkv7-gxx-gguf)
-- [x] [RWKV-6](https://github.com/BlinkDL/RWKV-LM)
-- [x] [QRWKV-6](https://huggingface.co/recursal/QRWKV6-32B-Instruct-Preview-v0.1)
-- [x] [GigaChat-20B-A3B](https://huggingface.co/ai-sage/GigaChat-20B-A3B-instruct)
-- [X] [Trillion-7B-preview](https://huggingface.co/trillionlabs/Trillion-7B-preview)
-- [x] [Ling models](https://huggingface.co/collections/inclusionAI/ling-67c51c85b34a7ea0aba94c32)
-- [x] [LFM2 models](https://huggingface.co/collections/LiquidAI/lfm2-686d721927015b2ad73eaa38)
-- [x] [Hunyuan models](https://huggingface.co/collections/tencent/hunyuan-dense-model-6890632cda26b19119c9c5e7)
-- [x] [BailingMoeV2 (Ring/Ling 2.0) models](https://huggingface.co/collections/inclusionAI/ling-v2-68bf1dd2fc34c306c1fa6f86)
+LLM-TZ 保留 RKNPU 的主要推理计算能力，将少量私有参数、策略校验和关键校正逻辑放入 OP-TEE TA
 
-#### Multimodal
+推理过程中，RKNPU 负责公开计算，TEE 在关键位置对公开计算结果进行可信校正，并完成必要的非线性激活处理
 
-- [x] [LLaVA 1.5 models](https://huggingface.co/collections/liuhaotian/llava-15-653aac15d994e992e2677a7e), [LLaVA 1.6 models](https://huggingface.co/collections/liuhaotian/llava-16-65b9e40155f60fd046a5ccf2)
-- [x] [BakLLaVA](https://huggingface.co/models?search=SkunkworksAI/Bakllava)
-- [x] [Obsidian](https://huggingface.co/NousResearch/Obsidian-3B-V0.5)
-- [x] [ShareGPT4V](https://huggingface.co/models?search=Lin-Chen/ShareGPT4V)
-- [x] [MobileVLM 1.7B/3B models](https://huggingface.co/models?search=mobileVLM)
-- [x] [Yi-VL](https://huggingface.co/models?search=Yi-VL)
-- [x] [Mini CPM](https://huggingface.co/models?search=MiniCPM)
-- [x] [Moondream](https://huggingface.co/vikhyatk/moondream2)
-- [x] [Bunny](https://github.com/BAAI-DCAI/Bunny)
-- [x] [GLM-EDGE](https://huggingface.co/models?search=glm-edge)
-- [x] [Qwen2-VL](https://huggingface.co/collections/Qwen/qwen2-vl-66cee7455501d7126940800d)
-- [x] [LFM2-VL](https://huggingface.co/collections/LiquidAI/lfm2-vl-68963bbc84a610f7638d5ffa)
+系统还对 attention 输出激活引入分组置换，使公开模型单独运行时难以保持正确的内部表示对齐
 
-</details>
+启用 TEE 可信路径后，激活表示重新对齐，模型质量恢复到接近 baseline 的水平
 
-<details>
-<summary>Bindings</summary>
+### 3. RKNPU 后端接入
 
-- Python: [ddh0/easy-llama](https://github.com/ddh0/easy-llama)
-- Python: [abetlen/llama-cpp-python](https://github.com/abetlen/llama-cpp-python)
-- Go: [go-skynet/go-llama.cpp](https://github.com/go-skynet/go-llama.cpp)
-- Node.js: [withcatai/node-llama-cpp](https://github.com/withcatai/node-llama-cpp)
-- JS/TS (llama.cpp server client): [lgrammel/modelfusion](https://modelfusion.dev/integration/model-provider/llamacpp)
-- JS/TS (Programmable Prompt Engine CLI): [offline-ai/cli](https://github.com/offline-ai/cli)
-- JavaScript/Wasm (works in browser): [tangledgroup/llama-cpp-wasm](https://github.com/tangledgroup/llama-cpp-wasm)
-- Typescript/Wasm (nicer API, available on npm): [ngxson/wllama](https://github.com/ngxson/wllama)
-- Ruby: [yoshoku/llama_cpp.rb](https://github.com/yoshoku/llama_cpp.rb)
-- Rust (more features): [edgenai/llama_cpp-rs](https://github.com/edgenai/llama_cpp-rs)
-- Rust (nicer API): [mdrokz/rust-llama.cpp](https://github.com/mdrokz/rust-llama.cpp)
-- Rust (more direct bindings): [utilityai/llama-cpp-rs](https://github.com/utilityai/llama-cpp-rs)
-- Rust (automated build from crates.io): [ShelbyJenkins/llm_client](https://github.com/ShelbyJenkins/llm_client)
-- C#/.NET: [SciSharp/LLamaSharp](https://github.com/SciSharp/LLamaSharp)
-- C#/VB.NET (more features - community license): [LM-Kit.NET](https://docs.lm-kit.com/lm-kit-net/index.html)
-- Scala 3: [donderom/llm4s](https://github.com/donderom/llm4s)
-- Clojure: [phronmophobic/llama.clj](https://github.com/phronmophobic/llama.clj)
-- React Native: [mybigday/llama.rn](https://github.com/mybigday/llama.rn)
-- Java: [kherud/java-llama.cpp](https://github.com/kherud/java-llama.cpp)
-- Java: [QuasarByte/llama-cpp-jna](https://github.com/QuasarByte/llama-cpp-jna)
-- Zig: [deins/llama.cpp.zig](https://github.com/Deins/llama.cpp.zig)
-- Flutter/Dart: [netdur/llama_cpp_dart](https://github.com/netdur/llama_cpp_dart)
-- Flutter: [xuegao-tzx/Fllama](https://github.com/xuegao-tzx/Fllama)
-- PHP (API bindings and features built on top of llama.cpp): [distantmagic/resonance](https://github.com/distantmagic/resonance) [(more info)](https://github.com/ggml-org/llama.cpp/pull/6326)
-- Guile Scheme: [guile_llama_cpp](https://savannah.nongnu.org/projects/guile-llama-cpp)
-- Swift [srgtuszy/llama-cpp-swift](https://github.com/srgtuszy/llama-cpp-swift)
-- Swift [ShenghaiWang/SwiftLlama](https://github.com/ShenghaiWang/SwiftLlama)
-- Delphi [Embarcadero/llama-cpp-delphi](https://github.com/Embarcadero/llama-cpp-delphi)
-- Go (no CGo needed): [hybridgroup/yzma](https://github.com/hybridgroup/yzma)
-- Android: [llama.android](/examples/llama.android)
+在 `ggml-rknpu2` 后端中，系统遍历 GGML graph，识别需要保护的矩阵计算和激活张量
 
-</details>
+普通计算继续走 RKNPU，protected 节点通过 `matmul_client.c` 调用 OP-TEE TA 完成可信校正或置换，再写回推理路径
 
-<details>
-<summary>UIs</summary>
+### 4. RKNPU 驱动可信接入模块
 
-*(to have a project listed here, it should clearly state that it depends on `llama.cpp`)*
+项目在 `driver-npu/` 中提供 RKNPU 驱动 overlay，引入 LLM-TZ session state machine，增加 `PREPARE_SESSION`、`GET_MEASUREMENT`、`ACTIVATE_SESSION`、`CLOSE_SESSION` 等 ioctl 流程
 
-- [AI Sublime Text plugin](https://github.com/yaroslavyaroslav/OpenAI-sublime-text) (MIT)
-- [BonzAI App](https://apps.apple.com/us/app/bonzai-your-local-ai-agent/id6752847988) (proprietary)
-- [cztomsik/ava](https://github.com/cztomsik/ava) (MIT)
-- [Dot](https://github.com/alexpinel/Dot) (GPL)
-- [eva](https://github.com/ylsdamxssjxxdd/eva) (MIT)
-- [iohub/collama](https://github.com/iohub/coLLaMA) (Apache-2.0)
-- [janhq/jan](https://github.com/janhq/jan) (AGPL)
-- [johnbean393/Sidekick](https://github.com/johnbean393/Sidekick) (MIT)
-- [KanTV](https://github.com/zhouwg/kantv?tab=readme-ov-file) (Apache-2.0)
-- [KodiBot](https://github.com/firatkiral/kodibot) (GPL)
-- [llama.vim](https://github.com/ggml-org/llama.vim) (MIT)
-- [LARS](https://github.com/abgulati/LARS) (AGPL)
-- [Llama Assistant](https://github.com/vietanhdev/llama-assistant) (GPL)
-- [LlamaLib](https://github.com/undreamai/LlamaLib) (Apache-2.0)
-- [LLMFarm](https://github.com/guinmoon/LLMFarm?tab=readme-ov-file) (MIT)
-- [LLMUnity](https://github.com/undreamai/LLMUnity) (MIT)
-- [LMStudio](https://lmstudio.ai/) (proprietary)
-- [LocalAI](https://github.com/mudler/LocalAI) (MIT)
-- [LostRuins/koboldcpp](https://github.com/LostRuins/koboldcpp) (AGPL)
-- [MindMac](https://mindmac.app) (proprietary)
-- [MindWorkAI/AI-Studio](https://github.com/MindWorkAI/AI-Studio) (FSL-1.1-MIT)
-- [Mobile-Artificial-Intelligence/maid](https://github.com/Mobile-Artificial-Intelligence/maid) (MIT)
-- [Mozilla-Ocho/llamafile](https://github.com/Mozilla-Ocho/llamafile) (Apache-2.0)
-- [nat/openplayground](https://github.com/nat/openplayground) (MIT)
-- [nomic-ai/gpt4all](https://github.com/nomic-ai/gpt4all) (MIT)
-- [ollama/ollama](https://github.com/ollama/ollama) (MIT)
-- [oobabooga/text-generation-webui](https://github.com/oobabooga/text-generation-webui) (AGPL)
-- [PocketPal AI](https://github.com/a-ghorbani/pocketpal-ai) (MIT)
-- [psugihara/FreeChat](https://github.com/psugihara/FreeChat) (MIT)
-- [ptsochantaris/emeltal](https://github.com/ptsochantaris/emeltal) (MIT)
-- [pythops/tenere](https://github.com/pythops/tenere) (AGPL)
-- [ramalama](https://github.com/containers/ramalama) (MIT)
-- [semperai/amica](https://github.com/semperai/amica) (MIT)
-- [withcatai/catai](https://github.com/withcatai/catai) (MIT)
-- [Autopen](https://github.com/blackhole89/autopen) (GPL)
+驱动侧提供 RKNPU module text measurement，并在 TA 验证通过后进入 ACTIVE 状态，对非 owner 进程的 submit 进行拦截，从而把 RKNPU 提交路径纳入可信推理会话
 
-</details>
+### 5. 性能优化与演示验证
 
-<details>
-<summary>Tools</summary>
+系统通过私有参数预加载、按 token 维度分块、prefill/decode 分路径优化等机制降低 TEE 开销；同时提供 benchmark、PPL、攻击验证脚本和 Web 演示系统，用于展示 baseline、公开模型单独运行和 TEE 可信路径三种模式下的效果
 
-- [akx/ggify](https://github.com/akx/ggify) – download PyTorch models from Hugging Face Hub and convert them to GGML
-- [akx/ollama-dl](https://github.com/akx/ollama-dl) – download models from the Ollama library to be used directly with llama.cpp
-- [crashr/gppm](https://github.com/crashr/gppm) – launch llama.cpp instances utilizing NVIDIA Tesla P40 or P100 GPUs with reduced idle power consumption
-- [gpustack/gguf-parser](https://github.com/gpustack/gguf-parser-go/tree/main/cmd/gguf-parser) - review/check the GGUF file and estimate the memory usage
-- [Styled Lines](https://marketplace.unity.com/packages/tools/generative-ai/styled-lines-llama-cpp-model-292902) (proprietary licensed, async wrapper of inference part for game development in Unity3d with pre-built Mobile and Web platform wrappers and a model example)
-- [unslothai/unsloth](https://github.com/unslothai/unsloth) – 🦥 exports/saves fine-tuned and trained models to GGUF (Apache-2.0)
+## 目录结构
 
-</details>
-
-<details>
-<summary>Infrastructure</summary>
-
-- [Paddler](https://github.com/intentee/paddler) - Open-source LLMOps platform for hosting and scaling AI in your own infrastructure
-- [GPUStack](https://github.com/gpustack/gpustack) - Manage GPU clusters for running LLMs
-- [llama_cpp_canister](https://github.com/onicai/llama_cpp_canister) - llama.cpp as a smart contract on the Internet Computer, using WebAssembly
-- [llama-swap](https://github.com/mostlygeek/llama-swap) - transparent proxy that adds automatic model switching with llama-server
-- [Kalavai](https://github.com/kalavai-net/kalavai-client) - Crowdsource end to end LLM deployment at any scale
-- [llmaz](https://github.com/InftyAI/llmaz) - ☸️ Easy, advanced inference platform for large language models on Kubernetes.
-- [LLMKube](https://github.com/defilantech/llmkube) - Kubernetes operator for llama.cpp with multi-GPU and Apple Silicon Metal
-  support"
-</details>
-
-<details>
-<summary>Games</summary>
-
-- [Lucy's Labyrinth](https://github.com/MorganRO8/Lucys_Labyrinth) - A simple maze game where agents controlled by an AI model will try to trick you.
-
-</details>
-
-
-## Supported backends
-
-| Backend | Target devices |
-| --- | --- |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel and Nvidia GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [CANN](docs/build.md#cann) | Ascend NPU |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [WebGPU [In Progress]](docs/build.md#webgpu) | All |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [Hexagon [In Progress]](docs/backend/snapdragon/README.md) | Snapdragon |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-
-## Obtaining and quantizing models
-
-The [Hugging Face](https://huggingface.co) platform hosts a [number of LLMs](https://huggingface.co/models?library=gguf&sort=trending) compatible with `llama.cpp`:
-
-- [Trending](https://huggingface.co/models?library=gguf&sort=trending)
-- [LLaMA](https://huggingface.co/models?sort=trending&search=llama+gguf)
-
-You can either manually download the GGUF file or directly use any `llama.cpp`-compatible models from [Hugging Face](https://huggingface.co/) or other model hosting sites, by using this CLI argument: `-hf <user>/<model>[:quant]`. For example:
-
-```sh
-llama-cli -hf ggml-org/gemma-3-1b-it-GGUF
+```text
+.
+├── llm-tz/                     # OP-TEE TA、host CA 与安全存储逻辑
+│   ├── ta/                     # TA 侧命令分发、安全存储、可信校正与激活保护
+│   └── host/                   # provision、measurement、self-test 等 host 工具
+├── driver-npu/                 # RKNPU 驱动可信接入 overlay
+│   ├── drivers/rknpu/          # session、measurement、submit gate 等驱动改动
+│   └── tools/                  # measurement provision 与驱动状态测试工具
+├── ggml/src/ggml-rknpu2/       # RKNPU backend 与 LLM-TZ runtime bridge
+│   └── llm-tz/                 # Normal World 到 OP-TEE TA 的 client bridge
+├── tools/                      # 部署、运行、benchmark、PPL 评估脚本
+├── tools/gguf_split/           # 保护模型与 policy package 生成工具
+├── AttackValidation/           # 攻击验证与对比脚本
+├── demo/                       # Web 前后端演示系统
+├── docs-llmtz/                 # 设计、代码说明和测试文档
+├── docs/                       # 上游及项目相关文档
+└── LICENSE                     # 上游许可证文本
 ```
 
-By default, the CLI would download from Hugging Face, you can switch to other options with the environment variable `MODEL_ENDPOINT`. The `MODEL_ENDPOINT` must point to a Hugging Face compatible API endpoint.
-
-After downloading a model, use the CLI tools to run it locally - see below.
-
-`llama.cpp` requires the model to be stored in the [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) file format. Models in other data formats can be converted to GGUF using the `convert_*.py` Python scripts in this repo.
-
-The Hugging Face platform provides a variety of online tools for converting, quantizing and hosting models with `llama.cpp`:
-
-- Use the [GGUF-my-repo space](https://huggingface.co/spaces/ggml-org/gguf-my-repo) to convert to GGUF format and quantize model weights to smaller sizes
-- Use the [GGUF-my-LoRA space](https://huggingface.co/spaces/ggml-org/gguf-my-lora) to convert LoRA adapters to GGUF format (more info: https://github.com/ggml-org/llama.cpp/discussions/10123)
-- Use the [GGUF-editor space](https://huggingface.co/spaces/CISCai/gguf-editor) to edit GGUF meta data in the browser (more info: https://github.com/ggml-org/llama.cpp/discussions/9268)
-- Use the [Inference Endpoints](https://ui.endpoints.huggingface.co/) to directly host `llama.cpp` in the cloud (more info: https://github.com/ggml-org/llama.cpp/discussions/9669)
-
-To learn more about model quantization, [read this documentation](tools/quantize/README.md)
-
-## [`llama-cli`](tools/cli)
-
-#### A CLI tool for accessing and experimenting with most of `llama.cpp`'s functionality.
-
-- <details open>
-    <summary>Run in conversation mode</summary>
-
-    Models with a built-in chat template will automatically activate conversation mode. If this doesn't occur, you can manually enable it by adding `-cnv` and specifying a suitable chat template with `--chat-template NAME`
-
-    ```bash
-    llama-cli -m model.gguf
-
-    # > hi, who are you?
-    # Hi there! I'm your helpful assistant! I'm an AI-powered chatbot designed to assist and provide information to users like you. I'm here to help answer your questions, provide guidance, and offer support on a wide range of topics. I'm a friendly and knowledgeable AI, and I'm always happy to help with anything you need. What's on your mind, and how can I assist you today?
-    #
-    # > what is 1+1?
-    # Easy peasy! The answer to 1+1 is... 2!
-    ```
-
-    </details>
-
-- <details>
-    <summary>Run in conversation mode with custom chat template</summary>
-
-    ```bash
-    # use the "chatml" template (use -h to see the list of supported templates)
-    llama-cli -m model.gguf -cnv --chat-template chatml
-
-    # use a custom template
-    llama-cli -m model.gguf -cnv --in-prefix 'User: ' --reverse-prompt 'User:'
-    ```
-
-    </details>
-
-- <details>
-    <summary>Constrain the output with a custom grammar</summary>
-
-    ```bash
-    llama-cli -m model.gguf -n 256 --grammar-file grammars/json.gbnf -p 'Request: schedule a call at 8pm; Command:'
-
-    # {"appointmentTime": "8pm", "appointmentDetails": "schedule a a call"}
-    ```
-
-    The [grammars/](grammars/) folder contains a handful of sample grammars. To write your own, check out the [GBNF Guide](grammars/README.md).
-
-    For authoring more complex JSON grammars, check out https://grammar.intrinsiclabs.ai/
-
-    </details>
-
-
-## [`llama-server`](tools/server)
-
-#### A lightweight, [OpenAI API](https://github.com/openai/openai-openapi) compatible, HTTP server for serving LLMs.
-
-- <details open>
-    <summary>Start a local HTTP server with default configuration on port 8080</summary>
-
-    ```bash
-    llama-server -m model.gguf --port 8080
-
-    # Basic web UI can be accessed via browser: http://localhost:8080
-    # Chat completion endpoint: http://localhost:8080/v1/chat/completions
-    ```
-
-    </details>
-
-- <details>
-    <summary>Support multiple-users and parallel decoding</summary>
-
-    ```bash
-    # up to 4 concurrent requests, each with 4096 max context
-    llama-server -m model.gguf -c 16384 -np 4
-    ```
-
-    </details>
-
-- <details>
-    <summary>Enable speculative decoding</summary>
-
-    ```bash
-    # the draft.gguf model should be a small variant of the target model.gguf
-    llama-server -m model.gguf -md draft.gguf
-    ```
-
-    </details>
-
-- <details>
-    <summary>Serve an embedding model</summary>
-
-    ```bash
-    # use the /embedding endpoint
-    llama-server -m model.gguf --embedding --pooling cls -ub 8192
-    ```
-
-    </details>
-
-- <details>
-    <summary>Serve a reranking model</summary>
-
-    ```bash
-    # use the /reranking endpoint
-    llama-server -m model.gguf --reranking
-    ```
-
-    </details>
-
-- <details>
-    <summary>Constrain all outputs with a grammar</summary>
-
-    ```bash
-    # custom grammar
-    llama-server -m model.gguf --grammar-file grammar.gbnf
-
-    # JSON
-    llama-server -m model.gguf --grammar-file grammars/json.gbnf
-    ```
-
-    </details>
-
-
-## [`llama-perplexity`](tools/perplexity)
-
-#### A tool for measuring the [perplexity](tools/perplexity/README.md) [^1] (and other quality metrics) of a model over a given text.
-
-- <details open>
-    <summary>Measure the perplexity over a text file</summary>
-
-    ```bash
-    llama-perplexity -m model.gguf -f file.txt
-
-    # [1]15.2701,[2]5.4007,[3]5.3073,[4]6.2965,[5]5.8940,[6]5.6096,[7]5.7942,[8]4.9297, ...
-    # Final estimate: PPL = 5.4007 +/- 0.67339
-    ```
-
-    </details>
-
-- <details>
-    <summary>Measure KL divergence</summary>
-
-    ```bash
-    # TODO
-    ```
-
-    </details>
-
-[^1]: [https://huggingface.co/docs/transformers/perplexity](https://huggingface.co/docs/transformers/perplexity)
-
-## [`llama-bench`](tools/llama-bench)
-
-#### Benchmark the performance of the inference for various parameters.
-
-- <details open>
-    <summary>Run default benchmark</summary>
-
-    ```bash
-    llama-bench -m model.gguf
-
-    # Output:
-    # | model               |       size |     params | backend    | threads |          test |                  t/s |
-    # | ------------------- | ---------: | ---------: | ---------- | ------: | ------------: | -------------------: |
-    # | qwen2 1.5B Q4_0     | 885.97 MiB |     1.54 B | Metal,BLAS |      16 |         pp512 |      5765.41 ± 20.55 |
-    # | qwen2 1.5B Q4_0     | 885.97 MiB |     1.54 B | Metal,BLAS |      16 |         tg128 |        197.71 ± 0.81 |
-    #
-    # build: 3e0ba0e60 (4229)
-    ```
-
-    </details>
-
-## [`llama-simple`](examples/simple)
-
-#### A minimal example for implementing apps with `llama.cpp`. Useful for developers.
-
-- <details>
-    <summary>Basic text completion</summary>
-
-    ```bash
-    llama-simple -m model.gguf
-
-    # Hello my name is Kaitlyn and I am a 16 year old girl. I am a junior in high school and I am currently taking a class called "The Art of
-    ```
-
-    </details>
-
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- See [good first issues](https://github.com/ggml-org/llama.cpp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) for tasks suitable for first contributions
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-- Make sure to read this: [Inference at the edge](https://github.com/ggml-org/llama.cpp/discussions/205)
-- A bit of backstory for those who are interested: [Changelog podcast](https://changelog.com/podcast/532)
-
-## Other documentation
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development documentation
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-
-#### Seminal papers and background on the models
-
-If your issue is with model generation quality, then please at least scan the following links and papers to understand the limitations of LLaMA models. This is especially important when choosing an appropriate model size and appreciating both the significant and subtle differences between LLaMA models and ChatGPT:
-- LLaMA:
-    - [Introducing LLaMA: A foundational, 65-billion-parameter large language model](https://ai.facebook.com/blog/large-language-model-llama-meta-ai/)
-    - [LLaMA: Open and Efficient Foundation Language Models](https://arxiv.org/abs/2302.13971)
-- GPT-3
-    - [Language Models are Few-Shot Learners](https://arxiv.org/abs/2005.14165)
-- GPT-3.5 / InstructGPT / ChatGPT:
-    - [Aligning language models to follow instructions](https://openai.com/research/instruction-following)
-    - [Training language models to follow instructions with human feedback](https://arxiv.org/abs/2203.02155)
-
-## XCFramework
-The XCFramework is a precompiled version of the library for iOS, visionOS, tvOS,
-and macOS. It can be used in Swift projects without the need to compile the
-library from source. For example:
-```swift
-// swift-tools-version: 5.10
-// The swift-tools-version declares the minimum version of Swift required to build this package.
-
-import PackageDescription
-
-let package = Package(
-    name: "MyLlamaPackage",
-    targets: [
-        .executableTarget(
-            name: "MyLlamaPackage",
-            dependencies: [
-                "LlamaFramework"
-            ]),
-        .binaryTarget(
-            name: "LlamaFramework",
-            url: "https://github.com/ggml-org/llama.cpp/releases/download/b5046/llama-b5046-xcframework.zip",
-            checksum: "c19be78b5f00d8d29a25da41042cb7afa094cbf6280a225abe614b03b20029ab"
-        )
-    ]
-)
+关键文件：
+
+```text
+tools/llm_tz_deploy.sh                  部署 LLM-TZ runtime
+tools/llm_tz_run.sh                     受控运行入口
+tools/llm_tz_benchmark.sh               推理性能测试
+tools/llm_tz_eval_ppl.sh                PPL 恢复质量测试
+driver-npu/drivers/rknpu/rknpu_llmtz.c  RKNPU LLM-TZ session 与 measurement 支持
+driver-npu/drivers/rknpu/rknpu_job.c    RKNPU submit gate 接入
+driver-npu/tools/llmtz-provision-rknpu.sh  RKNPU measurement provision
+driver-npu/tools/rknpu_llmtz_prepare_test.c RKNPU session state machine 测试
+llm-tz/ta/layer_ta.c                    TA command 分发
+llm-tz/ta/ffn_store.c                   关键线性层与非线性恢复
+llm-tz/ta/act_group_perm_store.c        激活分组置换
+ggml/src/ggml-rknpu2/llm-tz/matmul_client.c  Normal World 到 TA 的 bridge
+ggml/src/ggml-rknpu2/ggml-rknpu2.cpp    RKNPU graph 执行与 protected 节点接入
+docs-llmtz/代码说明文档.md              代码结构与调用链说明
 ```
-The above example is using an intermediate build `b5046` of the library. This can be modified
-to use a different version by changing the URL and checksum.
 
-## Completions
-Command-line completion is available for some environments.
+## 完整部署流程
 
-#### Bash Completion
+### 1. RKNPU 驱动可信接入模块
+
+`driver-npu/` 是 RKNPU 驱动 overlay，需要覆盖到匹配 kernel tree 的 `drivers/rknpu/` 中
+
+该模块提供 RKNPU session state machine、module text measurement 和 ACTIVE submit gate
+
 ```bash
-$ build/bin/llama-cli --completion-bash > ~/.llama-completion.bash
-$ source ~/.llama-completion.bash
-```
-Optionally this can be added to your `.bashrc` or `.bash_profile` to load it
-automatically. For example:
-```console
-$ echo "source ~/.llama-completion.bash" >> ~/.bashrc
+RKNPU_DRIVER_TREE=<rknpu-driver-tree>
+
+cp -a driver-npu/drivers/rknpu/. "$RKNPU_DRIVER_TREE/drivers/rknpu/"
+cp -a driver-npu/tools/llmtz-provision-rknpu.sh "$RKNPU_DRIVER_TREE/tools/"
+cp -a driver-npu/tools/rknpu_llmtz_prepare_test.c "$RKNPU_DRIVER_TREE/tools/"
 ```
 
-## Dependencies
+编译并替换 `rknpu.ko` 后重启系统
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [stb-image](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [miniaudio.h](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+完整 kernel 编译细节见 `driver-npu/README.md`
+
+### 2. RKNPU measurement provision
+
+驱动替换并重启后，先验证 RKNPU session state machine，再将当前 RKNPU module measurement 写入 TA：
+
+```bash
+cd <rknpu-driver-tree>
+mkdir -p build-tools
+
+gcc -Wall -Wextra -O2 \
+  -o build-tools/rknpu_llmtz_prepare_test \
+  tools/rknpu_llmtz_prepare_test.c
+
+./build-tools/rknpu_llmtz_prepare_test
+tools/llmtz-provision-rknpu.sh
+```
+
+### 3. OP-TEE TA 构建与安装
+
+设置 OP-TEE TA dev kit 路径后构建：
+
+```bash
+make -C llm-tz/ta \
+  TA_DEV_KIT_DIR=<export-ta_arm64> \
+  -j$(nproc)
+```
+
+生成的 TA 文件：
+
+```text
+llm-tz/ta/8aaaf200-2450-4d0e-8f0b-2b55566d1101.ta
+```
+
+安装到开发板 TA 目录：
+
+```bash
+sudo install -o root -g root -m 0644 \
+  llm-tz/ta/8aaaf200-2450-4d0e-8f0b-2b55566d1101.ta \
+  /lib/optee_armtz/8aaaf200-2450-4d0e-8f0b-2b55566d1101.ta
+```
+
+### 4. 构建 LLM-TZ runtime
+
+```bash
+cmake -B build-llmtz \
+  -DGGML_RKNPU2=ON \
+  -DGGML_RKNPU2_LLM_TZ=ON \
+  -DTEEC_INCLUDE_DIR=<teec-include-dir> \
+  -DTEEC_LIB_DIR=<teec-lib-dir>
+
+cmake --build build-llmtz -j$(nproc)
+```
+
+### 5. 部署 policy package
+
+policy package 包含公开模型、公开元数据、策略文件和 provision-only 的私有参数
+
+私有参数只用于部署阶段，运行时由 TA secure storage 提供
+
+```bash
+tools/llm_tz_deploy.sh \
+  --policy-id <policy-id> \
+  --work-dir <policy-workdir>
+```
+
+### 6. 推理验证
+
+```bash
+tools/llm_tz_run.sh \
+  --policy-id <policy-id> \
+  -- --prompt "Hello" -n 64 --log-disable
+```
+
+运行日志中应包含：
+
+```text
+RKNPU measurement verified
+protection active
+```
+
+### 7. PPL 评估
+
+```bash
+LLM_TZ_FFN_CHUNK_M=<chunk-m> \
+tools/llm_tz_eval_ppl.sh \
+  --policy-id <policy-id> \
+  --original-model <original-model.gguf> \
+  --work-dir <ppl-workdir> \
+  --ctx-size <ctx-size> \
+  --timeout <seconds>
+```
+
+该脚本会依次计算 baseline、公开模型单独运行和 TEE 可信路径三种模式的 PPL，并在 `<ppl-workdir>` 下生成 summary 和 csv 结果
+
+## 测试结果
+
+### 推理性能
+
+在 Qwen3、Hermes、Qwen2.5 等多个量化大模型上，LLM-TZ 对首 token 延迟、单样本推理时间和吞吐量进行了对比测试
+
+Qwen3-1.7B、Qwen3-4B、Hermes-3-3B 的首 token 延迟损耗控制在 30% 以内，Ministral-3-3B 的首 token 数据未纳入下表汇总
+
+| 模型 | Baseline 首 token 延迟 | TEE 首 token 延迟 | 绝对变化 | 损耗 |
+|---|---:|---:|---:|---:|
+| Qwen3-1.7B | 503.878 ms | 611.554 ms | +107.676 ms | +21.37% |
+| Qwen3-4B | 858.072 ms | 1094.962 ms | +236.890 ms | +27.61% |
+| Hermes-3-3B | 596.497 ms | 764.722 ms | +168.225 ms | +28.20% |
+| Qwen2.5-7B | 1216.324 ms | 1787.495 ms | +571.171 ms | +46.96% |
+
+128 token 单样本推理时间和吞吐量对比如下：
+
+| 模型 | 指标 | Baseline | TEE | 绝对变化 | 损耗 |
+|---|---|---:|---:|---:|---:|
+| Qwen3-1.7B | 单样本推理时间 | 11237.938 ms | 13385.368 ms | +2147.430 ms | +19.11% |
+| Qwen3-1.7B | 吞吐量 | 5.962354 tok/s | 5.010450 tok/s | -0.951904 tok/s | -15.97% |
+| Qwen3-4B | 单样本推理时间 | 39520.005 ms | 30755.609 ms | -8764.396 ms | -22.18% |
+| Qwen3-4B | 吞吐量 | 3.310751 tok/s | 2.629787 tok/s | -0.680964 tok/s | -20.57% |
+| Ministral-3-3B | 单样本推理时间 | 18144.832 ms | 28845.991 ms | +10701.159 ms | +58.98% |
+| Ministral-3-3B | 吞吐量 | 3.524309 tok/s | 3.026820 tok/s | -0.497489 tok/s | -14.12% |
+| Hermes-3-3B | 单样本推理时间 | 7449.840 ms | 5418.154 ms | -2031.686 ms | -27.27% |
+| Hermes-3-3B | 吞吐量 | 4.813489 tok/s | 3.653278 tok/s | -1.160211 tok/s | -24.10% |
+| Qwen2.5-7B | 单样本推理时间 | 4933.115 ms | 6507.562 ms | +1574.447 ms | +31.91% |
+| Qwen2.5-7B | 吞吐量 | 2.690785 tok/s | 2.119883 tok/s | -0.570902 tok/s | -21.22% |
+
+### 多模型 PPL 恢复效果
+
+在多模型 PPL 对照实验中，公开模型单独运行时模型质量明显退化
+
+启用 TEE 可信路径后，PPL 基本恢复到 baseline 水平
+
+| 模型 | 保护块数 | Baseline | Public-only | LLM-TZ 保护推理 | 恢复偏差 |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-1.7B | 28 | 83.51 | 19185638.10 | 80.42 | -3.70% |
+| Ministral-3-3B | 26 | 30.82 | 394.46 | 31.19 | +1.22% |
+| Qwen3-4B | 36 | 72.98 | 24611.24 | 73.32 | +0.46% |
+| Hermes-3-3B | 28 | 71.94 | 387.93 | 74.44 | +3.47% |
+| Qwen2.5-7B | 28 | 97.58 | 448361.88 | 97.25 | -0.34% |
+
+## 安全验证
+
+项目提供 baseline、公开模型单独运行和 TEE 可信路径三种模式的对比验证
+
+公开模型单独运行时只使用公开保护模型，不启用 TA 内部私有参数
+
+TEE 可信路径通过策略绑定、RKNPU 测量验证和 TA 可信校正流程完成可信推理
+
+攻击验证脚本位于：
+
+```text
+AttackValidation/
+```
+
+运行示例：
+
+```bash
+AttackValidation/llm_tz_attack_demo.sh
+```
+
+验证重点包括：
+
+```text
+公开模型离线运行退化
+TEE 恢复后的 PPL 回归
+策略绑定与运行路径校验
+关键中间表示置换后的恢复效果
+```
+
+## 可视化演示
+
+Web 演示系统位于：
+
+```text
+demo/
+```
+
+后端启动：
+
+```bash
+cd demo/backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
+前端启动：
+
+```bash
+cd demo/frontend
+npm install
+npm run dev -- --host 0.0.0.0
+```
+
+浏览器访问：
+
+```text
+http://<board-ip>:5173
+```
+
+演示界面用于展示 TEE 可信路径、公开模型单独运行对比和可信路径证据
+
+![前后端展示](assets/README/前后端展示.jpg)
+
+
+
+## 相关资源
+
+- 开发板 ROCK 5B+ 官方文档：https://docs.radxa.com/rock5/rock5b/getting-started/introduction
+- OP-TEE 官方文档：https://optee.readthedocs.io/en/latest/
+- llama.cpp 项目：https://github.com/ggml-org/llama.cpp
+- rk-llama.cpp 项目：https://github.com/invisiofficial/rk-llama.cpp
+
+## 开源许可与第三方来源
+
+本项目基于 llama.cpp / rk-llama.cpp 等开源项目扩展实现
+
+仓库中继承或修改的第三方开源代码继续遵循其原始许可证，并保留原始版权声明和许可证文本
+
+本队新增的 LLM-TZ 可信推理相关源代码采用 BSD-3-Clause License
+
+主要第三方来源如下：
+
+| 来源 | 使用目的 | 许可证说明 |
+|---|---|---|
+| llama.cpp / ggml | 大模型推理基础框架、GGUF 模型加载、graph 执行 | 保留上游 MIT License |
+| rk-llama.cpp | RK3588 / RKNPU 推理后端 | 保留上游许可证与版权声明 |
+| OP-TEE | TEE CA/TA 接口、安全世界运行环境、secure storage | 保留 OP-TEE 原项目许可证 |
+| ROCK 5B+ 官方文档 | 开发板部署与调试参考 | 按 Radxa 官方文档声明 |
