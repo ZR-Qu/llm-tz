@@ -1224,7 +1224,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    if (std::getenv("LLM_TZ_PROFILE")) {
+    const char * llm_tz_profile = std::getenv("LLM_TZ_PROFILE");
+    if (llm_tz_profile && llm_tz_profile[0] != '\0' && std::strcmp(llm_tz_profile, "0") != 0) {
         fprintf(stderr,
                 "LLM_TZ_PROFILE_LLAMA_UBATCH\tn_tokens=%u\tn_seq_tokens=%u\tn_seqs=%u\tn_outputs=%u\tgtype=%d\n",
                 ubatch.n_tokens,

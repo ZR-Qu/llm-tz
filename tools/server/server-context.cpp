@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -2736,7 +2737,8 @@ private:
                 batch.logits   + i,
             };
 
-            if (std::getenv("LLM_TZ_PROFILE")) {
+            const char * llm_tz_profile = std::getenv("LLM_TZ_PROFILE");
+            if (llm_tz_profile && llm_tz_profile[0] != '\0' && std::strcmp(llm_tz_profile, "0") != 0) {
                 fprintf(stderr, "LLM_TZ_PROFILE_SERVER_DECODE\tn_tokens=%d", n_tokens);
                 for (auto & slot : slots) {
                     if (slot.is_processing()) {
