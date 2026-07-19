@@ -1,15 +1,27 @@
-import { Copy, Loader2, ScrollText, Send, ShieldCheck, Square } from "lucide-react";
+import { Copy, Loader2, MessageSquare, Power, ScrollText, Send, ShieldCheck, Square } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
+import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import type { InferResponse, Metrics, Mode } from "../api/client";
 
 type Props = {
   mode: Mode;
+  conversationMode: "single" | "continuous";
+  sessionActive: boolean;
+  sessionStarting: boolean;
   prompt: string;
   answer: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
   metrics?: Metrics | null;
   loading: boolean;
   busy: boolean;
   lastRun?: InferResponse | null;
+  onConversationModeChange: (mode: "single" | "continuous") => void;
+  onSessionStart: () => void;
+  onSessionStop: () => void;
   onPromptChange: (prompt: string) => void;
   onSubmit: () => void;
   onStop: () => void;
@@ -18,12 +30,19 @@ type Props = {
 
 export function ChatPanel({
   mode,
+  conversationMode,
+  sessionActive,
+  sessionStarting,
   prompt,
   answer,
+  messages,
   metrics,
   loading,
   busy,
   lastRun,
+  onConversationModeChange,
+  onSessionStart,
+  onSessionStop,
   onPromptChange,
   onSubmit,
   onStop,
@@ -35,6 +54,7 @@ export function ChatPanel({
     const raw = lastRun?.raw_output || answer;
     return splitThink(raw);
   }, [answer, lastRun?.raw_output]);
+  const continuous = conversationMode === "continuous";
 
   const handleScroll = () => {
     const el = answerRef.current;
@@ -51,7 +71,7 @@ export function ChatPanel({
         answerRef.current.scrollTop = answerRef.current.scrollHeight;
       }
     });
-  }, [answer, lastRun?.raw_output, loading, busy, mode]);
+  }, [answer, lastRun?.raw_output, messages, loading, busy, mode]);
 
   return (
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[#f7f7f8]">
@@ -71,12 +91,31 @@ export function ChatPanel({
                 </div>
               </div>
             </div>
-            {busy ? (
-              <div className="flex items-center gap-2 text-xs text-zinc-500">
-                <Loader2 size={14} strokeWidth={1.6} className="animate-spin" />
-                正在运行
+            <div className="flex items-center gap-2">
+              <div className="flex rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onConversationModeChange("single")}
+                  className={`h-7 rounded-md px-2.5 ${conversationMode === "single" ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500 hover:text-zinc-800"}`}
+                >
+                  单次
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onConversationModeChange("continuous")}
+                  disabled={mode !== "tee"}
+                  className={`h-7 rounded-md px-2.5 ${continuous ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500 hover:text-zinc-800"} disabled:cursor-not-allowed disabled:text-zinc-300`}
+                >
+                  连续
+                </button>
               </div>
-            ) : null}
+              {busy || sessionStarting ? (
+                <div className="flex items-center gap-2 text-xs text-zinc-500">
+                  <Loader2 size={14} strokeWidth={1.6} className="animate-spin" />
+                  {sessionStarting ? "正在启动会话" : "正在运行"}
+                </div>
+              ) : null}
+            </div>
           </div>
 
           {lastRun && lastRun.mode !== mode ? (
@@ -85,15 +124,31 @@ export function ChatPanel({
             </div>
           ) : null}
           <div ref={answerRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto pr-1 text-[15px] leading-7 text-zinc-800 thin-scrollbar">
-            <div className="mb-5 flex justify-end">
-              <div className="max-w-[72%] rounded-2xl bg-zinc-100 px-4 py-2.5 text-sm leading-6 text-zinc-900">
-                {prompt}
+            {continuous && messages.length > 0 ? (
+              <div className="space-y-5">
+                {messages.map((message, index) =>
+                  message.role === "user" ? (
+                    <div key={index} className="flex justify-end">
+                      <div className="max-w-[72%] rounded-2xl bg-zinc-100 px-4 py-2.5 text-sm leading-6 text-zinc-900">
+                        {message.content}
+                      </div>
+                    </div>
+                  ) : (
+                    <AssistantBubble key={index} text={message.content} />
+                  ),
+                )}
               </div>
-            </div>
-            {answer && (rendered.pre || rendered.think || rendered.post) ? (
-              <AssistantMessage pre={rendered.pre} think={rendered.think} post={rendered.post} />
-            ) : busy ? (
-              "正在加载模型..."
+            ) : answer && (rendered.pre || rendered.think || rendered.post) ? (
+              <>
+                <div className="mb-5 flex justify-end">
+                  <div className="max-w-[72%] rounded-2xl bg-zinc-100 px-4 py-2.5 text-sm leading-6 text-zinc-900">
+                    {prompt}
+                  </div>
+                </div>
+                <AssistantMessage pre={rendered.pre} think={rendered.think} post={rendered.post} />
+              </>
+            ) : busy || sessionStarting ? (
+              sessionStarting ? "正在启动连续会话..." : "正在加载模型..."
             ) : (
               "输入问题后运行当前模型"
             )}
@@ -127,7 +182,13 @@ export function ChatPanel({
             placeholder={mode === "tee" ? "向 Protected 路径提问..." : mode === "public-only" ? "向 Public-only 路径提问（输出将退化）..." : "向 Baseline 原始模型提问..."}
           />
           <div className="mt-2 flex items-center justify-between border-t border-zinc-100 pt-2">
-            <div className="text-xs text-zinc-400">顶部切换路径后运行，Public-only 会展示退化输出</div>
+            <div className="text-xs text-zinc-400">
+              {continuous
+                ? sessionActive
+                  ? "连续对话已启动，当前上下文会保留在常驻 TEE server 中"
+                  : "启动连续对话后可连续追问，当前仅支持 Protected 路径"
+                : "顶部切换路径后运行，Public-only 会展示退化输出"}
+            </div>
             {busy ? (
               <button
                 type="button"
@@ -137,16 +198,38 @@ export function ChatPanel({
                 <Square size={14} strokeWidth={2} />
                 停止
               </button>
-            ) : (
+            ) : continuous && !sessionActive ? (
               <button
                 type="button"
-                onClick={onSubmit}
-                disabled={!prompt.trim()}
+                onClick={onSessionStart}
+                disabled={sessionStarting || mode !== "tee"}
                 className="flex h-9 items-center gap-2 rounded-lg bg-zinc-900 px-4 text-sm text-white disabled:cursor-not-allowed disabled:bg-zinc-300"
               >
-                <Send size={15} strokeWidth={1.6} />
-                运行
+                {sessionStarting ? <Loader2 size={15} strokeWidth={1.6} className="animate-spin" /> : <Power size={15} strokeWidth={1.6} />}
+                启动连续对话
               </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                {continuous ? (
+                  <button
+                    type="button"
+                    onClick={onSessionStop}
+                    className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-700 hover:border-red-700 hover:bg-red-700 hover:text-white"
+                  >
+                    <Square size={14} strokeWidth={2} />
+                    结束连续对话
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onSubmit}
+                  disabled={!prompt.trim() || (continuous && !sessionActive)}
+                  className="flex h-9 items-center gap-2 rounded-lg bg-zinc-900 px-4 text-sm text-white disabled:cursor-not-allowed disabled:bg-zinc-300"
+                >
+                  {continuous ? <MessageSquare size={15} strokeWidth={1.6} /> : <Send size={15} strokeWidth={1.6} />}
+                  {continuous ? "发送" : "运行"}
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -155,12 +238,31 @@ export function ChatPanel({
   );
 }
 
+function AssistantBubble({ text }: { text: string }) {
+  const rendered = splitThink(text);
+  return (
+    <div className="max-w-[86%]">
+      <AssistantMessage pre={rendered.pre} think={rendered.think} post={rendered.post} />
+    </div>
+  );
+}
+
 function AssistantMessage({ pre, think, post }: { pre: string; think: string; post: string }) {
   return (
     <div className="space-y-4">
-      {pre ? <div className="whitespace-pre-wrap break-words">{pre}</div> : null}
+      {pre ? <MarkdownText text={pre} /> : null}
       {think ? <ThinkBlock text={think} /> : null}
-      {post ? <div className="whitespace-pre-wrap break-words">{post}</div> : null}
+      {post ? <MarkdownText text={post} /> : null}
+    </div>
+  );
+}
+
+function MarkdownText({ text }: { text: string }) {
+  return (
+    <div className="markdown-body">
+      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkBreaks]} rehypePlugins={[rehypeKatex]}>
+        {text}
+      </ReactMarkdown>
     </div>
   );
 }

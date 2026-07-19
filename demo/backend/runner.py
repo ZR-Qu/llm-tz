@@ -69,10 +69,20 @@ class CommandRunner:
             ]
         raise ValueError(f"unsupported mode: {mode}")
 
-    def run(self, mode: str, prompt: str, n_predict: int, timeout: int) -> RunResult:
+    def _build_env(self, mode: str) -> dict[str, str]:
         env = os.environ.copy()
+        for key in (
+            "LLM_TZ_PROFILE",
+            "LLM_TZ_PROFILE_SCHED",
+            "LLM_TZ_PROFILE_SCHED_SPLITS",
+        ):
+            env.pop(key, None)
         env["LLM_TZ_BENCH"] = "1"
         env["LLM_TZ_BENCH_LABEL"] = mode
+        return env
+
+    def run(self, mode: str, prompt: str, n_predict: int, timeout: int) -> RunResult:
+        env = self._build_env(mode)
         proc = subprocess.run(
             self.build_command(mode, prompt, n_predict),
             cwd=self.config.project_root,
@@ -85,9 +95,7 @@ class CommandRunner:
         return RunResult(proc.stdout, proc.stderr, proc.returncode)
 
     def stream(self, mode: str, prompt: str, n_predict: int, timeout: int) -> Iterator[str]:
-        env = os.environ.copy()
-        env["LLM_TZ_BENCH"] = "1"
-        env["LLM_TZ_BENCH_LABEL"] = mode
+        env = self._build_env(mode)
         idle_timeout = self.config.public_only_idle_seconds if mode == "public-only" else timeout
         proc = subprocess.Popen(
             self.build_command(mode, prompt, n_predict),

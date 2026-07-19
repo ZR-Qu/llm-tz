@@ -137,7 +137,7 @@ export type InferStreamEvent =
   | { type: "start"; mode: Mode }
   | { type: "chunk"; text: string }
   | { type: "done"; result: InferResponse }
-  | { type: "error"; message: string };
+  | { type: "session_error"; message: string };
 
 export function streamInfer(
   mode: Mode,
@@ -166,6 +166,54 @@ export function streamInfer(
   source.onerror = () => {
     source.close();
     onError(new Error("SSE stream failed"));
+  };
+
+  return () => source.close();
+}
+
+export function getSessionStatus(): Promise<{ active: boolean; mode: "tee" }> {
+  return requestJson<{ active: boolean; mode: "tee" }>("/api/session/status");
+}
+
+export function startSession(): Promise<{ active: boolean; mode: "tee" }> {
+  return requestJson<{ active: boolean; mode: "tee" }>("/api/session/start", { method: "POST" });
+}
+
+export function stopSession(): Promise<{ stopped: boolean }> {
+  return requestJson<{ stopped: boolean }>("/api/session/stop", { method: "POST" });
+}
+
+export function streamSessionChat(
+  prompt: string,
+  nPredict: number | undefined,
+  onEvent: (event: InferStreamEvent) => void,
+  onError: (error: Error) => void,
+): () => void {
+  const params = new URLSearchParams({ prompt });
+  if (nPredict) {
+    params.set("n_predict", String(nPredict));
+  }
+  const source = new EventSource(`${API_BASE_URL}/api/session/chat/stream?${params.toString()}`);
+
+  source.addEventListener("start", (event) => {
+    onEvent({ type: "start", ...JSON.parse((event as MessageEvent).data) });
+  });
+  source.addEventListener("chunk", (event) => {
+    onEvent({ type: "chunk", ...JSON.parse((event as MessageEvent).data) });
+  });
+  source.addEventListener("done", (event) => {
+    const data = JSON.parse((event as MessageEvent).data);
+    onEvent({ type: "done", result: data });
+    source.close();
+  });
+  source.addEventListener("session_error", (event) => {
+    const data = JSON.parse((event as MessageEvent).data);
+    source.close();
+    onError(new Error(data.message || "Session stream failed"));
+  });
+  source.onerror = () => {
+    source.close();
+    onError(new Error("SSE session stream failed"));
   };
 
   return () => source.close();

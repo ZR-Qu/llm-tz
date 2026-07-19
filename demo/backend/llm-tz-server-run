@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+set_perf() {
+  local path="$1"
+  [[ -e "$path" ]] || return 0
+  printf '%s\n' performance > "$path" 2>/dev/null || true
+}
+
+for path in /sys/bus/cpu/devices/cpu[0-7]/cpufreq/scaling_governor; do
+  set_perf "$path"
+done
+set_perf /sys/class/devfreq/fb000000.gpu/governor
+set_perf /sys/class/devfreq/fdab0000.npu/governor
+
+exec prlimit --nofile=65536:65536 -- \
+  setpriv --reuid llmtz-runner --regid llmtz-runner --init-groups \
+  env -i \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  LD_LIBRARY_PATH=/opt/llm-tz/lib \
+  LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
+  LLM_TZ_META=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/runtime_public.meta.json \
+  LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS=0,13,27 \
+  /opt/llm-tz/bin/llama-server \
+    -m /opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/public_protected.gguf \
+    --host 127.0.0.1 \
+    --port 18088 \
+    --ctx-size 2048 \
+    --parallel 1 \
+    --no-cont-batching \
+    --no-warmup
