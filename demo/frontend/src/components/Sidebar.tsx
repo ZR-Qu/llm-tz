@@ -1,18 +1,20 @@
 import { FileText, MessageSquareText, Settings, ShieldCheck, TerminalSquare } from "lucide-react";
 import type { Mode } from "../api/client";
 
+export type AppView = "chat" | "overview" | "logs" | "attack" | "settings";
+
 const navItems = [
   { id: "chat", label: "Chat Demo", icon: MessageSquareText },
-  { label: "系统概览", icon: ShieldCheck },
-  { label: "Logs", icon: TerminalSquare },
+  { id: "overview", label: "系统概览", icon: ShieldCheck },
+  { id: "logs", label: "Logs", icon: TerminalSquare },
   { id: "attack", label: "Attack Lab", icon: FileText },
-  { label: "设置", icon: Settings },
-];
+  { id: "settings", label: "设置", icon: Settings },
+] satisfies Array<{ id: AppView; label: string; icon: typeof MessageSquareText }>;
 
 type Props = {
   mode: Mode;
-  activeView: "chat" | "attack";
-  onViewChange: (view: "chat" | "attack") => void;
+  activeView: AppView;
+  onViewChange: (view: AppView) => void;
 };
 
 export function Sidebar({ mode, activeView, onViewChange }: Props) {
@@ -39,11 +41,7 @@ export function Sidebar({ mode, activeView, onViewChange }: Props) {
                 active ? "bg-[#eef5f0] text-zinc-950" : "text-zinc-600 hover:bg-zinc-100"
               }`}
               type="button"
-              onClick={() => {
-                if (item.id === "chat" || item.id === "attack") {
-                  onViewChange(item.id);
-                }
-              }}
+              onClick={() => onViewChange(item.id)}
             >
               <span className="flex items-center gap-3">
                 <Icon size={17} strokeWidth={1.5} />

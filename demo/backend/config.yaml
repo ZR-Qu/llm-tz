@@ -2,7 +2,14 @@ project_root: /home/radxa/file/rk-llama.cpp
 
 commands:
   llama_cli: /home/radxa/file/rk-llama.cpp/build-llmtz/bin/llama-cli
+  llama_server: /opt/llm-tz/bin/llama-server
   llm_tz_run: sudo -n /usr/local/bin/llm-tz-run
+
+server:
+  tee_enabled: true
+  host: 127.0.0.1
+  port: 18088
+  ctx_size: 2048
 
 models:
   default: qwen3_1_7b

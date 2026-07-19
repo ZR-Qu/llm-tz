@@ -25,8 +25,13 @@ class ModelConfig:
 class AppConfig:
     project_root: str
     llama_cli: list[str]
+    llama_server: list[str]
     llm_tz_run: list[str]
     model: ModelConfig
+    tee_server_enabled: bool
+    tee_server_host: str
+    tee_server_port: int
+    tee_server_ctx_size: int
     infer_seconds: int
     compare_seconds: int
     attack_seconds: int
@@ -68,8 +73,13 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
     return AppConfig(
         project_root=data["project_root"],
         llama_cli=shlex.split(commands["llama_cli"]),
+        llama_server=shlex.split(commands.get("llama_server", "")),
         llm_tz_run=shlex.split(commands["llm_tz_run"]),
         model=model,
+        tee_server_enabled=bool((data.get("server") or {}).get("tee_enabled", False)),
+        tee_server_host=str((data.get("server") or {}).get("host", "127.0.0.1")),
+        tee_server_port=int((data.get("server") or {}).get("port", 18088)),
+        tee_server_ctx_size=int((data.get("server") or {}).get("ctx_size", 2048)),
         infer_seconds=int(timeouts.get("infer_seconds", 300)),
         compare_seconds=int(timeouts.get("compare_seconds", 600)),
         attack_seconds=int(timeouts.get("attack_seconds", 120)),

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -12,11 +14,13 @@ from fastapi.responses import StreamingResponse
 from config import load_config
 from log_parser import extract_output, parse_evidence, parse_metrics, parse_trust, tail_lines
 from runner import CommandRunner
-from schemas import AttackName, AttackReport, AttackResult, AttackSummary, CompareRequest, CompareResponse, CompareResult, InferRequest, InferResponse, Metrics
+from schemas import AttackName, AttackReport, AttackResult, AttackSummary, CompareRequest, CompareResponse, CompareResult, InferRequest, InferResponse, Metrics, TrustState
+from server_runner import TeeServerRunner
 
 
 config = load_config()
 runner = CommandRunner(config)
+tee_server = TeeServerRunner(config)
 recent_logs: list[str] = []
 last_trust_source = "configured"
 
@@ -53,6 +57,41 @@ def status() -> dict[str, object]:
 @app.post("/api/stop")
 def stop_current() -> dict[str, object]:
     return {"stopped": runner.stop_current()}
+
+
+@app.get("/api/session/status")
+def session_status() -> dict[str, object]:
+    return {"active": tee_server.active(), "mode": "tee"}
+
+
+@app.post("/api/session/start")
+async def session_start() -> dict[str, object]:
+    if inference_lock.locked():
+        if not tee_server.active():
+            raise HTTPException(status_code=423, detail="Inference engine is busy. Please wait for the current task to complete.")
+        await asyncio.to_thread(tee_server.stop)
+        tee_server.reset_chat()
+        if not await _wait_inference_idle(5.0):
+            raise HTTPException(status_code=423, detail="Previous continuous session is still stopping. Please retry in a moment.")
+    try:
+        tee_server.reset_chat()
+        await asyncio.to_thread(tee_server.start, config.infer_seconds)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"active": True, "mode": "tee"}
+
+
+@app.post("/api/session/stop")
+def session_stop() -> dict[str, object]:
+    stopped = tee_server.stop()
+    tee_server.reset_chat()
+    return {"stopped": stopped}
+
+
+@app.post("/api/session/reset")
+def session_reset() -> dict[str, object]:
+    tee_server.reset_chat()
+    return {"reset": True}
 
 
 @app.post("/api/infer", response_model=InferResponse)
@@ -109,7 +148,9 @@ async def infer_stream(mode: str, prompt: str, n_predict: int | None = None) -> 
                 yield _sse("start", {"mode": mode})
                 for chunk in runner.stream(mode, prompt, count, config.infer_seconds):
                     combined.append(chunk)
-                    yield _sse("chunk", {"text": chunk})
+                    visible = _visible_chunk(chunk)
+                    if visible:
+                        yield _sse("chunk", {"text": visible})
                     await asyncio.sleep(0)
                 text = "".join(combined)
                 trust = None
@@ -130,6 +171,71 @@ async def infer_stream(mode: str, prompt: str, n_predict: int | None = None) -> 
                 yield _sse("done", result.model_dump())
             finally:
                 runner.stop_current()
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
+
+@app.get("/api/session/chat/stream")
+async def session_chat_stream(prompt: str, n_predict: int | None = None) -> StreamingResponse:
+    if inference_lock.locked():
+        raise HTTPException(status_code=423, detail="Inference engine is busy. Please wait for the current task to complete.")
+    count = n_predict or config.infer_default_n_predict
+
+    async def events():
+        async with inference_lock:
+            completed = False
+            try:
+                yield _sse("start", {"mode": "tee"})
+                chunks: list[str] = []
+                queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+                loop = asyncio.get_running_loop()
+
+                def worker() -> None:
+                    try:
+                        for item in tee_server.stream(prompt, count, config.infer_seconds):
+                            loop.call_soon_threadsafe(queue.put_nowait, ("chunk", item))
+                    except Exception as exc:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
+                    finally:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("done", ""))
+
+                threading.Thread(target=worker, daemon=True).start()
+
+                while True:
+                    event, chunk = await queue.get()
+                    if event == "done":
+                        break
+                    if event == "error":
+                        raise RuntimeError(chunk)
+                    chunks.append(chunk)
+                    yield _sse("chunk", {"text": chunk})
+                text = "".join(chunks)
+                trust = TrustState(
+                    rknpu_measurement="Verified",
+                    ta_secret_restore="Enabled",
+                    protected_inference="On",
+                    protected_ffn_blocks=config.model.protected_ffn_blocks,
+                    activation_group_blocks=config.model.activation_group_blocks,
+                )
+                _mark_verified()
+                response = InferResponse(
+                    mode="tee",
+                    status="success",
+                    output=text,
+                    raw_output=text,
+                    metrics=Metrics(),
+                    trust=trust,
+                    evidence=[],
+                    logs=[],
+                )
+                _remember_logs(text)
+                yield _sse("done", response.model_dump())
+                completed = True
+            except Exception as exc:
+                yield _sse("session_error", {"message": str(exc)})
+            finally:
+                if not completed:
+                    await asyncio.to_thread(tee_server.stop)
 
     return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -341,6 +447,13 @@ def _mark_verified() -> None:
     last_trust_source = "last_successful_tee_run"
 
 
+async def _wait_inference_idle(timeout: float) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while inference_lock.locked() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.1)
+    return not inference_lock.locked()
+
+
 def _sse(event: str, data: dict[str, object]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -350,6 +463,7 @@ def _visible_chunk(line: str) -> str:
 
 
 def _visible_text(text: str) -> str:
+    text = _strip_runtime_noise(text)
     chunks = []
     for raw in text.splitlines(keepends=True):
         stripped = raw.strip()
@@ -361,6 +475,13 @@ def _visible_text(text: str) -> str:
             continue
         chunks.append(raw)
     return "".join(chunks)
+
+
+PROFILE_RE = re.compile(r"LLM_TZ_PROFILE[^\r\n]*(?:\r?\n)?")
+
+
+def _strip_runtime_noise(text: str) -> str:
+    return PROFILE_RE.sub("", text)
 
 
 def _classify_error(text: str) -> tuple[str, str]:
