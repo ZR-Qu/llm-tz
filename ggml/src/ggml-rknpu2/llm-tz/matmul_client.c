@@ -70,7 +70,10 @@ static struct llm_tz_act_perm_meta g_act_perms[LLM_TZ_MAX_ACT_PERM_BLOCKS];
 static uint32_t g_act_n_perms;
 static struct llm_tz_act_group_perm_meta g_act_group_perms[LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS];
 static uint32_t g_act_group_n_perms;
+static struct llm_tz_act_orthmix_meta g_act_orthmix[3];
+static uint32_t g_act_orthmix_n_blocks;
 static struct llm_tz_policy_binding g_policy_binding;
+static uint8_t g_policy_id_binding[LLM_TZ_SHA256_SIZE];
 static int g_have_policy_binding;
 static int g_state;
 static int g_mode;
@@ -81,7 +84,6 @@ static uint64_t g_profile_restore_swiglu_calls;
 static uint64_t g_profile_restore_swiglu_ns;
 static uint64_t g_profile_restore_down_calls;
 static uint64_t g_profile_restore_down_ns;
-
 static uint64_t g_tnb_weight_register_ns;
 static uint64_t g_tnb_import_calls;
 static uint64_t g_tnb_import_ns;
@@ -155,11 +157,14 @@ static int reset_rknpu_after_chain(void)
     fprintf(stderr, "LLM-TZ: RKNPU reset after completed TNB chain\n");
     return 0;
 }
+static uint64_t g_profile_teec_session_open_calls;
+static uint64_t g_profile_teec_session_close_calls;
 
 #define LLM_TZ_MODE_LAYER 1
 #define LLM_TZ_MODE_FFN   2
 #define LLM_TZ_MODE_ACT_PERM 4
 #define LLM_TZ_MODE_ACT_GROUP_PERM 8
+#define LLM_TZ_MODE_ACT_ORTHMIX 16
 #define LLM_TZ_FFN_DEFAULT_CHUNK_M 64
 #define LLM_TZ_FFN_MAX_CHUNK_M 64
 #define LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M 64
@@ -513,6 +518,30 @@ static void print_ta_profile_summary(void)
     }
 }
 
+static int prepare_orthmix_session_snapshot(void)
+{
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+
+    if (!(g_mode & LLM_TZ_MODE_ACT_ORTHMIX)) {
+        return 0;
+    }
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION,
+                             &op, &origin);
+    if (res != TEEC_SUCCESS) {
+        fprintf(stderr,
+                "LLM-TZ: failed to prepare authenticated group_orthogonal_mix Session Meta: 0x%x origin=0x%x\n",
+                res, origin);
+        return -1;
+    }
+    fprintf(stderr,
+            "LLM-TZ: pinned authenticated group_orthogonal_mix Meta to this Session\n");
+    return 0;
+}
+
 static int preload_ffn_fm_shapes(void)
 {
     TEEC_Operation op;
@@ -649,6 +678,7 @@ static int load_policy_binding_json(const char *path)
     char *json = read_text_file(path);
     char public_model_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
     char runtime_meta_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
+    char policy_binding[LLM_TZ_SHA256_SIZE * 2 + 1];
 
     if (!json) {
         return -1;
@@ -663,6 +693,13 @@ static int load_policy_binding_json(const char *path)
         fprintf(stderr, "LLM-TZ: failed to parse policy binding JSON: %s\n", path);
         free(json);
         return -1;
+    }
+    /* policy_binding is required by v2 orthmix Meta and optional for legacy modes. */
+    if (json_get_string(json, "policy_binding", policy_binding, sizeof(policy_binding)) == 0) {
+        if (parse_sha256_hex(policy_binding, g_policy_id_binding) != 0) {
+            free(json);
+            return -1;
+        }
     }
     free(json);
     g_have_policy_binding = 1;
@@ -885,6 +922,73 @@ fail:
     fprintf(stderr, "LLM-TZ: failed to parse meta JSON: %s\n", path);
     free(json);
     return -1;
+}
+
+static int load_orthmix_runtime_meta_json(const char *path)
+{
+    static const uint32_t expected_blocks[3] = { 0, 13, 27 };
+    char *json = read_text_file(path);
+    const char *cursor;
+    uint64_t value;
+    char mode[32];
+    char public_model_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
+    char policy_binding[LLM_TZ_SHA256_SIZE * 2 + 1];
+    uint8_t parsed_hash[LLM_TZ_SHA256_SIZE];
+
+    if (!json || json_get_u64(json, "version", &value) != 0 || value != 2 ||
+        json_get_string(json, "mode", mode, sizeof(mode)) != 0 ||
+        strcmp(mode, "group_orthogonal_mix") != 0 ||
+        !strstr(json, "\"protected_linear_blocks\": []") ||
+        !strstr(json, "\"activation_group_permutations\": []") ||
+        strstr(json, "\"protected_linear\": {\"enabled\": true") ||
+        strstr(json, "\"factor_multiplexing\": {\"enabled\": true") ||
+        json_get_string(json, "public_model_sha256", public_model_sha, sizeof(public_model_sha)) != 0 ||
+        json_get_string(json, "policy_binding", policy_binding, sizeof(policy_binding)) != 0 ||
+        parse_sha256_hex(public_model_sha, parsed_hash) != 0 ||
+        memcmp(parsed_hash, g_policy_binding.public_model_sha256, sizeof(parsed_hash)) != 0 ||
+        parse_sha256_hex(policy_binding, parsed_hash) != 0 ||
+        memcmp(parsed_hash, g_policy_id_binding, sizeof(parsed_hash)) != 0 ||
+        !find_json_key(json, "activation_group_orthogonal_mixes")) goto fail;
+    memset(g_act_orthmix, 0, sizeof(g_act_orthmix));
+    g_act_orthmix_n_blocks = 0;
+    cursor = find_json_key(json, "activation_group_orthogonal_mixes");
+    while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
+        struct llm_tz_act_orthmix_meta *meta;
+        char tensor[LLM_TZ_TENSOR_NAME_MAX], entry_mode[32], semantics[32];
+        char entry_hash[LLM_TZ_SHA256_SIZE * 2 + 1];
+        if (g_act_orthmix_n_blocks >= 3 || json_get_u64(cursor, "block_index", &value) != 0 ||
+            (uint32_t)value != expected_blocks[g_act_orthmix_n_blocks]) goto fail;
+        meta = &g_act_orthmix[g_act_orthmix_n_blocks];
+        meta->version = LLM_TZ_ACT_ORTHMIX_META_VERSION;
+        meta->block_index = (uint32_t)value;
+        meta->location_id = LLM_TZ_ACT_ORTHMIX_LOCATION_ATTN_OUT_BEFORE_WO;
+        meta->mode = LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX;
+        meta->channels = 2048; meta->group_size = 32; meta->n_groups = 64;
+        meta->rotation_dtype = LLM_TZ_ACT_ORTHMIX_ROTATION_DTYPE_FP32;
+        meta->matrix_layout = LLM_TZ_ACT_ORTHMIX_MATRIX_LAYOUT_ROW_MAJOR;
+        meta->bundle_size_bytes = 262544;
+        if (json_get_string(cursor, "weight_tensor", tensor, sizeof(tensor)) != 0 ||
+            json_get_string(cursor, "mode", entry_mode, sizeof(entry_mode)) != 0 ||
+            json_get_string(cursor, "permutation_semantics", semantics, sizeof(semantics)) != 0 ||
+            json_get_string(cursor, "secret_bundle_sha256", entry_hash, sizeof(entry_hash)) != 0 ||
+            strcmp(entry_mode, "group_orthogonal_mix") || strcmp(semantics, "perm[dst]=src") ||
+            json_get_u64(cursor, "channels", &value) != 0 || value != 2048 ||
+            json_get_u64(cursor, "group_size", &value) != 0 || value != 32 ||
+            json_get_u64(cursor, "n_groups", &value) != 0 || value != 64 ||
+            parse_sha256_hex(entry_hash, meta->bundle_sha256) != 0) goto fail;
+        snprintf(meta->weight_tensor, sizeof(meta->weight_tensor), "blk.%u.attn_output.weight", meta->block_index);
+        if (strcmp(tensor, meta->weight_tensor)) goto fail;
+        memcpy(meta->model_hash, g_policy_binding.public_model_sha256, sizeof(meta->model_hash));
+        memcpy(meta->policy_binding, g_policy_id_binding, sizeof(meta->policy_binding));
+        memcpy(meta->runtime_meta_sha256, g_policy_binding.runtime_meta_sha256,
+               sizeof(meta->runtime_meta_sha256));
+        g_act_orthmix_n_blocks++; cursor++;
+    }
+    if (g_act_orthmix_n_blocks != 3) goto fail;
+    free(json); return 0;
+fail:
+    fprintf(stderr, "LLM-TZ: failed to parse group_orthogonal_mix Runtime Meta: %s\n", path);
+    free(json); return -1;
 }
 
 static int load_ffn_runtime_meta_json(const char *path)
@@ -1132,9 +1236,15 @@ static void close_session(void)
         }
         TEEC_CloseSession(&g_sess);
         release_tnb_registered_weights();
+        if (llm_tz_profile_enabled()) g_profile_teec_session_close_calls++;
         TEEC_FinalizeContext(&g_ctx);
         close_rknpu_fd();
         g_state = -1;
+        if (llm_tz_profile_enabled()) {
+            fprintf(stderr, "LLM_TZ_PROFILE\tteec_session_open=%llu\tteec_session_close=%llu\n",
+                    (unsigned long long)g_profile_teec_session_open_calls,
+                    (unsigned long long)g_profile_teec_session_close_calls);
+        }
     }
 }
 
@@ -1160,6 +1270,7 @@ int llm_tz_client_init(void)
     struct llm_tz_policy_session_finish policy_finish;
     struct llm_tz_rknpu_measurement rknpu_measurement;
     uint64_t version = 0;
+    char runtime_mode[32] = { 0 };
     char *json = NULL;
 
     if (g_state == 1) {
@@ -1181,6 +1292,7 @@ int llm_tz_client_init(void)
         g_state = -1;
         return -1;
     }
+    (void)json_get_string(json, "mode", runtime_mode, sizeof(runtime_mode));
     free(json);
 
     policy_path = getenv("LLM_TZ_POLICY");
@@ -1197,6 +1309,12 @@ int llm_tz_client_init(void)
             return -1;
         }
         g_mode = LLM_TZ_MODE_LAYER;
+    } else if (version == LLM_TZ_FFN_META_VERSION && strcmp(runtime_mode, "group_orthogonal_mix") == 0) {
+        if (load_orthmix_runtime_meta_json(path) != 0) {
+            g_state = -1;
+            return -1;
+        }
+        g_mode = LLM_TZ_MODE_ACT_ORTHMIX;
     } else if (version == LLM_TZ_FFN_META_VERSION) {
         if (load_ffn_runtime_meta_json(path) != 0) {
             g_state = -1;
@@ -1231,6 +1349,7 @@ int llm_tz_client_init(void)
         g_state = -1;
         return -1;
     }
+    if (llm_tz_profile_enabled()) g_profile_teec_session_open_calls++;
 
     if (g_have_policy_binding) {
         memset(&auth_key, 0, sizeof(auth_key));
@@ -1462,6 +1581,39 @@ int llm_tz_client_init(void)
                 return -1;
             }
         }
+        for (uint32_t oi = 0; oi < g_act_orthmix_n_blocks; ++oi) {
+            const struct llm_tz_act_orthmix_meta *rt = &g_act_orthmix[oi];
+            struct llm_tz_act_orthmix_meta ta_orthmix_meta;
+            memset(&ta_orthmix_meta, 0, sizeof(ta_orthmix_meta));
+            memset(&op, 0, sizeof(op));
+            op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
+                                             TEEC_NONE, TEEC_NONE);
+            op.params[0].value.a = rt->block_index;
+            op.params[0].value.b = rt->location_id;
+            op.params[1].tmpref.buffer = &ta_orthmix_meta;
+            op.params[1].tmpref.size = sizeof(ta_orthmix_meta);
+            res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_GET_ACT_ORTHMIX_INFO, &op, &origin);
+            if (res != TEEC_SUCCESS || ta_orthmix_meta.generation == 0 ||
+                ta_orthmix_meta.block_index != rt->block_index ||
+                ta_orthmix_meta.location_id != rt->location_id ||
+                ta_orthmix_meta.mode != LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX ||
+                ta_orthmix_meta.channels != 2048 || ta_orthmix_meta.group_size != 32 ||
+                ta_orthmix_meta.n_groups != 64 ||
+                strcmp(ta_orthmix_meta.weight_tensor, rt->weight_tensor) != 0 ||
+                memcmp(ta_orthmix_meta.bundle_sha256, rt->bundle_sha256, LLM_TZ_SHA256_SIZE) != 0 ||
+                memcmp(ta_orthmix_meta.model_hash, g_policy_binding.public_model_sha256, LLM_TZ_SHA256_SIZE) != 0 ||
+                memcmp(ta_orthmix_meta.policy_binding, g_policy_id_binding, LLM_TZ_SHA256_SIZE) != 0 ||
+                memcmp(ta_orthmix_meta.runtime_meta_sha256, g_policy_binding.runtime_meta_sha256,
+                       LLM_TZ_SHA256_SIZE) != 0) {
+                fprintf(stderr, "LLM-TZ: TA group_orthogonal_mix meta mismatch for block %u (res=0x%x origin=0x%x)\n",
+                        rt->block_index, res, origin);
+                close_rknpu_fd();
+                TEEC_CloseSession(&g_sess);
+                TEEC_FinalizeContext(&g_ctx);
+                g_state = -1;
+                return -1;
+            }
+        }
         if ((g_mode & LLM_TZ_MODE_FFN) && g_ffn_n_blocks > 0) {
             if (preload_ffn_fm_shapes() != 0) {
                 close_rknpu_fd();
@@ -1471,6 +1623,13 @@ int llm_tz_client_init(void)
                 return -1;
             }
         }
+        if (prepare_orthmix_session_snapshot() != 0) {
+            close_rknpu_fd();
+            TEEC_CloseSession(&g_sess);
+            TEEC_FinalizeContext(&g_ctx);
+            g_state = -1;
+            return -1;
+        }
     }
 
     g_state = 1;
@@ -1479,17 +1638,24 @@ int llm_tz_client_init(void)
         fprintf(stderr, "LLM-TZ: enabled protected tensor %s rows=%u cols=%u\n",
                 g_meta.tensor_name, g_meta.rows, g_meta.cols);
     } else {
-        fprintf(stderr, "LLM-TZ: enabled protected-linear low-rank offload blocks=%u rank=%u\n",
-                g_ffn_n_blocks, g_ffn_n_blocks > 0 ? g_ffn_blocks[0].rank : 0);
+        if (g_mode & LLM_TZ_MODE_ACT_ORTHMIX) {
+            fprintf(stderr, "LLM-TZ: enabled group_orthogonal_mix activation restore blocks=0,13,27\n");
+        }
+        if (g_mode & LLM_TZ_MODE_FFN) {
+            fprintf(stderr, "LLM-TZ: enabled protected-linear low-rank offload blocks=%u rank=%u\n",
+                    g_ffn_n_blocks, g_ffn_n_blocks > 0 ? g_ffn_blocks[0].rank : 0);
+        }
         if (g_act_n_perms > 0) {
             fprintf(stderr, "LLM-TZ: enabled activation channel permutation restore blocks=%u\n", g_act_n_perms);
         }
         if (g_act_group_n_perms > 0) {
             fprintf(stderr, "LLM-TZ: enabled activation group permutation forward blocks=%u\n", g_act_group_n_perms);
         }
-        fprintf(stderr,
-                "LLM-TZ: protection active: TA secret restore gate, RKNPU measurement verified, FFN blocks=%u, activation group blocks=%u\n",
-                g_ffn_n_blocks, g_act_group_n_perms);
+        if (g_mode & (LLM_TZ_MODE_FFN | LLM_TZ_MODE_ACT_PERM | LLM_TZ_MODE_ACT_GROUP_PERM)) {
+            fprintf(stderr,
+                    "LLM-TZ: protection active: TA secret restore gate, RKNPU measurement verified, FFN blocks=%u, activation group blocks=%u\n",
+                    g_ffn_n_blocks, g_act_group_n_perms);
+        }
     }
     return 0;
 }
@@ -2679,6 +2845,32 @@ int llm_tz_client_act_group_perm_match(const char *tensor_name,
     return 0;
 }
 
+int llm_tz_client_act_orthmix_match(const char *tensor_name,
+                                    uint32_t *block_index, uint32_t *location_id,
+                                    uint32_t *channels, uint32_t *group_size)
+{
+    const char *prefix = "llm_tz_act_group_orthmix_attn_out-";
+    const char *name = tensor_name;
+    char *end = NULL;
+    unsigned long block;
+    if (g_state != 1 || !(g_mode & LLM_TZ_MODE_ACT_ORTHMIX) || !tensor_name ||
+        !block_index || !location_id || !channels || !group_size) return 0;
+    if (strncmp(name, "RKNPU#", 6) == 0) name += 6;
+    if (strncmp(name, prefix, strlen(prefix)) != 0) return 0;
+    block = strtoul(name + strlen(prefix), &end, 10);
+    if (!end || (*end != '\0' && *end != '#')) return 0;
+    for (uint32_t i = 0; i < g_act_orthmix_n_blocks; ++i) {
+        if (g_act_orthmix[i].block_index == block) {
+            *block_index = g_act_orthmix[i].block_index;
+            *location_id = g_act_orthmix[i].location_id;
+            *channels = g_act_orthmix[i].channels;
+            *group_size = g_act_orthmix[i].group_size;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int invoke_act_forward_groups(const float *input, float *output,
                                      uint32_t block_index, uint32_t location_id,
                                      uint32_t n_tokens, uint32_t channels)
@@ -2706,6 +2898,35 @@ static int invoke_act_forward_groups(const float *input, float *output,
     if (res != TEEC_SUCCESS) {
         fprintf(stderr, "LLM-TZ: activation forward groups block=%u location=%u failed: 0x%x origin=0x%x\n",
                 block_index, location_id, res, origin);
+        return -1;
+    }
+    return 0;
+}
+
+static int invoke_act_forward_orthmix(const float *input, float *output,
+                                      uint32_t block_index, uint32_t location_id,
+                                      uint32_t n_tokens, uint32_t channels)
+{
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+    size_t bytes = (size_t)n_tokens * channels * sizeof(float);
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_VALUE_INPUT,
+                                     TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT);
+    op.params[0].value.a = block_index;
+    op.params[0].value.b = location_id;
+    op.params[1].value.a = n_tokens;
+    op.params[1].value.b = channels;
+    op.params[2].tmpref.buffer = (void *)(uintptr_t)input;
+    op.params[2].tmpref.size = bytes;
+    op.params[3].tmpref.buffer = output;
+    op.params[3].tmpref.size = bytes;
+    res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_ACT_FORWARD_ORTHMIX, &op, &origin);
+    if (res != TEEC_SUCCESS) {
+        fprintf(stderr, "LLM-TZ: orthmix activation forward block=%u failed: 0x%x origin=0x%x\n",
+                block_index, res, origin);
         return -1;
     }
     return 0;
@@ -2769,6 +2990,30 @@ int llm_tz_client_act_forward_groups(const float *input,
         off += cur_m;
     }
 
+    free(tmp);
+    return 0;
+}
+
+int llm_tz_client_act_forward_orthmix(const float *input, float *output,
+                                      uint32_t block_index, uint32_t location_id,
+                                      uint32_t n_tokens, uint32_t channels,
+                                      uint32_t group_size)
+{
+    const struct llm_tz_act_orthmix_meta *meta = NULL;
+    float *tmp = NULL;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < g_act_orthmix_n_blocks; ++i)
+        if (g_act_orthmix[i].block_index == block_index && g_act_orthmix[i].location_id == location_id) meta = &g_act_orthmix[i];
+    if (!meta || !input || !output || !n_tokens || channels != meta->channels || group_size != meta->group_size) return -1;
+    if (input == output) { tmp = malloc((size_t)LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M * channels * sizeof(float)); if (!tmp) return -1; }
+    while (off < n_tokens) {
+        uint32_t cur = n_tokens - off < LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M ? n_tokens - off : LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M;
+        const float *in = input + (size_t)off * channels;
+        float *out = output + (size_t)off * channels;
+        if (invoke_act_forward_orthmix(in, tmp ? tmp : out, block_index, location_id, cur, channels) != 0) { free(tmp); return -1; }
+        if (tmp) memcpy(out, tmp, (size_t)cur * channels * sizeof(float));
+        off += cur;
+    }
     free(tmp);
     return 0;
 }

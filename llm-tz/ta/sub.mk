@@ -7,6 +7,7 @@ srcs-y += weight_loader.c
 srcs-y += ffn_store.c
 srcs-y += act_perm_store.c
 srcs-y += act_group_perm_store.c
+srcs-y += act_orthmix_store.c
 srcs-y += policy_store.c
 srcs-y += tnb_client.c
 srcs-y += tnb_core_client.c

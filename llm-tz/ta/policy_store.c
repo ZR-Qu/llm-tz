@@ -213,6 +213,21 @@ TEE_Result llm_tz_policy_store_verify(const struct llm_tz_policy_binding *bindin
     return TEE_SUCCESS;
 }
 
+TEE_Result llm_tz_policy_store_read(struct llm_tz_policy_binding *binding)
+{
+    TEE_ObjectHandle obj = TEE_HANDLE_NULL;
+    size_t read_bytes = 0;
+    TEE_Result res;
+    if (!binding) return TEE_ERROR_BAD_PARAMETERS;
+    res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE, LLM_TZ_POLICY_OBJECT,
+                                   strlen(LLM_TZ_POLICY_OBJECT), TEE_DATA_FLAG_ACCESS_READ, &obj);
+    if (res != TEE_SUCCESS) return res;
+    TEE_MemFill(binding, 0, sizeof(*binding));
+    res = TEE_ReadObjectData(obj, binding, sizeof(*binding), &read_bytes);
+    TEE_CloseObject(obj);
+    return res == TEE_SUCCESS && read_bytes == sizeof(*binding) ? validate_binding(binding) : LLM_TZ_ERR_BAD_FORMAT;
+}
+
 TEE_Result llm_tz_policy_store_is_sealed(void)
 {
     TEE_ObjectHandle obj = TEE_HANDLE_NULL;

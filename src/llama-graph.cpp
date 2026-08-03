@@ -75,6 +75,17 @@ static bool llm_tz_act_group_perm_enabled_for(llm_graph_type gtype, int il, int6
     return llm_tz_block_env_matches(block_env, il);
 }
 
+static bool llm_tz_act_orthmix_enabled_for(llm_graph_type gtype, int il, int64_t n_tokens) {
+    const char * blocks_env = getenv("LLM_TZ_ACT_ORTHMIX_BLOCKS");
+    if (gtype != LLM_GRAPH_TYPE_DECODER || n_tokens <= 0 || !blocks_env || !*blocks_env) {
+        return false;
+    }
+    if (il != 0 && il != 13 && il != 27) {
+        return false;
+    }
+    return llm_tz_block_env_matches(blocks_env, il);
+}
+
 // dedup helpers
 
 static ggml_tensor * build_attn_inp_kq_mask(
@@ -2080,7 +2091,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = v_cur;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
-    if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
+    if (llm_tz_act_orthmix_enabled_for(gtype, il, cur->ne[1])) {
+        cb(cur, "llm_tz_act_group_orthmix_attn_out", il);
+    } else if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_group_perm_attn_out", il);
     } else if (llm_tz_act_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_perm_attn_out", il);
@@ -2184,7 +2197,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
-    if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
+    if (llm_tz_act_orthmix_enabled_for(gtype, il, cur->ne[1])) {
+        cb(cur, "llm_tz_act_group_orthmix_attn_out", il);
+    } else if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_group_perm_attn_out", il);
     } else if (llm_tz_act_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_perm_attn_out", il);
@@ -2275,7 +2290,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
-    if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
+    if (llm_tz_act_orthmix_enabled_for(gtype, il, cur->ne[1])) {
+        cb(cur, "llm_tz_act_group_orthmix_attn_out", il);
+    } else if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_group_perm_attn_out", il);
     } else if (llm_tz_act_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_perm_attn_out", il);
@@ -2360,7 +2377,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
-    if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
+    if (llm_tz_act_orthmix_enabled_for(gtype, il, cur->ne[1])) {
+        cb(cur, "llm_tz_act_group_orthmix_attn_out", il);
+    } else if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_group_perm_attn_out", il);
     } else if (llm_tz_act_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_perm_attn_out", il);
@@ -2425,7 +2444,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = v_cur;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
-    if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
+    if (llm_tz_act_orthmix_enabled_for(gtype, il, cur->ne[1])) {
+        cb(cur, "llm_tz_act_group_orthmix_attn_out", il);
+    } else if (llm_tz_act_group_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_group_perm_attn_out", il);
     } else if (llm_tz_act_perm_enabled_for(gtype, il, cur->ne[1])) {
         cb(cur, "llm_tz_act_perm_attn_out", il);

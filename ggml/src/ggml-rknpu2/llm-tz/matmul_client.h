@@ -50,6 +50,18 @@ int llm_tz_client_act_forward_groups(const float *input,
                                      uint32_t n_tokens,
                                      uint32_t channels,
                                      uint32_t group_size);
+int llm_tz_client_act_orthmix_match(const char *tensor_name,
+                                    uint32_t *block_index,
+                                    uint32_t *location_id,
+                                    uint32_t *channels,
+                                    uint32_t *group_size);
+int llm_tz_client_act_forward_orthmix(const float *input,
+                                      float *output,
+                                      uint32_t block_index,
+                                      uint32_t location_id,
+                                      uint32_t n_tokens,
+                                      uint32_t channels,
+                                      uint32_t group_size);
 
 int llm_tz_client_tnb_import_f32(const float *input, uint32_t elements,
                                   llm_tz_tensor_handle *handle,

@@ -57,11 +57,19 @@
 #define LLM_TZ_CMD_TNB_GET_PROFILE                    48
 #define LLM_TZ_CMD_TNB_FFN                            49
 #define LLM_TZ_CMD_TNB_FFN_IO                         50
+#define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_BEGIN        51
+#define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_WRITE        52
+#define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_COMMIT       53
+#define LLM_TZ_CMD_GET_ACT_ORTHMIX_INFO               54
+#define LLM_TZ_CMD_ACT_FORWARD_ORTHMIX                55
+#define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META 56
+#define LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION        57
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
 #define LLM_TZ_ACT_PERM_META_VERSION 1
 #define LLM_TZ_ACT_GROUP_PERM_META_VERSION 1
+#define LLM_TZ_ACT_ORTHMIX_META_VERSION 2
 #define LLM_TZ_TENSOR_NAME_MAX 96
 #define LLM_TZ_POLICY_ID_MAX 128
 #define LLM_TZ_SHA256_SIZE 32
@@ -82,6 +90,31 @@
 #define LLM_TZ_ACT_PERM_LOCATION_ATTN_OUT_BEFORE_WO 1
 #define LLM_TZ_ACT_GROUP_PERM_MODE_RANDOM 1
 #define LLM_TZ_ACT_GROUP_PERM_LOCATION_ATTN_OUT_BEFORE_WO 1
+#define LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX 1
+#define LLM_TZ_ACT_ORTHMIX_LOCATION_ATTN_OUT_BEFORE_WO 1
+#define LLM_TZ_ACT_ORTHMIX_ROTATION_DTYPE_FP32 1
+#define LLM_TZ_ACT_ORTHMIX_MATRIX_LAYOUT_ROW_MAJOR 1
+#define LLM_TZ_ACT_ORTHMIX_RUNTIME_META_MAX_BYTES (64u * 1024u)
+
+struct llm_tz_act_orthmix_runtime_meta {
+    uint32_t version;
+    uint32_t generation;
+    uint32_t n_blocks;
+    uint32_t reserved;
+    uint8_t policy_model_hash[LLM_TZ_SHA256_SIZE];
+    uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
+    uint8_t policy_binding[LLM_TZ_SHA256_SIZE];
+    uint8_t bundle_sha256[3][LLM_TZ_SHA256_SIZE];
+    uint32_t block_index[3];
+};
+#ifdef __cplusplus
+static_assert(sizeof(struct llm_tz_act_orthmix_runtime_meta) == 220,
+              "llm_tz_act_orthmix_runtime_meta ABI changed");
+#else
+_Static_assert(sizeof(struct llm_tz_act_orthmix_runtime_meta) == 220,
+               "llm_tz_act_orthmix_runtime_meta ABI changed");
+#endif
+
 #define LLM_TZ_FFN_FACTOR_MODE_LOW_RANK 0
 #define LLM_TZ_FFN_FACTOR_MODE_FM       1
 #define LLM_TZ_FFN_FM_MAX_SHAPES        4
@@ -346,6 +379,38 @@ struct llm_tz_act_group_perm_meta {
     char weight_tensor[LLM_TZ_TENSOR_NAME_MAX];
     uint8_t data_sha256[LLM_TZ_SHA256_SIZE];
 };
+
+/* v2 group_orthogonal_mix meta. Bundle bytes are always decoded explicitly
+ * little-endian; this ABI struct is exchanged only between the local Host and
+ * TA and is guarded against accidental layout changes below. */
+struct llm_tz_act_orthmix_meta {
+    uint32_t version;
+    uint32_t block_index;
+    uint32_t location_id;
+    uint32_t mode;
+    uint32_t channels;
+    uint32_t group_size;
+    uint32_t n_groups;
+    uint32_t rotation_dtype;
+    uint32_t matrix_layout;
+    uint32_t provisioned;
+    uint64_t bundle_size_bytes;
+    char weight_tensor[LLM_TZ_TENSOR_NAME_MAX];
+    uint8_t bundle_sha256[LLM_TZ_SHA256_SIZE];
+    uint8_t model_hash[LLM_TZ_SHA256_SIZE];
+    uint8_t policy_binding[LLM_TZ_SHA256_SIZE];
+    uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
+    uint32_t generation;
+    uint32_t reserved;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct llm_tz_act_orthmix_meta) == 280,
+              "llm_tz_act_orthmix_meta ABI changed");
+#else
+_Static_assert(sizeof(struct llm_tz_act_orthmix_meta) == 280,
+               "llm_tz_act_orthmix_meta ABI changed");
+#endif
 
 struct llm_tz_policy_binding {
     uint32_t version;

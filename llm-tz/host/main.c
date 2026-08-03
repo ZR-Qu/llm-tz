@@ -144,6 +144,42 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
     return *p == '"' ? 0 : -1;
 }
 
+static int json_get_empty_array(const char *json, const char *key)
+{
+    const char *p = find_json_key(json, key);
+
+    if (!p) {
+        return -1;
+    }
+    p = strchr(p, ':');
+    if (!p) {
+        return -1;
+    }
+    p++;
+    while (isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (*p != '[') {
+        return -1;
+    }
+    p++;
+    while (isspace((unsigned char)*p)) {
+        p++;
+    }
+    return *p == ']' ? 0 : -1;
+}
+
+static int policy_declares_null_activation_group_permutation(const char *json)
+{
+    const char *section = find_json_key(json, "activation_group_permutation");
+    char scheme[32];
+
+    return section &&
+           json_get_string(section, "scheme", scheme, sizeof(scheme)) == 0 &&
+           strcmp(scheme, "null") == 0 &&
+           json_get_empty_array(section, "blocks") == 0;
+}
+
 static int json_get_u64_from(const char *json, const char *key, uint64_t *out)
 {
     return json_get_u64(json, key, out);
@@ -609,6 +645,85 @@ static int invoke_simple(TEEC_Session *sess, uint32_t cmd, TEEC_Operation *op)
         return -1;
     }
     return 0;
+}
+
+/* Sends the exact bytes whose SHA-256 is recorded in policy.json.  Host JSON
+ * parsing is deliberately not used as a trust input for command 42. */
+static int provision_act_orthmix_runtime_meta_raw(const char *runtime_meta_path)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    uint64_t size_u64;
+    char *bytes;
+    int rc = -1;
+
+    if (file_size_u64(runtime_meta_path, &size_u64) != 0 || size_u64 == 0 ||
+        size_u64 > LLM_TZ_ACT_ORTHMIX_RUNTIME_META_MAX_BYTES || size_u64 > SIZE_MAX) return -1;
+    bytes = read_text_file(runtime_meta_path);
+    if (!bytes) return -1;
+    if (open_session(&ctx, &sess) != 0) goto out;
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = bytes;
+    op.params[0].tmpref.size = (size_t)size_u64;
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META, &op) == 0) rc = 0;
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+out:
+    free(bytes);
+    return rc;
+}
+
+static int provision_act_orthmix_bundle(const struct llm_tz_act_orthmix_meta *meta,
+                                        const char *bin_path, size_t chunk_size)
+{
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    FILE *bin = NULL;
+    uint8_t *chunk = NULL;
+    uint32_t offset = 0;
+    int rc = -1;
+
+    if (!meta || !bin_path || chunk_size == 0 || meta->bundle_size_bytes > UINT32_MAX) return -1;
+    bin = fopen(bin_path, "rb");
+    if (!bin) { perror(bin_path); return -1; }
+    chunk = malloc(chunk_size);
+    if (!chunk || open_session(&ctx, &sess) != 0) goto out;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)meta;
+    op.params[0].tmpref.size = sizeof(*meta);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_BEGIN, &op) != 0) goto out_session;
+
+    while ((uint64_t)offset < meta->bundle_size_bytes) {
+        size_t want = chunk_size, got;
+        if ((uint64_t)offset + want > meta->bundle_size_bytes) want = (size_t)(meta->bundle_size_bytes - offset);
+        got = fread(chunk, 1, want, bin);
+        if (got != want) { fprintf(stderr, "short read from orthmix Bundle: %s\n", bin_path); goto out_session; }
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE);
+        op.params[0].value.a = offset;
+        op.params[1].tmpref.buffer = chunk;
+        op.params[1].tmpref.size = got;
+        if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_WRITE, &op) != 0) goto out_session;
+        offset += (uint32_t)got;
+    }
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_COMMIT, &op) != 0) goto out_session;
+    printf("provisioned group_orthogonal_mix block=%u (%llu bytes)\n",
+           meta->block_index, (unsigned long long)meta->bundle_size_bytes);
+    rc = 0;
+out_session:
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+out:
+    free(chunk);
+    fclose(bin);
+    return rc;
 }
 
 static int command_provision(const char *meta_path, const char *bin_path, size_t chunk_size)
@@ -1183,7 +1298,9 @@ static int command_provision_rknpu_measurement(const char *driver_version_code,
     return 0;
 }
 
-static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size);
+static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size,
+                                                   int allow_empty);
+static int command_provision_act_orthmix_bundle(const char *manifest_path, size_t chunk_size);
 
 static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_size)
 {
@@ -1264,6 +1381,8 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
     char act_group_manifest_path[512];
     struct llm_tz_policy_binding binding;
     struct llm_tz_runner_auth_key auth_key;
+    char mode[64];
+    const char *orthmix_section;
     char *json;
     int did_any = 0;
     int rc = -1;
@@ -1281,8 +1400,38 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
 
     if (verify_policy_file_hash(json, policy_dir, "model", "public_model_sha256") != 0 ||
         verify_policy_file_hash(json, policy_dir, "runtime_meta", "runtime_meta_sha256") != 0 ||
-        verify_policy_file_hash(json, policy_dir, "secret_manifest", "secret_manifest_sha256") != 0 ||
-        verify_policy_file_hash(json, policy_dir, "act_group_perm_manifest", "act_group_perm_manifest_sha256") != 0) {
+        verify_policy_file_hash(json, policy_dir, "secret_manifest", "secret_manifest_sha256") != 0) {
+        goto out;
+    }
+
+    orthmix_section = find_json_key(json, "activation_group_orthogonal_mix");
+    if (orthmix_section && json_get_string(orthmix_section, "scheme", mode, sizeof(mode)) == 0 &&
+        strcmp(mode, "group_orthogonal_mix") == 0) {
+        char runtime_ref[512];
+        char manifest_ref[512];
+        if (strstr(json, "\"protected_linear\": {\n    \"enabled\": true") ||
+            strstr(json, "\"activation_group_permutation\": {\n    \"enabled\": true") ||
+            json_get_string(json, "runtime_meta", runtime_ref, sizeof(runtime_ref)) != 0 ||
+            json_get_string(json, "secret_manifest", manifest_ref, sizeof(manifest_ref)) != 0 ||
+            path_resolve_ref(manifest_path, sizeof(manifest_path), policy_dir, manifest_ref) != 0 ||
+            !path_exists(manifest_path)) {
+            fprintf(stderr, "invalid v2 group_orthogonal_mix policy layout\n");
+            goto out;
+        }
+        if (parse_policy_binding_json(json, &binding) != 0 ||
+            read_runner_auth_key_file(&auth_key) != 0 ||
+            provision_policy_binding(&binding) != 0 ||
+            provision_runner_auth_key(&auth_key) != 0) goto out;
+        memset(&auth_key, 0, sizeof(auth_key));
+        if (path_resolve_ref(act_group_manifest_path, sizeof(act_group_manifest_path), policy_dir, runtime_ref) != 0 ||
+            provision_act_orthmix_runtime_meta_raw(act_group_manifest_path) != 0 ||
+            command_provision_act_orthmix_bundle(manifest_path, chunk_size) != 0) goto out;
+        printf("provisioned v2 group_orthogonal_mix policy binding: %s\n", binding.policy_id);
+        rc = 0;
+        goto out;
+    }
+
+    if (verify_policy_file_hash(json, policy_dir, "act_group_perm_manifest", "act_group_perm_manifest_sha256") != 0) {
         goto out;
     }
     if (parse_policy_binding_json(json, &binding) != 0 ||
@@ -1307,7 +1456,9 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
         did_any = 1;
     }
     if (path_exists(act_group_manifest_path)) {
-        if (command_provision_act_group_perm_bundle(secret_dir, chunk_size) != 0) {
+        if (command_provision_act_group_perm_bundle(
+                secret_dir, chunk_size,
+                policy_declares_null_activation_group_permutation(json)) != 0) {
             goto out;
         }
         did_any = 1;
@@ -1842,7 +1993,8 @@ out:
     return rc;
 }
 
-static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size)
+static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size,
+                                                   int allow_empty)
 {
     char manifest_path[512];
     char secret_path[512];
@@ -1889,11 +2041,81 @@ static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_
         cursor++;
     }
     if (n_blocks == 0) {
+        if (allow_empty) {
+            rc = 0;
+            goto out;
+        }
         fprintf(stderr, "no activation group permutation entries in manifest: %s\n", manifest_path);
         goto out;
     }
     rc = 0;
 
+out:
+    free(json);
+    return rc;
+}
+
+static int parse_orthmix_manifest_entry(const char *json,
+                                        uint32_t expected_block,
+                                        struct llm_tz_act_orthmix_meta *meta,
+                                        char *secret_file, size_t secret_file_size)
+{
+    uint64_t value;
+    char expected_tensor[LLM_TZ_TENSOR_NAME_MAX];
+
+    if (!json || !meta || !secret_file ||
+        json_get_u64(json, "block_index", &value) != 0 || value != expected_block ||
+        json_get_string(json, "secret", secret_file, secret_file_size) != 0 ||
+        json_get_u64(json, "bundle_bytes", &value) != 0 || value != 262544) return -1;
+    memset(meta, 0, sizeof(*meta));
+    meta->version = LLM_TZ_ACT_ORTHMIX_META_VERSION;
+    meta->block_index = expected_block;
+    meta->location_id = LLM_TZ_ACT_ORTHMIX_LOCATION_ATTN_OUT_BEFORE_WO;
+    meta->mode = LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX;
+    meta->channels = 2048;
+    meta->group_size = 32;
+    meta->n_groups = 64;
+    meta->rotation_dtype = LLM_TZ_ACT_ORTHMIX_ROTATION_DTYPE_FP32;
+    meta->matrix_layout = LLM_TZ_ACT_ORTHMIX_MATRIX_LAYOUT_ROW_MAJOR;
+    meta->bundle_size_bytes = value;
+    snprintf(expected_tensor, sizeof(expected_tensor), "blk.%u.attn_output.weight", expected_block);
+    snprintf(meta->weight_tensor, sizeof(meta->weight_tensor), "%s", expected_tensor);
+    return 0;
+}
+
+/* Host reads the manifest solely to select local paths and transfer bytes.
+ * The TA derives every Bundle hash and identity value from authenticated
+ * Runtime Meta; this function deliberately does not populate those fields. */
+static int command_provision_act_orthmix_bundle(const char *manifest_path, size_t chunk_size)
+{
+    static const uint32_t expected_blocks[3] = { 0, 13, 27 };
+    char manifest_dir[512], secret_path[512], secret_file[256];
+    const char *cursor;
+    char *json = NULL;
+    int rc = -1;
+
+    if (path_dirname(manifest_dir, sizeof(manifest_dir), manifest_path) != 0 ||
+        !(json = read_text_file(manifest_path))) return -1;
+    cursor = json;
+    for (uint32_t i = 0; i < 3; ++i) {
+        struct llm_tz_act_orthmix_meta meta;
+        const char *entry = find_json_key(cursor, "block_index");
+        uint64_t size;
+        if (!entry || parse_orthmix_manifest_entry(entry, expected_blocks[i], &meta,
+                                                   secret_file, sizeof(secret_file)) != 0 ||
+            path_resolve_ref(secret_path, sizeof(secret_path), manifest_dir, secret_file) != 0 ||
+            file_size_u64(secret_path, &size) != 0 || size != meta.bundle_size_bytes ||
+            provision_act_orthmix_bundle(&meta, secret_path, chunk_size) != 0) {
+            fprintf(stderr, "invalid or rejected group_orthogonal_mix Bundle for block %u\n", expected_blocks[i]);
+            goto out;
+        }
+        cursor = entry + 1;
+    }
+    if (find_json_key(cursor, "block_index") != NULL) {
+        fprintf(stderr, "group_orthogonal_mix manifest has extra or duplicate blocks\n");
+        goto out;
+    }
+    rc = 0;
 out:
     free(json);
     return rc;
@@ -3237,7 +3459,7 @@ int main(int argc, char **argv)
         if (argc == 4) {
             chunk_size = (size_t)strtoul(argv[3], NULL, 10);
         }
-        return command_provision_act_group_perm_bundle(argv[2], chunk_size) == 0 ? 0 : 1;
+        return command_provision_act_group_perm_bundle(argv[2], chunk_size, 0) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "act-group-perm-selftest") == 0) {
         uint32_t channels = 2048;

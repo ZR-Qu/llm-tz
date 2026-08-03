@@ -4,6 +4,7 @@
 #include <tee_internal_api_extensions.h>
 
 #include "act_group_perm_store.h"
+#include "act_orthmix_store.h"
 #include "act_perm_store.h"
 #include "ffn_store.h"
 #include "include/layer_ta.h"
@@ -24,6 +25,7 @@ struct llm_tz_ta_session_ctx {
     uint32_t challenge_pending;
     uint32_t auth_failed;
     struct llm_tz_policy_binding policy;
+    struct llm_tz_act_orthmix_session_state orthmix;
     uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
     uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
     uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
@@ -105,6 +107,7 @@ void TA_CloseSessionEntryPoint(void *sess_ctx)
         llm_tz_tnb_core_close(&ctx->tnb_core);
         llm_tz_tnb_close(&ctx->tnb);
         llm_tz_secure_tensor_reset(&ctx->tensors);
+        llm_tz_act_orthmix_session_clear(&ctx->orthmix);
         TEE_MemFill(ctx, 0, sizeof(*ctx));
         TEE_Free(ctx);
     }
@@ -144,6 +147,8 @@ static int cmd_requires_policy_session(uint32_t cmd_id)
     case LLM_TZ_CMD_TNB_GET_PROFILE:
     case LLM_TZ_CMD_TNB_FFN:
     case LLM_TZ_CMD_TNB_FFN_IO:
+    case LLM_TZ_CMD_ACT_FORWARD_ORTHMIX:
+    case LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION:
         return 1;
     default:
         return 0;
@@ -168,6 +173,10 @@ static int cmd_is_provisioning(uint32_t cmd_id)
     case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_BEGIN:
     case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_WRITE:
     case LLM_TZ_CMD_PROVISION_ACT_GROUP_PERM_COMMIT:
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_BEGIN:
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_WRITE:
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_COMMIT:
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META:
     case LLM_TZ_CMD_PROVISION_POLICY_BINDING:
     case LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY:
     case LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT:
@@ -1519,6 +1528,64 @@ static TEE_Result cmd_act_forward_groups(uint32_t param_types, TEE_Param params[
                                                 params[3].memref.size);
 }
 
+static TEE_Result cmd_provision_act_orthmix_begin(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[0].memref.size != sizeof(struct llm_tz_act_orthmix_meta)) return TEE_ERROR_BAD_PARAMETERS;
+    return llm_tz_act_orthmix_store_begin((const struct llm_tz_act_orthmix_meta *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_provision_act_orthmix_write(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT, TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) return TEE_ERROR_BAD_PARAMETERS;
+    return llm_tz_act_orthmix_store_write(params[0].value.a, params[1].memref.buffer, params[1].memref.size);
+}
+
+static TEE_Result cmd_get_act_orthmix_info(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_OUTPUT, TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || params[1].memref.size < sizeof(struct llm_tz_act_orthmix_meta)) return TEE_ERROR_BAD_PARAMETERS;
+    params[1].memref.size = sizeof(struct llm_tz_act_orthmix_meta);
+    return llm_tz_act_orthmix_store_read_meta(params[0].value.a, params[0].value.b,
+                                              (struct llm_tz_act_orthmix_meta *)params[1].memref.buffer);
+}
+
+static TEE_Result cmd_act_forward_orthmix(void *sess_ctx, uint32_t param_types, TEE_Param params[4])
+{
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT, TEE_PARAM_TYPE_VALUE_INPUT,
+                                             TEE_PARAM_TYPE_MEMREF_INPUT, TEE_PARAM_TYPE_MEMREF_OUTPUT);
+    if (param_types != expected || !ctx) return TEE_ERROR_BAD_PARAMETERS;
+    return llm_tz_act_orthmix_forward(params[0].value.a, params[0].value.b, params[1].value.a, params[1].value.b,
+                                      (const float *)params[2].memref.buffer, params[2].memref.size,
+                                      (float *)params[3].memref.buffer, params[3].memref.size, &ctx->policy,
+                                      &ctx->orthmix);
+}
+
+static TEE_Result cmd_prepare_act_orthmix_session(void *sess_ctx,
+                                                  uint32_t param_types)
+{
+    struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE,
+                                             TEE_PARAM_TYPE_NONE);
+    if (param_types != expected || !ctx) return TEE_ERROR_BAD_PARAMETERS;
+    return llm_tz_act_orthmix_session_prepare(&ctx->orthmix, &ctx->policy);
+}
+
+static TEE_Result cmd_provision_act_orthmix_runtime_meta(uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                             TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+    if (param_types != expected) return TEE_ERROR_BAD_PARAMETERS;
+    return llm_tz_act_orthmix_store_provision_runtime_meta(params[0].memref.buffer, params[0].memref.size);
+}
+
 static TEE_Result cmd_provision_policy_binding(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -1910,6 +1977,20 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         return cmd_get_act_group_perm_info(param_types, params);
     case LLM_TZ_CMD_ACT_FORWARD_GROUPS:
         return cmd_act_forward_groups(param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_BEGIN:
+        return cmd_provision_act_orthmix_begin(param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_WRITE:
+        return cmd_provision_act_orthmix_write(param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_COMMIT:
+        return llm_tz_act_orthmix_store_commit();
+    case LLM_TZ_CMD_GET_ACT_ORTHMIX_INFO:
+        return cmd_get_act_orthmix_info(param_types, params);
+    case LLM_TZ_CMD_ACT_FORWARD_ORTHMIX:
+        return cmd_act_forward_orthmix(sess_ctx, param_types, params);
+    case LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META:
+        return cmd_provision_act_orthmix_runtime_meta(param_types, params);
+    case LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION:
+        return cmd_prepare_act_orthmix_session(sess_ctx, param_types);
     case LLM_TZ_CMD_PROVISION_POLICY_BINDING:
         return cmd_provision_policy_binding(param_types, params);
     case LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY:
