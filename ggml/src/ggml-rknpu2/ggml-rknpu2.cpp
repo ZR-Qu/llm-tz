@@ -912,6 +912,37 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         uint32_t llm_tz_act_group_max_tokens = 0;
         uint32_t llm_tz_act_group_channels = 0;
         uint32_t llm_tz_act_group_size = 0;
+        uint32_t llm_tz_act_orthmix_block = 0;
+        uint32_t llm_tz_act_orthmix_location = 0;
+        uint32_t llm_tz_act_orthmix_channels = 0;
+        uint32_t llm_tz_act_orthmix_group_size = 0;
+        const int llm_tz_act_orthmix = llm_tz_status == 0 ?
+            llm_tz_client_act_orthmix_match(src1->name, &llm_tz_act_orthmix_block,
+                                             &llm_tz_act_orthmix_location,
+                                             &llm_tz_act_orthmix_channels,
+                                             &llm_tz_act_orthmix_group_size) : 0;
+        if (llm_tz_act_orthmix) {
+            char expected_weight_name[GGML_MAX_NAME];
+            const uint32_t n_tokens = (uint32_t)src1->ne[1];
+            snprintf(expected_weight_name, sizeof(expected_weight_name),
+                     "blk.%u.attn_output.weight", llm_tz_act_orthmix_block);
+            if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+                strcmp(src0->name, expected_weight_name) != 0 ||
+                src1->ne[0] != (int64_t)llm_tz_act_orthmix_channels || n_tokens == 0 ||
+                src1->nb[0] != (int64_t)sizeof(float) ||
+                src1->nb[1] != (int64_t)llm_tz_act_orthmix_channels * (int64_t)sizeof(float)) {
+                fprintf(stderr, "LLM-TZ: bad orthmix activation layout name=%s\n", src1->name);
+                return GGML_STATUS_FAILED;
+            }
+            std::vector<float> act_host((size_t)n_tokens * llm_tz_act_orthmix_channels);
+            ggml_backend_tensor_get(src1, act_host.data(), 0, act_host.size() * sizeof(float));
+            if (llm_tz_client_act_forward_orthmix(act_host.data(), act_host.data(),
+                                                  llm_tz_act_orthmix_block,
+                                                  llm_tz_act_orthmix_location, n_tokens,
+                                                  llm_tz_act_orthmix_channels,
+                                                  llm_tz_act_orthmix_group_size) != 0) return GGML_STATUS_FAILED;
+            ggml_backend_tensor_set(src1, act_host.data(), 0, act_host.size() * sizeof(float));
+        }
         const int llm_tz_act_group_perm = llm_tz_status == 0 ?
             llm_tz_client_act_group_perm_match(src1->name, &llm_tz_act_group_block,
                                                &llm_tz_act_group_location,
