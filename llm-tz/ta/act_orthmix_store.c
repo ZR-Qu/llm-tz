@@ -483,13 +483,21 @@ static int parse_hex_hash(const char *p, uint8_t out[32]) {
     return p[64] == '"' ? 0 : -1;
 }
 static const char *json_field_value_in(const char *start, const char *end, const char *key) {
-    const char *p = strstr(start, key);
-    if (!p || p >= end) return NULL;
-    p = strchr(p + strlen(key), ':');
-    if (!p || p >= end) return NULL;
-    p++;
-    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
-    return p < end ? p : NULL;
+    const char *p = start;
+    const char *value;
+    while ((p = strstr(p, key)) != NULL && p < end) {
+        value = p + strlen(key);
+        while (value < end && (*value == ' ' || *value == '\n' ||
+                               *value == '\r' || *value == '\t')) value++;
+        if (value < end && *value == ':') {
+            value++;
+            while (value < end && (*value == ' ' || *value == '\n' ||
+                                   *value == '\r' || *value == '\t')) value++;
+            return value < end ? value : NULL;
+        }
+        p += strlen(key);
+    }
+    return NULL;
 }
 
 static int json_u32_field_in(const char *start, const char *end, const char *key, uint32_t *value) {
@@ -534,16 +542,26 @@ static int json_hash_field_in(const char *start, const char *end, const char *ke
 TEE_Result llm_tz_act_orthmix_store_provision_runtime_meta(const void *data, size_t size)
 {
     const uint8_t *raw = data; char *json = NULL; struct llm_tz_policy_binding policy; struct llm_tz_act_orthmix_runtime_meta next, old;
-    uint8_t meta_hash[32]; const char *cursor; char id[] = "llm_tz_act_orthmix.runtime_meta"; TEE_ObjectHandle obj = TEE_HANDLE_NULL; size_t read = 0; TEE_Result res;
+    uint8_t meta_hash[32]; const char *cursor; char id[] = "llm_tz_act_orthmix.runtime_meta"; TEE_ObjectHandle obj = TEE_HANDLE_NULL; size_t read = 0; uint32_t version; int pure_orthmix; int hybrid; TEE_Result res;
     if (!data || size == 0 || size > LLM_TZ_ACT_ORTHMIX_RUNTIME_META_MAX_BYTES) return TEE_ERROR_BAD_PARAMETERS;
     res = llm_tz_policy_store_read(&policy); if (res != TEE_SUCCESS) return res;
     res = digest_sha256(raw, size, meta_hash); if (res != TEE_SUCCESS || TEE_MemCompare(meta_hash, policy.runtime_meta_sha256, 32) != 0) return LLM_TZ_ERR_BAD_FORMAT;
     json = TEE_Malloc(size + 1, 0); if (!json) return TEE_ERROR_OUT_OF_MEMORY; TEE_MemMove(json, raw, size); json[size] = '\0';
-    if (!strstr(json, "\"mode\": \"group_orthogonal_mix\"") ||
-        !strstr(json, "\"protected_linear_blocks\": []") ||
+    pure_orthmix = json_string_field_equals(json, json + size, "\"mode\"",
+                                             "group_orthogonal_mix") == 0;
+    hybrid = json_string_field_equals(json, json + size, "\"mode\"",
+                                      "ffn_and_group_orthogonal_mix") == 0;
+    if (json_u32_field_in(json, json + size, "\"version\"", &version) ||
+        (!pure_orthmix && !hybrid) ||
         !strstr(json, "\"activation_group_permutations\": []") ||
-        json_object_bool_equals(json, json + size, "\"protected_linear\"", "\"enabled\"", 0) ||
-        json_object_bool_equals(json, json + size, "\"factor_multiplexing\"", "\"enabled\"", 0)) {
+        (pure_orthmix &&
+         (version != 2 || !strstr(json, "\"protected_linear_blocks\": []") ||
+          json_object_bool_equals(json, json + size, "\"protected_linear\"", "\"enabled\"", 0) ||
+          json_object_bool_equals(json, json + size, "\"factor_multiplexing\"", "\"enabled\"", 0))) ||
+        (hybrid &&
+         (version != 3 ||
+          json_object_bool_equals(json, json + size, "\"protected_linear\"", "\"enabled\"", 1) ||
+          !strstr(json, "\"protected_linear_blocks\":")))) {
         TEE_Free(json); return LLM_TZ_ERR_BAD_FORMAT;
     }
     TEE_MemFill(&next, 0, sizeof(next)); next.version = 1; next.n_blocks = 3; TEE_MemMove(next.policy_model_hash, policy.public_model_sha256, 32); TEE_MemMove(next.runtime_meta_sha256, meta_hash, 32);
@@ -555,7 +573,8 @@ TEE_Result llm_tz_act_orthmix_store_provision_runtime_meta(const void *data, siz
         json_string_field_equals(json, json + size, "\"policy_id\"", policy.policy_id)) {
         TEE_Free(json); return LLM_TZ_ERR_BAD_FORMAT;
     }
-    cursor = json;
+    cursor = strstr(json, "\"activation_group_orthogonal_mixes\"");
+    if (!cursor) { TEE_Free(json); return LLM_TZ_ERR_BAD_FORMAT; }
     for (uint32_t i = 0; i < 3; ++i) {
         const char *b = strstr(cursor, "\"block_index\"");
         const char *end;

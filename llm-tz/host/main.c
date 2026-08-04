@@ -1379,6 +1379,7 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
     char secret_dir[512];
     char manifest_path[512];
     char act_group_manifest_path[512];
+    char orthmix_manifest_path[512];
     struct llm_tz_policy_binding binding;
     struct llm_tz_runner_auth_key auth_key;
     char mode[64];
@@ -1409,6 +1410,35 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
         strcmp(mode, "group_orthogonal_mix") == 0) {
         char runtime_ref[512];
         char manifest_ref[512];
+        char orthmix_manifest_ref[512];
+
+        if (strstr(json, "\"protected_linear\": {\n    \"enabled\": true") &&
+            strstr(json, "\"activation_group_permutation\": {\n    \"enabled\": false") &&
+            json_get_string(json, "runtime_meta", runtime_ref, sizeof(runtime_ref)) == 0 &&
+            json_get_string(json, "orthmix_manifest", orthmix_manifest_ref,
+                            sizeof(orthmix_manifest_ref)) == 0 &&
+            verify_policy_file_hash(json, policy_dir, "orthmix_manifest",
+                                    "orthmix_manifest_sha256") == 0 &&
+            path_resolve_ref(act_group_manifest_path, sizeof(act_group_manifest_path), policy_dir,
+                             runtime_ref) == 0 &&
+            path_resolve_ref(orthmix_manifest_path, sizeof(orthmix_manifest_path), policy_dir,
+                             orthmix_manifest_ref) == 0 &&
+            path_join(manifest_path, sizeof(manifest_path), secret_dir, "manifest.json") == 0 &&
+            path_exists(manifest_path) && path_exists(orthmix_manifest_path)) {
+            if (parse_policy_binding_json(json, &binding) != 0 ||
+                read_runner_auth_key_file(&auth_key) != 0 ||
+                provision_policy_binding(&binding) != 0 ||
+                provision_runner_auth_key(&auth_key) != 0) goto out;
+            memset(&auth_key, 0, sizeof(auth_key));
+            if (command_provision_ffn_bundle(secret_dir, chunk_size) != 0 ||
+                provision_act_orthmix_runtime_meta_raw(act_group_manifest_path) != 0 ||
+                command_provision_act_orthmix_bundle(orthmix_manifest_path, chunk_size) != 0) goto out;
+            printf("provisioned v3 ffn_and_group_orthogonal_mix policy binding: %s\n",
+                   binding.policy_id);
+            rc = 0;
+            goto out;
+        }
+
         if (strstr(json, "\"protected_linear\": {\n    \"enabled\": true") ||
             strstr(json, "\"activation_group_permutation\": {\n    \"enabled\": true") ||
             json_get_string(json, "runtime_meta", runtime_ref, sizeof(runtime_ref)) != 0 ||

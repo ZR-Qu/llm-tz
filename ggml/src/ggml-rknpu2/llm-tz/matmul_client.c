@@ -165,6 +165,7 @@ static uint64_t g_profile_teec_session_close_calls;
 #define LLM_TZ_MODE_ACT_PERM 4
 #define LLM_TZ_MODE_ACT_GROUP_PERM 8
 #define LLM_TZ_MODE_ACT_ORTHMIX 16
+#define LLM_TZ_HYBRID_META_VERSION 3
 #define LLM_TZ_FFN_DEFAULT_CHUNK_M 64
 #define LLM_TZ_FFN_MAX_CHUNK_M 64
 #define LLM_TZ_ACT_GROUP_DEFAULT_CHUNK_M 64
@@ -595,8 +596,20 @@ static char *read_text_file(const char *path)
 static const char *find_json_key(const char *json, const char *key)
 {
     char pattern[128];
+    const char *p = json;
+    const char *after;
     snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    return strstr(json, pattern);
+    while ((p = strstr(p, pattern)) != NULL) {
+        after = p + strlen(pattern);
+        while (isspace((unsigned char)*after)) {
+            after++;
+        }
+        if (*after == ':') {
+            return p;
+        }
+        p = after;
+    }
+    return NULL;
 }
 
 static int json_get_u64(const char *json, const char *key, uint64_t *out)
@@ -641,6 +654,27 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
     }
     out[n] = '\0';
     return *p == '"' ? 0 : -1;
+}
+
+static int json_get_bool(const char *json, const char *key, int *out)
+{
+    const char *p = find_json_key(json, key);
+    if (!p || !out || !(p = strchr(p, ':'))) {
+        return -1;
+    }
+    p++;
+    while (isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        *out = 1;
+        return 0;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        *out = 0;
+        return 0;
+    }
+    return -1;
 }
 
 static int hex_value(char c)
@@ -924,7 +958,8 @@ fail:
     return -1;
 }
 
-static int load_orthmix_runtime_meta_json(const char *path)
+static int load_orthmix_runtime_meta_json(const char *path, uint64_t expected_version,
+                                          const char *expected_mode, int hybrid)
 {
     static const uint32_t expected_blocks[3] = { 0, 13, 27 };
     char *json = read_text_file(path);
@@ -934,14 +969,15 @@ static int load_orthmix_runtime_meta_json(const char *path)
     char public_model_sha[LLM_TZ_SHA256_SIZE * 2 + 1];
     char policy_binding[LLM_TZ_SHA256_SIZE * 2 + 1];
     uint8_t parsed_hash[LLM_TZ_SHA256_SIZE];
+    const char *protected_linear;
+    const char *factor_multiplexing;
+    int protected_linear_enabled;
+    int factor_multiplexing_enabled;
 
-    if (!json || json_get_u64(json, "version", &value) != 0 || value != 2 ||
+    if (!json || json_get_u64(json, "version", &value) != 0 || value != expected_version ||
         json_get_string(json, "mode", mode, sizeof(mode)) != 0 ||
-        strcmp(mode, "group_orthogonal_mix") != 0 ||
-        !strstr(json, "\"protected_linear_blocks\": []") ||
+        strcmp(mode, expected_mode) != 0 ||
         !strstr(json, "\"activation_group_permutations\": []") ||
-        strstr(json, "\"protected_linear\": {\"enabled\": true") ||
-        strstr(json, "\"factor_multiplexing\": {\"enabled\": true") ||
         json_get_string(json, "public_model_sha256", public_model_sha, sizeof(public_model_sha)) != 0 ||
         json_get_string(json, "policy_binding", policy_binding, sizeof(policy_binding)) != 0 ||
         parse_sha256_hex(public_model_sha, parsed_hash) != 0 ||
@@ -949,6 +985,15 @@ static int load_orthmix_runtime_meta_json(const char *path)
         parse_sha256_hex(policy_binding, parsed_hash) != 0 ||
         memcmp(parsed_hash, g_policy_id_binding, sizeof(parsed_hash)) != 0 ||
         !find_json_key(json, "activation_group_orthogonal_mixes")) goto fail;
+    protected_linear = find_json_key(json, "protected_linear");
+    factor_multiplexing = find_json_key(json, "factor_multiplexing");
+    if (!protected_linear || !factor_multiplexing ||
+        json_get_bool(protected_linear, "enabled", &protected_linear_enabled) != 0 ||
+        json_get_bool(factor_multiplexing, "enabled", &factor_multiplexing_enabled) != 0 ||
+        (!hybrid && (!strstr(json, "\"protected_linear_blocks\": []") ||
+                     protected_linear_enabled || factor_multiplexing_enabled)) ||
+        (hybrid && (!protected_linear_enabled ||
+                    !find_json_key(json, "protected_linear_blocks")))) goto fail;
     memset(g_act_orthmix, 0, sizeof(g_act_orthmix));
     g_act_orthmix_n_blocks = 0;
     cursor = find_json_key(json, "activation_group_orthogonal_mixes");
@@ -991,7 +1036,7 @@ fail:
     free(json); return -1;
 }
 
-static int load_ffn_runtime_meta_json(const char *path)
+static int load_ffn_runtime_meta_json(const char *path, uint64_t expected_version)
 {
     char *json = read_text_file(path);
     uint64_t value;
@@ -1005,7 +1050,7 @@ static int load_ffn_runtime_meta_json(const char *path)
     if (json_get_u64(json, "version", &value) != 0) {
         goto fail;
     }
-    if ((uint32_t)value != LLM_TZ_FFN_META_VERSION) {
+    if (value != expected_version) {
         goto fail;
     }
     rank = json_get_u64(json, "rank", &value) == 0 ? (uint32_t)value : 0;
@@ -1022,6 +1067,10 @@ static int load_ffn_runtime_meta_json(const char *path)
     if (!stop || (find_json_key(json, "activation_group_permutations") &&
                   find_json_key(json, "activation_group_permutations") < stop)) {
         stop = find_json_key(json, "activation_group_permutations");
+    }
+    if (!stop || (find_json_key(json, "activation_group_orthogonal_mixes") &&
+                  find_json_key(json, "activation_group_orthogonal_mixes") < stop)) {
+        stop = find_json_key(json, "activation_group_orthogonal_mixes");
     }
     if (cursor) {
     while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
@@ -1081,13 +1130,19 @@ static int load_ffn_runtime_meta_json(const char *path)
     }
 
     cursor = find_json_key(json, "activation_permutations");
+    stop = find_json_key(json, "activation_group_permutations");
+    if (!stop || (find_json_key(json, "activation_group_orthogonal_mixes") &&
+                  find_json_key(json, "activation_group_orthogonal_mixes") < stop)) {
+        stop = find_json_key(json, "activation_group_orthogonal_mixes");
+    }
     if (cursor) {
         while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
             struct llm_tz_act_perm_meta *meta;
             char location[64];
             char mode[32];
 
-            if (g_act_n_perms >= LLM_TZ_MAX_ACT_PERM_BLOCKS ||
+            if ((stop && cursor > stop) ||
+                g_act_n_perms >= LLM_TZ_MAX_ACT_PERM_BLOCKS ||
                 json_get_u64(cursor, "block_index", &value) != 0) {
                 goto fail;
             }
@@ -1126,6 +1181,7 @@ static int load_ffn_runtime_meta_json(const char *path)
     }
 
     cursor = find_json_key(json, "activation_group_permutations");
+    stop = find_json_key(json, "activation_group_orthogonal_mixes");
     if (cursor) {
         while ((cursor = find_json_key(cursor, "block_index")) != NULL) {
             struct llm_tz_act_group_perm_meta *meta;
@@ -1136,6 +1192,9 @@ static int load_ffn_runtime_meta_json(const char *path)
             char weight_transform[64];
             char runtime_transform[64];
 
+            if (stop && cursor > stop) {
+                break;
+            }
             if (g_act_group_n_perms >= LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS ||
                 json_get_u64(cursor, "block_index", &value) != 0) {
                 goto fail;
@@ -1310,13 +1369,14 @@ int llm_tz_client_init(void)
         }
         g_mode = LLM_TZ_MODE_LAYER;
     } else if (version == LLM_TZ_FFN_META_VERSION && strcmp(runtime_mode, "group_orthogonal_mix") == 0) {
-        if (load_orthmix_runtime_meta_json(path) != 0) {
+        if (load_orthmix_runtime_meta_json(path, LLM_TZ_FFN_META_VERSION,
+                                           "group_orthogonal_mix", 0) != 0) {
             g_state = -1;
             return -1;
         }
         g_mode = LLM_TZ_MODE_ACT_ORTHMIX;
     } else if (version == LLM_TZ_FFN_META_VERSION) {
-        if (load_ffn_runtime_meta_json(path) != 0) {
+        if (load_ffn_runtime_meta_json(path, LLM_TZ_FFN_META_VERSION) != 0) {
             g_state = -1;
             return -1;
         }
@@ -1324,6 +1384,22 @@ int llm_tz_client_init(void)
         if (g_ffn_n_blocks > 0) {
             g_mode |= LLM_TZ_MODE_FFN;
         }
+        if (g_act_n_perms > 0) {
+            g_mode |= LLM_TZ_MODE_ACT_PERM;
+        }
+        if (g_act_group_n_perms > 0) {
+            g_mode |= LLM_TZ_MODE_ACT_GROUP_PERM;
+        }
+    } else if (version == LLM_TZ_HYBRID_META_VERSION &&
+               strcmp(runtime_mode, "ffn_and_group_orthogonal_mix") == 0) {
+        if (load_ffn_runtime_meta_json(path, LLM_TZ_HYBRID_META_VERSION) != 0 ||
+            load_orthmix_runtime_meta_json(path, LLM_TZ_HYBRID_META_VERSION,
+                                           "ffn_and_group_orthogonal_mix", 1) != 0 ||
+            g_ffn_n_blocks == 0) {
+            g_state = -1;
+            return -1;
+        }
+        g_mode = LLM_TZ_MODE_FFN | LLM_TZ_MODE_ACT_ORTHMIX;
         if (g_act_n_perms > 0) {
             g_mode |= LLM_TZ_MODE_ACT_PERM;
         }
