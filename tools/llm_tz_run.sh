@@ -285,6 +285,10 @@ if [[ -n "$PROMPT" ]]; then
   cmd+=(-p "$PROMPT")
 fi
 cmd+=("${EXTRA_ARGS[@]}")
+if [[ "$MODE" == "tee" && "${LLM_TZ_TNB_REAL:-}" == "1" ]]; then
+  cmd+=(--fit off --no-kv-offload)
+  echo "LLM-TZ: TNB mode uses CPU-backed KV cache and disables fit probing" >&2
+fi
 
 if [[ "$MODE" == "tee" ]]; then
   tee_env=(
@@ -298,6 +302,9 @@ if [[ "$MODE" == "tee" ]]; then
     LLM_TZ_BENCH_LABEL="${LLM_TZ_BENCH_LABEL:-}"
     LLM_TZ_FFN_CHUNK_M="${LLM_TZ_FFN_CHUNK_M:-}"
   )
+  if [[ -n "${LLM_TZ_TNB_REAL:-}" ]]; then
+    tee_env+=(LLM_TZ_TNB_REAL="$LLM_TZ_TNB_REAL")
+  fi
   if [[ -n "${LLM_TZ_PROFILE:-}" ]]; then
     tee_env+=(LLM_TZ_PROFILE="$LLM_TZ_PROFILE")
   fi
