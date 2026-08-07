@@ -1,7 +1,11 @@
 #ifndef LLM_TZ_MATMUL_CLIENT_H
 #define LLM_TZ_MATMUL_CLIENT_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+#include "../../../../llm-tz/ta/include/layer_common.h"
+#include "../../../../llm-tz/tnb/include/tnb_ta.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +50,33 @@ int llm_tz_client_act_forward_groups(const float *input,
                                      uint32_t n_tokens,
                                      uint32_t channels,
                                      uint32_t group_size);
+
+int llm_tz_client_tnb_import_f32(const float *input, uint32_t elements,
+                                  llm_tz_tensor_handle *handle,
+                                  uint32_t *generation);
+int llm_tz_client_tnb_matmul(llm_tz_tensor_handle input,
+                              uint32_t input_generation,
+                              const void *weight, size_t weight_size,
+                              uint32_t template_id, uint32_t flags,
+                              llm_tz_tensor_handle *output,
+                              uint32_t *output_generation);
+int llm_tz_client_tnb_abort(void);
+int llm_tz_client_tnb_recover_swiglu(
+    uint32_t block_index, uint32_t m, uint32_t k, uint32_t n,
+    llm_tz_tensor_handle x, uint32_t x_generation,
+    llm_tz_tensor_handle gate, uint32_t gate_generation,
+    llm_tz_tensor_handle up, uint32_t up_generation,
+    const struct llm_tz_tnb_scale_segment *gate_scales, uint32_t gate_scale_count,
+    const struct llm_tz_tnb_scale_segment *up_scales, uint32_t up_scale_count,
+    llm_tz_tensor_handle *hidden, uint32_t *hidden_generation);
+int llm_tz_client_tnb_recover_down(
+    uint32_t block_index, uint32_t m, uint32_t k, uint32_t n,
+    llm_tz_tensor_handle hidden, uint32_t hidden_generation,
+    llm_tz_tensor_handle down, uint32_t down_generation,
+    const struct llm_tz_tnb_scale_segment *down_scales, uint32_t down_scale_count,
+    int export_output, float *output, size_t output_size);
+int llm_tz_client_tnb_destroy(llm_tz_tensor_handle handle,
+                              uint32_t generation);
 
 #ifdef __cplusplus
 }
