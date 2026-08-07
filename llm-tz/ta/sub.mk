@@ -1,4 +1,5 @@
 global-incdirs-y += include
+global-incdirs-y += ../tnb/include
 
 srcs-y += layer_ta.c
 srcs-y += matmul.c
@@ -7,3 +8,5 @@ srcs-y += ffn_store.c
 srcs-y += act_perm_store.c
 srcs-y += act_group_perm_store.c
 srcs-y += policy_store.c
+srcs-y += tnb_client.c
+srcs-y += secure_tensor.c

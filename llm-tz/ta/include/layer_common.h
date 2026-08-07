@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "ta_uuid.h"
+#include "../../common/tnb_trace.h"
 
 #define LLM_TZ_CMD_PROVISION_BEGIN  0
 #define LLM_TZ_CMD_PROVISION_WRITE  1
@@ -41,6 +42,18 @@
 #define LLM_TZ_CMD_GET_FFN_PROFILE                  33
 #define LLM_TZ_CMD_SEAL_PROVISIONING                34
 #define LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES            35
+#define LLM_TZ_CMD_TNB_GET_CAPS                      36
+#define LLM_TZ_CMD_TNB_SELFTEST                      37
+#define LLM_TZ_CMD_TNB_TENSOR_CREATE                 38
+#define LLM_TZ_CMD_TNB_TENSOR_IMPORT                 39
+#define LLM_TZ_CMD_TNB_TENSOR_EXPORT                 40
+#define LLM_TZ_CMD_TNB_TENSOR_DESTROY                41
+#define LLM_TZ_CMD_TNB_TENSOR_GET_INFO               42
+#define LLM_TZ_CMD_TNB_MATMUL                        43
+#define LLM_TZ_CMD_TNB_RECOVER_SWIGLU                44
+#define LLM_TZ_CMD_TNB_RECOVER_DOWN                   45
+#define LLM_TZ_CMD_TNB_ABORT                          46
+#define LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR             47
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -78,6 +91,98 @@
 #define LLM_TZ_ERR_BAD_SHAPE        0xffff0002
 #define LLM_TZ_ERR_BAD_STATE        0xffff0003
 #define LLM_TZ_ERR_BAD_FORMAT       0xffff0004
+#define LLM_TZ_ERR_BAD_HANDLE       0xffff0005
+
+#define LLM_TZ_TENSOR_DESC_VERSION 1
+#define LLM_TZ_TENSOR_MAX_DIMS 4
+#define LLM_TZ_TENSOR_FLAG_READ   (1u << 0)
+#define LLM_TZ_TENSOR_FLAG_WRITE  (1u << 1)
+#define LLM_TZ_TENSOR_FLAG_EXPORT (1u << 2)
+#define LLM_TZ_TENSOR_FLAGS_MASK \
+    (LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_WRITE | \
+     LLM_TZ_TENSOR_FLAG_EXPORT)
+
+#define LLM_TZ_TENSOR_TYPE_U8  1
+#define LLM_TZ_TENSOR_TYPE_I8  2
+#define LLM_TZ_TENSOR_TYPE_I32 3
+#define LLM_TZ_TENSOR_TYPE_F32 4
+#define LLM_TZ_SECURE_TENSOR_MAX_BYTES (256u * 1024u)
+
+typedef uint32_t llm_tz_tensor_handle;
+
+struct llm_tz_tensor_desc {
+    uint32_t version;
+    uint32_t flags;
+    uint32_t type;
+    uint32_t dims;
+    uint32_t shape[LLM_TZ_TENSOR_MAX_DIMS];
+    uint64_t size_bytes;
+    uint32_t reserved[4];
+};
+
+struct llm_tz_tensor_info {
+    struct llm_tz_tensor_desc desc;
+    llm_tz_tensor_handle handle;
+    uint32_t generation;
+};
+
+struct llm_tz_tnb_matmul_request {
+    uint32_t version;
+    uint32_t template_id;
+    uint32_t flags;
+    llm_tz_tensor_handle input;
+    uint32_t input_generation;
+    uint32_t reserved[4];
+};
+
+#define LLM_TZ_TNB_FAILURE_VERSION 2
+#define LLM_TZ_TNB_FAILURE_CORE_COUNT 3
+
+struct llm_tz_tnb_failure {
+    uint32_t version;
+    uint32_t row;
+    uint32_t phase;
+    uint32_t result;
+    uint32_t state;
+    uint32_t stage;
+    uint32_t fault;
+    uint32_t npu_status;
+    uint32_t npu_raw_status;
+    uint32_t iommu_status[4];
+    uint32_t core_int_status[LLM_TZ_TNB_FAILURE_CORE_COUNT];
+    uint32_t core_int_raw_status[LLM_TZ_TNB_FAILURE_CORE_COUNT];
+    uint32_t core_task_status[LLM_TZ_TNB_FAILURE_CORE_COUNT];
+    uint32_t core_data_addr[LLM_TZ_TNB_FAILURE_CORE_COUNT];
+    struct tnb_trace last_success;
+    struct tnb_trace failure;
+};
+
+#define LLM_TZ_TNB_MAX_SCALE_SEGMENTS 8
+#define LLM_TZ_TNB_MAX_BATCH_ROWS 10
+struct llm_tz_tnb_scale_segment {
+    uint32_t n;
+    float scale;
+};
+
+struct llm_tz_tnb_recover_request {
+    uint32_t version;
+    uint32_t flags;
+    uint32_t block_index;
+    uint32_t m;
+    uint32_t k;
+    uint32_t n;
+    uint32_t first_scale_count;
+    uint32_t second_scale_count;
+    llm_tz_tensor_handle first;
+    uint32_t first_generation;
+    llm_tz_tensor_handle second;
+    uint32_t second_generation;
+    llm_tz_tensor_handle third;
+    uint32_t third_generation;
+    struct llm_tz_tnb_scale_segment first_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    struct llm_tz_tnb_scale_segment second_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    uint32_t reserved[4];
+};
 
 struct llm_tz_layer_meta {
     uint32_t version;
