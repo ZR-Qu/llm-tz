@@ -1,18 +1,62 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <tee_client_api.h>
 
 #include "../common/hmac_sha256.h"
+#include "../common/teec_dma_buf.h"
 #include "../ta/include/layer_common.h"
+#include "../tnb/include/tnb_ta.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#include "../tnb/ta/tnb_selftest_vector.h"
+#pragma GCC diagnostic pop
 
 #define DEFAULT_CHUNK_SIZE (64 * 1024)
 #define LLM_TZ_RUNNER_AUTH_KEY_PATH "/etc/llm-tz/credentials/runner_auth.key"
+#define DRM_COMMAND_BASE 0x40
+#define RKNPU_LLM_TZ_PREPARE_SESSION 0x06
+#define RKNPU_LLM_TZ_GET_MEASUREMENT 0x07
+#define RKNPU_LLM_TZ_ACTIVATE_SESSION 0x08
+#define RKNPU_LLM_TZ_CLOSE_SESSION 0x09
+#define TNB_VERIFY_DEBUG_MAGIC 0x56455238u
+
+struct rknpu_llm_tz_prepare_session {
+    uint32_t version;
+    uint32_t flags;
+    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
+    uint32_t reserved[8];
+};
+
+struct rknpu_llm_tz_session_control {
+    uint32_t version;
+    uint32_t flags;
+    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
+    uint32_t reserved[8];
+};
+
+#define DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_PREPARE_SESSION, \
+          struct rknpu_llm_tz_prepare_session)
+#define DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_GET_MEASUREMENT, \
+          struct llm_tz_rknpu_measurement)
+#define DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_ACTIVATE_SESSION, \
+          struct rknpu_llm_tz_session_control)
+#define DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION \
+    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_CLOSE_SESSION, \
+          struct rknpu_llm_tz_session_control)
 
 static char *read_text_file(const char *path)
 {
@@ -2055,6 +2099,1037 @@ out_free:
     return rc;
 }
 
+static int command_tnb_caps(void)
+{
+    struct tnb_ta_caps caps = { 0 };
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op = { 0 };
+    int rc = -1;
+
+    {
+        const TEEC_UUID tnb_uuid = TNB_TA_UUID;
+        TEEC_Context direct_ctx;
+        TEEC_Session direct_sess;
+        uint32_t origin = 0;
+        TEEC_Result res = TEEC_InitializeContext(NULL, &direct_ctx);
+
+        if (res != TEEC_SUCCESS) {
+            return -1;
+        }
+        res = TEEC_OpenSession(&direct_ctx, &direct_sess, &tnb_uuid,
+                               TEEC_LOGIN_PUBLIC, NULL, NULL, &origin);
+        if (res == TEEC_SUCCESS) {
+            TEEC_CloseSession(&direct_sess);
+            TEEC_FinalizeContext(&direct_ctx);
+            fprintf(stderr, "normal-world client opened TNB TA directly\n");
+            return -1;
+        }
+        TEEC_FinalizeContext(&direct_ctx);
+        if (res != TEEC_ERROR_ACCESS_DENIED) {
+            fprintf(stderr, "direct TNB open expected ACCESS_DENIED, got 0x%x origin=0x%x\n",
+                    res, origin);
+            return -1;
+        }
+        puts("direct normal-world access to TNB TA denied");
+    }
+
+    if (open_session(&ctx, &sess) != 0) {
+        return -1;
+    }
+
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &caps;
+    op.params[0].tmpref.size = sizeof(caps);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_GET_CAPS, &op) == 0) {
+        printf("TNB TA: abi=%u features=%#x core_abi=%u "
+               "core_build=%#x templates=%u tensors=%u\n",
+               caps.abi_version, caps.features, caps.core_abi_version,
+               caps.reserved[0], caps.max_templates, caps.max_tensors);
+        rc = caps.abi_version == TNB_TA_ABI_VERSION &&
+             (caps.features & (TNB_TA_CAP_CALLER_BOUND |
+                               TNB_TA_CAP_MULTI_CORE)) ==
+                 (TNB_TA_CAP_CALLER_BOUND | TNB_TA_CAP_MULTI_CORE) ? 0 : -1;
+    }
+
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    return rc;
+}
+
+static int command_tnb_dmabuf_selftest(void)
+{
+    const size_t size = 12582912;
+    struct llm_tz_teec_dma_buffer buffer = { .fd = -1 };
+    TEEC_Context ctx;
+    TEEC_Result res;
+    uint8_t *source = NULL;
+    int context_open = 0;
+    int rc = -1;
+
+    source = calloc(1, size);
+    if (!source)
+        return -1;
+    res = TEEC_InitializeContext(NULL, &ctx);
+    if (res != TEEC_SUCCESS) {
+        fprintf(stderr, "TNB DMA-BUF context initialization failed: 0x%x\n",
+                res);
+        goto out;
+    }
+    context_open = 1;
+    printf("TNB TEEC capabilities: registered-memory=%u memref-null=%u\n",
+           ctx.imp.reg_mem, ctx.imp.memref_null);
+    if (llm_tz_teec_dma_buffer_allocate(&ctx, size, TEEC_MEM_INPUT,
+                                        &buffer, &res) != 0) {
+        fprintf(stderr, "TNB shared weight registration failed: "
+                        "teec=0x%x errno=%d\n", res, errno);
+        goto out;
+    }
+    if (llm_tz_teec_dma_buffer_write(&buffer, source, size) != 0) {
+        perror("TNB DMA-BUF write");
+        goto out;
+    }
+    printf("TNB shared weight transport: PASS size=%zu registered=%zu "
+           "backend=%s\n", size, buffer.shared_memory.size,
+           buffer.fd >= 0 ? "dma-buf-fd" : "registered-pages");
+    rc = 0;
+out:
+    llm_tz_teec_dma_buffer_release(&buffer);
+    if (context_open)
+        TEEC_FinalizeContext(&ctx);
+    free(source);
+    return rc;
+}
+
+static int tnb_driver_prepare(struct llm_tz_rknpu_measurement *measurement,
+                              uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE])
+{
+    struct rknpu_llm_tz_prepare_session prepare;
+    int fd = open("/dev/dri/renderD130", O_RDWR | O_CLOEXEC);
+
+    if (fd < 0) {
+        perror("/dev/dri/renderD130");
+        return -1;
+    }
+    memset(&prepare, 0, sizeof(prepare));
+    prepare.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION, &prepare) != 0) {
+        perror("RKNPU PREPARE_SESSION");
+        close(fd);
+        return -1;
+    }
+    memset(measurement, 0, sizeof(*measurement));
+    measurement->version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT, measurement) != 0) {
+        perror("RKNPU GET_MEASUREMENT");
+        close(fd);
+        return -1;
+    }
+    if (memcmp(prepare.driver_session_id, measurement->driver_session_id,
+               sizeof(prepare.driver_session_id)) != 0) {
+        fprintf(stderr, "RKNPU measurement session id mismatch\n");
+        close(fd);
+        return -1;
+    }
+    memcpy(session_id, prepare.driver_session_id,
+           sizeof(prepare.driver_session_id));
+    return fd;
+}
+
+static int tnb_driver_control(int fd,
+                              const uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE],
+                              unsigned long request, const char *name)
+{
+    struct rknpu_llm_tz_session_control control;
+
+    memset(&control, 0, sizeof(control));
+    control.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    memcpy(control.driver_session_id, session_id,
+           sizeof(control.driver_session_id));
+    if (ioctl(fd, request, &control) != 0) {
+        fprintf(stderr, "RKNPU %s: %s\n", name, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int command_tnb_selftest(uint32_t flags, int tamper_weight,
+                                uint32_t iterations)
+{
+	struct llm_tz_rknpu_measurement measurement;
+	struct tnb_ta_selftest_request request = { .flags = flags };
+	struct tnb_ta_selftest value;
+    TEEC_SharedMemory weight = { 0 };
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+    int policy_open = 0;
+    int weight_allocated = 0;
+    int activated = 0;
+    int tnb_locked = 0;
+    int fd = -1;
+    int rc = -1;
+    uint32_t iteration;
+
+    printf("TNB mode: secure_pte=%u full_security=%u iommu=%u "
+           "pingpong=1 trace_steps=%u uncached_command=%u prepare_only=%u "
+           "nonsecure_weight=%u tamper_weight=%u iterations=%u\n",
+           !!(flags & TNB_TA_SELFTEST_FLAG_SECURE_PTE),
+           !!(flags & TNB_TA_SELFTEST_FLAG_FULL_SECURITY),
+           !(flags & TNB_TA_SELFTEST_FLAG_DIRECT_PHYS),
+           !!(flags & TNB_TA_SELFTEST_FLAG_TRACE_STEPS),
+           !!(flags & TNB_TA_SELFTEST_FLAG_UNCACHED_COMMAND),
+           !!(flags & TNB_TA_SELFTEST_FLAG_PREPARE_ONLY),
+           !!(flags & TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT),
+           tamper_weight, iterations);
+
+    if (open_session(&ctx, &sess) != 0) {
+        return -1;
+    }
+    if (open_policy_session_from_env(&sess) != 0) {
+        goto out_session;
+    }
+    policy_open = 1;
+    if (flags & TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT) {
+        weight.size = TNB_B_SIZE;
+        weight.flags = TEEC_MEM_INPUT;
+        res = TEEC_AllocateSharedMemory(&ctx, &weight);
+        if (res != TEEC_SUCCESS) {
+            fprintf(stderr, "TNB mixed selftest shared weight allocation: "
+                    "0x%x\n", res);
+            goto out_policy;
+        }
+        weight_allocated = 1;
+        memcpy(weight.buffer, tnb_b, TNB_B_SIZE);
+        if (tamper_weight)
+            ((uint8_t *)weight.buffer)[0] ^= 1;
+    }
+    fd = tnb_driver_prepare(&measurement, session_id);
+    if (fd < 0) {
+        goto out_policy;
+    }
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &measurement;
+    op.params[0].tmpref.size = sizeof(measurement);
+    if (invoke_simple(&sess, LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT, &op) != 0) {
+        goto out_driver;
+    }
+    memset(&measurement, 0, sizeof(measurement));
+    if (tnb_driver_control(fd, session_id,
+                           DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
+                           "ACTIVATE_SESSION") != 0) {
+        goto out_driver;
+    }
+    activated = 1;
+
+    for (iteration = 1; iteration <= iterations; ++iteration) {
+        memset(&value, 0, sizeof(value));
+	memset(&op, 0, sizeof(op));
+	op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+	                                 TEEC_MEMREF_TEMP_OUTPUT,
+	                                 (flags & TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT) ?
+	                                 TEEC_MEMREF_WHOLE : TEEC_NONE,
+	                                 TEEC_NONE);
+	op.params[0].tmpref.buffer = &request;
+	op.params[0].tmpref.size = sizeof(request);
+	op.params[1].tmpref.buffer = &value;
+	op.params[1].tmpref.size = sizeof(value);
+        if (flags & TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT)
+            op.params[2].memref.parent = &weight;
+        res = TEEC_InvokeCommand(&sess, LLM_TZ_CMD_TNB_SELFTEST, &op,
+                                 &origin);
+        printf("TNB selftest: iteration=%u/%u result=0x%x origin=0x%x "
+               "pass=%u state=%u stage=%u fault=%u npu=%#x raw=%#x "
+               "iommu=%#x,%#x,%#x,%#x task=%#x data=%#x amount=%#x "
+               "control=%#x\n",
+               iteration, iterations, res, origin, value.passed,
+               value.core_state, value.stage, value.fault,
+               value.npu_status, value.npu_raw_status,
+               value.iommu_status[0], value.iommu_status[1],
+               value.iommu_status[2], value.iommu_status[3],
+               value.reserved[0], value.reserved[1],
+               value.reserved[2], value.reserved[3]);
+        if (iterations == 1 || res != TEEC_SUCCESS || value.passed != 1) {
+            size_t i;
+
+            for (i = 0; i < TNB_TA_DEBUG_WORDS; ++i)
+                printf(" debug[%zu]=%#x", i, value.debug[i]);
+            putchar('\n');
+        }
+        if (value.debug[40] == TNB_VERIFY_DEBUG_MAGIC) {
+            printf("TNB verify snapshot: diff=%#x count=%u first=%u "
+                   "last=%u\n",
+                   value.debug[41], value.debug[42], value.debug[43],
+                   value.debug[44]);
+            printf(" first_actual=%#x first_expected=%#x "
+                   "second=%u second_actual=%#x second_expected=%#x\n",
+                   value.debug[45], value.debug[46], value.debug[47],
+                   value.debug[48], value.debug[49]);
+        }
+        if (value.mismatch_count) {
+            printf("TNB result mismatch: first=%u last=%u count=%u "
+                   "sample_offset=%u\n",
+                   value.mismatch_first, value.mismatch_last,
+                   value.mismatch_count, value.mismatch_sample_offset);
+            printf(" actual=%#010x,%#010x,%#010x,%#010x\n",
+                   value.mismatch_actual[0], value.mismatch_actual[1],
+                   value.mismatch_actual[2], value.mismatch_actual[3]);
+            printf(" expected=%#010x,%#010x,%#010x,%#010x\n",
+                   value.mismatch_expected[0], value.mismatch_expected[1],
+                   value.mismatch_expected[2], value.mismatch_expected[3]);
+        }
+        fflush(stdout);
+        if (res == TEEC_ERROR_SECURITY) {
+            fprintf(stderr,
+                    "TNB is LOCKED; retaining the RKNPU power reference. "
+                    "Reboot the board before another TNB run.\n");
+            fflush(stderr);
+            tnb_locked = 1;
+            goto out_driver;
+        }
+        if (res != TEEC_SUCCESS || value.passed != 1)
+            goto out_driver;
+    }
+    rc = 0;
+
+out_driver:
+    if (activated && !tnb_locked) {
+        (void)tnb_driver_control(fd, session_id,
+                                 DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION,
+                                 "CLOSE_SESSION");
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    memset(session_id, 0, sizeof(session_id));
+out_policy:
+    if (policy_open) {
+        (void)close_policy_session(&sess);
+    }
+out_session:
+    if (weight_allocated)
+        TEEC_ReleaseSharedMemory(&weight);
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    return rc;
+}
+
+static TEEC_Result tensor_export(TEEC_Session *sess,
+                                 llm_tz_tensor_handle handle,
+                                 uint32_t generation, void *buffer,
+                                 size_t *size)
+{
+    TEEC_Operation op;
+    uint32_t origin = 0;
+    TEEC_Result res;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
+                                     TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].value.a = handle;
+    op.params[0].value.b = generation;
+    op.params[1].tmpref.buffer = buffer;
+    op.params[1].tmpref.size = *size;
+    res = TEEC_InvokeCommand(sess, LLM_TZ_CMD_TNB_TENSOR_EXPORT,
+                             &op, &origin);
+    *size = op.params[1].tmpref.size;
+    return res;
+}
+
+static TEEC_Result tensor_destroy(TEEC_Session *sess,
+                                  llm_tz_tensor_handle handle,
+                                  uint32_t generation)
+{
+    TEEC_Operation op;
+    uint32_t origin = 0;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_NONE,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].value.a = handle;
+    op.params[0].value.b = generation;
+    return TEEC_InvokeCommand(sess, LLM_TZ_CMD_TNB_TENSOR_DESTROY,
+                              &op, &origin);
+}
+
+static int verify_measurement(TEEC_Session *sess,
+                              const struct llm_tz_rknpu_measurement *measurement)
+{
+    TEEC_Operation op;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = (void *)measurement;
+    op.params[0].tmpref.size = sizeof(*measurement);
+    return invoke_simple(sess, LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT, &op);
+}
+
+static int command_tnb_tensor_selftest(void)
+{
+    struct llm_tz_rknpu_measurement measurement;
+    struct llm_tz_tensor_desc desc;
+    struct llm_tz_tensor_info info;
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
+    uint8_t input[4096];
+    uint8_t output[4096];
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Session foreign_sess;
+    TEEC_Operation op;
+    llm_tz_tensor_handle handle = 0;
+    llm_tz_tensor_handle second_handle = 0;
+    uint32_t generation = 0;
+    uint32_t second_generation = 0;
+    TEEC_Result res;
+    size_t output_size;
+    int foreign_open = 0;
+    int foreign_policy_open = 0;
+    int policy_open = 0;
+    int activated = 0;
+    int fd = -1;
+    int rc = -1;
+
+    for (size_t i = 0; i < sizeof(input); ++i) {
+        input[i] = (uint8_t)(i * 17u + 3u);
+    }
+    memset(output, 0, sizeof(output));
+    memset(&desc, 0, sizeof(desc));
+    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
+    desc.flags = LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_EXPORT;
+    desc.type = LLM_TZ_TENSOR_TYPE_F32;
+    desc.dims = 2;
+    desc.shape[0] = 1024;
+    desc.shape[1] = 1;
+    desc.size_bytes = sizeof(input);
+
+    if (open_session(&ctx, &sess) != 0) {
+        return -1;
+    }
+    if (open_policy_session_from_env(&sess) != 0) {
+        goto out;
+    }
+    policy_open = 1;
+    fd = tnb_driver_prepare(&measurement, session_id);
+    if (fd < 0 || verify_measurement(&sess, &measurement) != 0) {
+        goto out;
+    }
+    if (tnb_driver_control(fd, session_id,
+                           DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
+                           "ACTIVATE_SESSION") != 0) {
+        goto out;
+    }
+    activated = 1;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_VALUE_OUTPUT, TEEC_NONE);
+    op.params[0].tmpref.buffer = &desc;
+    op.params[0].tmpref.size = sizeof(desc);
+    op.params[1].tmpref.buffer = input;
+    op.params[1].tmpref.size = sizeof(input);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_TENSOR_IMPORT, &op) != 0) {
+        goto out;
+    }
+    handle = op.params[2].value.a;
+    generation = op.params[2].value.b;
+    if (!handle || !generation) {
+        fprintf(stderr, "secure tensor import returned an invalid handle\n");
+        goto out;
+    }
+
+    memset(&info, 0, sizeof(info));
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
+                                     TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].value.a = handle;
+    op.params[0].value.b = generation;
+    op.params[1].tmpref.buffer = &info;
+    op.params[1].tmpref.size = sizeof(info);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_TENSOR_GET_INFO, &op) != 0 ||
+        info.handle != handle || info.generation != generation ||
+        memcmp(&info.desc, &desc, sizeof(desc)) != 0) {
+        fprintf(stderr, "secure tensor info mismatch\n");
+        goto out;
+    }
+
+    output_size = 1;
+    res = tensor_export(&sess, handle, generation, output, &output_size);
+    if (res != TEEC_ERROR_SHORT_BUFFER || output_size != sizeof(output)) {
+        fprintf(stderr, "short export expected 0x%x/size=%zu, got 0x%x/size=%zu\n",
+                TEEC_ERROR_SHORT_BUFFER, sizeof(output), res, output_size);
+        goto out;
+    }
+    output_size = sizeof(output);
+    res = tensor_export(&sess, handle, generation, output, &output_size);
+    if (res != TEEC_SUCCESS || output_size != sizeof(output) ||
+        memcmp(input, output, sizeof(input)) != 0) {
+        fprintf(stderr, "secure tensor import/export mismatch: 0x%x\n", res);
+        goto out;
+    }
+
+    desc.flags = LLM_TZ_TENSOR_FLAG_WRITE;
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_VALUE_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &desc;
+    op.params[0].tmpref.size = sizeof(desc);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_TENSOR_CREATE, &op) != 0) {
+        goto out;
+    }
+    second_handle = op.params[1].value.a;
+    second_generation = op.params[1].value.b;
+    output_size = sizeof(output);
+    res = tensor_export(&sess, second_handle, second_generation,
+                        output, &output_size);
+    if (res != TEEC_ERROR_ACCESS_DENIED) {
+        fprintf(stderr, "non-exportable tensor returned 0x%x\n", res);
+        goto out;
+    }
+    if (tensor_destroy(&sess, second_handle, second_generation) != TEEC_SUCCESS) {
+        goto out;
+    }
+    second_handle = 0;
+
+    {
+        TEEC_UUID uuid = TA_LLM_TZ_UUID;
+        uint32_t origin = 0;
+
+        res = TEEC_OpenSession(&ctx, &foreign_sess, &uuid,
+                               TEEC_LOGIN_PUBLIC, NULL, NULL, &origin);
+        if (res != TEEC_SUCCESS) {
+            fprintf(stderr, "foreign TEEC_OpenSession failed: 0x%x\n", res);
+            goto out;
+        }
+        foreign_open = 1;
+    }
+    if (open_policy_session_from_env(&foreign_sess) != 0 ||
+        verify_measurement(&foreign_sess, &measurement) != 0) {
+        goto out;
+    }
+    foreign_policy_open = 1;
+    output_size = sizeof(output);
+    res = tensor_export(&foreign_sess, handle, generation,
+                        output, &output_size);
+    if (res != LLM_TZ_ERR_BAD_HANDLE) {
+        fprintf(stderr, "cross-session export expected 0x%x, got 0x%x\n",
+                LLM_TZ_ERR_BAD_HANDLE, res);
+        goto out;
+    }
+    (void)close_policy_session(&foreign_sess);
+    foreign_policy_open = 0;
+    TEEC_CloseSession(&foreign_sess);
+    foreign_open = 0;
+
+    if (tensor_destroy(&sess, handle, generation) != TEEC_SUCCESS) {
+        goto out;
+    }
+    output_size = sizeof(output);
+    if (tensor_export(&sess, handle, generation, output, &output_size) !=
+        LLM_TZ_ERR_BAD_HANDLE ||
+        tensor_destroy(&sess, handle, generation) != LLM_TZ_ERR_BAD_HANDLE) {
+        fprintf(stderr, "stale handle or double destroy was accepted\n");
+        goto out;
+    }
+
+    desc.flags = LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_EXPORT;
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_VALUE_OUTPUT, TEEC_NONE);
+    op.params[0].tmpref.buffer = &desc;
+    op.params[0].tmpref.size = sizeof(desc);
+    op.params[1].tmpref.buffer = input;
+    op.params[1].tmpref.size = sizeof(input);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_TENSOR_IMPORT, &op) != 0) {
+        goto out;
+    }
+    second_handle = op.params[2].value.a;
+    second_generation = op.params[2].value.b;
+    if (second_handle == handle) {
+        fprintf(stderr, "destroyed handle was reused\n");
+        goto out;
+    }
+    if (close_policy_session(&sess) != 0) {
+        goto out;
+    }
+    policy_open = 0;
+    if (open_policy_session_from_env(&sess) != 0 ||
+        verify_measurement(&sess, &measurement) != 0) {
+        goto out;
+    }
+    policy_open = 1;
+    output_size = sizeof(output);
+    if (tensor_export(&sess, second_handle, second_generation,
+                      output, &output_size) != LLM_TZ_ERR_BAD_HANDLE) {
+        fprintf(stderr, "policy-close did not invalidate secure tensors\n");
+        goto out;
+    }
+
+    printf("TNB secure tensor lifecycle: PASS handle=%#x generation=%u\n",
+           handle, generation);
+    rc = 0;
+
+out:
+    if (foreign_policy_open) {
+        (void)close_policy_session(&foreign_sess);
+    }
+    if (foreign_open) {
+        TEEC_CloseSession(&foreign_sess);
+    }
+    if (policy_open) {
+        (void)close_policy_session(&sess);
+    }
+    if (activated) {
+        (void)tnb_driver_control(fd, session_id,
+                                 DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION,
+                                 "CLOSE_SESSION");
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    TEEC_CloseSession(&sess);
+    TEEC_FinalizeContext(&ctx);
+    memset(&measurement, 0, sizeof(measurement));
+    memset(session_id, 0, sizeof(session_id));
+    memset(input, 0, sizeof(input));
+    memset(output, 0, sizeof(output));
+    return rc;
+}
+
+static int read_binary_exact(const char *path, void *buffer, size_t size)
+{
+    FILE *file = fopen(path, "rb");
+    int rc = -1;
+
+    if (!file) {
+        perror(path);
+        return -1;
+    }
+    if (fread(buffer, 1, size, file) == size && fgetc(file) == EOF) {
+        rc = 0;
+    } else {
+        fprintf(stderr, "unexpected size for %s\n", path);
+    }
+    fclose(file);
+    return rc;
+}
+
+static void print_tnb_trace(const char *label, const struct tnb_trace *trace)
+{
+    uint32_t core;
+
+    fprintf(stderr,
+            "TNB trace %s: valid=%u seq=%u template=%u flags=%#x "
+            "cores=%u complete=%#x\n",
+            label, trace->valid, trace->sequence, trace->template_id,
+            trace->prepare_flags, trace->core_count, trace->complete_mask);
+    if (!trace->valid)
+        return;
+    for (core = 0; core < TNB_TRACE_CORE_COUNT; ++core) {
+        const struct tnb_core_snapshot *snapshot = &trace->core[core];
+
+        fprintf(stderr,
+                "TNB trace %s core=%u int=%#x raw=%#x task=%#x "
+                "data=%#x amount=%#x control=%#x cna=%#x core_ptr=%#x\n",
+                label, core, snapshot->int_status,
+                snapshot->int_raw_status, snapshot->task_status,
+                snapshot->data_addr, snapshot->data_amount,
+                snapshot->task_control, snapshot->cna_pointer,
+                snapshot->core_pointer);
+    }
+}
+
+static int command_tnb_single_linear_stress(uint32_t iterations)
+{
+    const char *dir = getenv("LLM_TNB_CAPTURE_DIR");
+    char path[512];
+    uint8_t *input = NULL;
+    uint8_t *weight = NULL;
+    uint8_t *expected_output = NULL;
+    uint8_t *actual_output = NULL;
+    struct llm_tz_rknpu_measurement measurement;
+    struct llm_tz_teec_dma_buffer weight_dma = { .fd = -1 };
+    struct tnb_ta_failure failure;
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+    uint32_t iteration;
+    int policy_open = 0;
+    int session_open = 0;
+    int activated = 0;
+    int tnb_locked = 0;
+    int fd = -1;
+    int rc = -1;
+
+    if (!iterations)
+        return -1;
+    if (!dir || !dir[0])
+        dir = "/tmp/tnb-linear";
+    input = malloc(TNB_TA_DIAG_SINGLE_INPUT_SIZE);
+    weight = malloc(12582912);
+    expected_output = malloc(24576);
+    actual_output = malloc(TNB_TA_DIAG_SINGLE_OUTPUT_SIZE);
+    if (!input || !weight || !expected_output || !actual_output)
+        goto out_memory;
+    if (snprintf(path, sizeof(path), "%s/a.bin", dir) >= (int)sizeof(path) ||
+        read_binary_exact(path, input, TNB_TA_DIAG_SINGLE_INPUT_SIZE) != 0 ||
+        snprintf(path, sizeof(path), "%s/b.bin", dir) >= (int)sizeof(path) ||
+        read_binary_exact(path, weight, 12582912) != 0 ||
+        snprintf(path, sizeof(path), "%s/c.bin", dir) >= (int)sizeof(path) ||
+        read_binary_exact(path, expected_output, 24576) != 0)
+        goto out_memory;
+
+    if (open_session(&ctx, &sess) != 0)
+        goto out_session;
+    session_open = 1;
+    if (open_policy_session_from_env(&sess) != 0)
+        goto out_session;
+    policy_open = 1;
+    if (llm_tz_teec_dma_buffer_allocate(&ctx,
+                                        TNB_TA_DIAG_SINGLE_WEIGHT_SIZE,
+                                        TEEC_MEM_INPUT,
+                                        &weight_dma, &res) != 0) {
+        fprintf(stderr, "TNB single-linear weight allocation failed: "
+                        "teec=0x%x errno=%d\n", res, errno);
+        goto out_session;
+    }
+    if (llm_tz_teec_dma_buffer_write(&weight_dma, weight,
+                                     TNB_TA_DIAG_SINGLE_WEIGHT_SIZE) != 0) {
+        perror("TNB single-linear weight write");
+        goto out_session;
+    }
+    fd = tnb_driver_prepare(&measurement, session_id);
+    if (fd < 0 || verify_measurement(&sess, &measurement) != 0 ||
+        tnb_driver_control(fd, session_id,
+                           DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
+                           "ACTIVATE_SESSION") != 0)
+        goto out_session;
+    activated = 1;
+
+    for (iteration = 1; iteration <= iterations; ++iteration) {
+        memset(actual_output, 0, TNB_TA_DIAG_SINGLE_OUTPUT_SIZE);
+        memset(&failure, 0, sizeof(failure));
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                         TEEC_MEMREF_PARTIAL_INPUT,
+                                         TEEC_MEMREF_TEMP_OUTPUT,
+                                         TEEC_MEMREF_TEMP_OUTPUT);
+        op.params[0].tmpref.buffer = input;
+        op.params[0].tmpref.size = TNB_TA_DIAG_SINGLE_INPUT_SIZE;
+        op.params[1].memref.parent = &weight_dma.shared_memory;
+        op.params[1].memref.size = TNB_TA_DIAG_SINGLE_WEIGHT_SIZE;
+        op.params[2].tmpref.buffer = actual_output;
+        op.params[2].tmpref.size = TNB_TA_DIAG_SINGLE_OUTPUT_SIZE;
+        op.params[3].tmpref.buffer = &failure;
+        op.params[3].tmpref.size = sizeof(failure);
+        res = TEEC_InvokeCommand(&sess,
+                                 LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR,
+                                 &op, &origin);
+        if (res != TEEC_SUCCESS) {
+            fprintf(stderr,
+                    "TNB single-linear iteration=%u/%u failed: "
+                    "0x%x origin=0x%x\n",
+                    iteration, iterations, res, origin);
+            if (failure.version == TNB_TA_FAILURE_VERSION) {
+                fprintf(stderr,
+                        "TNB failure phase=%u state=%u stage=%u fault=%u "
+                        "npu=%#x raw=%#x core_int=%#x,%#x,%#x "
+                        "core_raw=%#x,%#x,%#x core_task=%#x,%#x,%#x "
+                        "core_data=%#x,%#x,%#x\n",
+                        failure.phase, failure.state, failure.stage,
+                        failure.fault, failure.npu_status,
+                        failure.npu_raw_status,
+                        failure.core_int_status[0],
+                        failure.core_int_status[1],
+                        failure.core_int_status[2],
+                        failure.core_int_raw_status[0],
+                        failure.core_int_raw_status[1],
+                        failure.core_int_raw_status[2],
+                        failure.core_task_status[0],
+                        failure.core_task_status[1],
+                        failure.core_task_status[2],
+                        failure.core_data_addr[0],
+                        failure.core_data_addr[1],
+                        failure.core_data_addr[2]);
+                print_tnb_trace("last-success", &failure.last_success);
+                print_tnb_trace("failure", &failure.failure);
+            }
+            if (res == TEEC_ERROR_SECURITY)
+                tnb_locked = 1;
+            goto out_session;
+        }
+        if (op.params[2].tmpref.size != TNB_TA_DIAG_SINGLE_OUTPUT_SIZE ||
+            memcmp(actual_output, expected_output,
+                   TNB_TA_DIAG_SINGLE_OUTPUT_SIZE) != 0) {
+            fprintf(stderr,
+                    "TNB single-linear result mismatch iteration=%u/%u\n",
+                    iteration, iterations);
+            goto out_session;
+        }
+        printf("TNB single-linear: PASS iteration=%u/%u\n",
+               iteration, iterations);
+        fflush(stdout);
+    }
+    rc = 0;
+
+out_session:
+    if (activated && !tnb_locked) {
+        (void)tnb_driver_control(fd, session_id,
+                                 DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION,
+                                 "CLOSE_SESSION");
+    }
+    if (fd >= 0)
+        close(fd);
+    if (policy_open)
+        (void)close_policy_session(&sess);
+    llm_tz_teec_dma_buffer_release(&weight_dma);
+    if (session_open) {
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+    }
+    memset(&measurement, 0, sizeof(measurement));
+    memset(session_id, 0, sizeof(session_id));
+out_memory:
+    free(input);
+    free(weight);
+    free(expected_output);
+    free(actual_output);
+    return rc;
+}
+
+static int command_tnb_linear_selftest(int reverse, uint32_t rows)
+{
+    const char *dir = getenv("LLM_TNB_CAPTURE_DIR");
+    char path[512];
+    uint32_t template_id = reverse ? TNB_TA_TEMPLATE_LINEAR_6144X2048 :
+                                     TNB_TA_TEMPLATE_LINEAR_2048X6144;
+    size_t input_row_size = reverse ? 6144 : 2048;
+    size_t output_row_size = reverse ? 8192 : 24576;
+    size_t input_size = input_row_size * rows;
+    size_t output_size = output_row_size * rows;
+    uint8_t *input = NULL;
+    uint8_t *weight = NULL;
+    uint8_t *expected_output = NULL;
+    uint8_t *actual_output = NULL;
+    struct llm_tz_tensor_desc desc;
+    struct llm_tz_tnb_matmul_request request;
+    struct llm_tz_tnb_failure failure;
+    struct llm_tz_rknpu_measurement measurement;
+    struct llm_tz_teec_dma_buffer weight_dma = { .fd = -1 };
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    TEEC_Result res;
+    llm_tz_tensor_handle input_handle = 0;
+    llm_tz_tensor_handle output_handle = 0;
+    uint32_t input_generation = 0;
+    uint32_t output_generation = 0;
+    uint32_t origin = 0;
+    int policy_open = 0;
+    int session_open = 0;
+    int activated = 0;
+    int fd = -1;
+    int rc = -1;
+
+    if (rows == 0 || rows > LLM_TZ_TNB_MAX_BATCH_ROWS) {
+        fprintf(stderr, "TNB linear rows must be between 1 and %u\n",
+                LLM_TZ_TNB_MAX_BATCH_ROWS);
+        return -1;
+    }
+    if (!dir || !dir[0]) {
+        dir = "/tmp/tnb-linear";
+    }
+    input = malloc(input_size);
+    weight = malloc(12582912);
+    expected_output = malloc(output_size);
+    actual_output = malloc(output_size);
+    if (!input || !weight || !expected_output || !actual_output) {
+        goto out_memory;
+    }
+    if (snprintf(path, sizeof(path), "%s/a.bin", dir) >= (int)sizeof(path) ||
+        read_binary_exact(path, input, input_row_size) != 0 ||
+        snprintf(path, sizeof(path), "%s/b.bin", dir) >= (int)sizeof(path) ||
+        read_binary_exact(path, weight, 12582912) != 0 ||
+        snprintf(path, sizeof(path), "%s/c.bin", dir) >= (int)sizeof(path) ||
+        read_binary_exact(path, expected_output, output_row_size) != 0) {
+        goto out_memory;
+    }
+    for (uint32_t row = 1; row < rows; ++row) {
+        memcpy(input + (size_t)row * input_row_size, input, input_row_size);
+        memcpy(expected_output + (size_t)row * output_row_size,
+               expected_output, output_row_size);
+    }
+    memset(&desc, 0, sizeof(desc));
+    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
+    desc.flags = LLM_TZ_TENSOR_FLAG_READ;
+    desc.type = LLM_TZ_TENSOR_TYPE_I8;
+    desc.dims = 2;
+    desc.shape[0] = (uint32_t)input_row_size;
+    desc.shape[1] = rows;
+    desc.size_bytes = input_size;
+    memset(&request, 0, sizeof(request));
+    request.version = 1;
+    request.template_id = template_id;
+    request.flags = TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT;
+
+    if (open_session(&ctx, &sess) != 0) {
+        goto out_session;
+    }
+    session_open = 1;
+    if (open_policy_session_from_env(&sess) != 0) {
+        goto out_session;
+    }
+    policy_open = 1;
+    if (llm_tz_teec_dma_buffer_allocate(&ctx, 12582912, TEEC_MEM_INPUT,
+                                        &weight_dma, &res) != 0) {
+        fprintf(stderr, "TNB linear shared weight registration failed: "
+                        "teec=0x%x errno=%d\n", res, errno);
+        goto out_session;
+    }
+    if (llm_tz_teec_dma_buffer_write(&weight_dma, weight, 12582912) != 0) {
+        perror("TNB linear shared weight write");
+        goto out_session;
+    }
+    fd = tnb_driver_prepare(&measurement, session_id);
+    if (fd < 0 || verify_measurement(&sess, &measurement) != 0 ||
+        tnb_driver_control(fd, session_id,
+                           DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
+                           "ACTIVATE_SESSION") != 0) {
+        goto out_session;
+    }
+    activated = 1;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_VALUE_OUTPUT, TEEC_NONE);
+    op.params[0].tmpref.buffer = &desc;
+    op.params[0].tmpref.size = sizeof(desc);
+    op.params[1].tmpref.buffer = input;
+    op.params[1].tmpref.size = input_size;
+    if (TEEC_InvokeCommand(&sess, LLM_TZ_CMD_TNB_TENSOR_IMPORT,
+                           &op, &origin) != TEEC_SUCCESS) {
+        goto out_session;
+    }
+    input_handle = op.params[2].value.a;
+    input_generation = op.params[2].value.b;
+    request.input = input_handle;
+    request.input_generation = input_generation;
+
+    memset(&op, 0, sizeof(op));
+    memset(&failure, 0, sizeof(failure));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_PARTIAL_INPUT,
+                                     TEEC_VALUE_OUTPUT,
+                                     TEEC_MEMREF_TEMP_OUTPUT);
+    op.params[0].tmpref.buffer = &request;
+    op.params[0].tmpref.size = sizeof(request);
+    op.params[1].memref.parent = &weight_dma.shared_memory;
+    op.params[1].memref.size = 12582912;
+    op.params[3].tmpref.buffer = &failure;
+    op.params[3].tmpref.size = sizeof(failure);
+    res = TEEC_InvokeCommand(&sess, LLM_TZ_CMD_TNB_MATMUL,
+                             &op, &origin);
+    if (res != TEEC_SUCCESS) {
+            fprintf(stderr, "TNB linear %s EXEC failed: 0x%x origin=0x%x\n",
+                reverse ? "6144x2048" : "2048x6144", res, origin);
+        if (failure.version == LLM_TZ_TNB_FAILURE_VERSION) {
+            fprintf(stderr, "TNB failure phase=%u row=%u state=%u stage=%u "
+                    "fault=%u core_int=%#x,%#x,%#x core_task=%#x,%#x,%#x\n",
+                    failure.phase, failure.row, failure.state, failure.stage,
+                    failure.fault, failure.core_int_status[0],
+                    failure.core_int_status[1], failure.core_int_status[2],
+                    failure.core_task_status[0], failure.core_task_status[1],
+                    failure.core_task_status[2]);
+            print_tnb_trace("last-success", &failure.last_success);
+            print_tnb_trace("failure", &failure.failure);
+        }
+        goto out_session;
+    }
+    output_handle = op.params[2].value.a;
+    output_generation = op.params[2].value.b;
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
+                                     TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE);
+    op.params[0].value.a = output_handle;
+    op.params[0].value.b = output_generation;
+    op.params[1].tmpref.buffer = actual_output;
+    op.params[1].tmpref.size = output_size;
+    res = TEEC_InvokeCommand(&sess, LLM_TZ_CMD_TNB_TENSOR_EXPORT,
+                             &op, &origin);
+    if (res != TEEC_SUCCESS || op.params[1].tmpref.size != output_size ||
+        memcmp(actual_output, expected_output, output_size) != 0) {
+        fprintf(stderr, "TNB linear %s result mismatch: 0x%x origin=0x%x\n",
+                reverse ? "6144x2048" : "2048x6144", res, origin);
+        goto out_session;
+    }
+    printf("TNB linear %s template: PASS rows=%u input=%zu weight=%u output=%zu\n",
+           reverse ? "6144x2048" : "2048x6144", rows, input_size,
+           12582912u, output_size);
+    rc = 0;
+
+out_session:
+    if (activated) {
+        (void)tnb_driver_control(fd, session_id,
+                                 DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION,
+                                 "CLOSE_SESSION");
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (input_handle) {
+        TEEC_Operation destroy = { 0 };
+        destroy.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_NONE,
+                                              TEEC_NONE, TEEC_NONE);
+        destroy.params[0].value.a = input_handle;
+        destroy.params[0].value.b = input_generation;
+        (void)TEEC_InvokeCommand(&sess, LLM_TZ_CMD_TNB_TENSOR_DESTROY,
+                                 &destroy, &origin);
+    }
+    if (output_handle) {
+        TEEC_Operation destroy = { 0 };
+        destroy.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_NONE,
+                                              TEEC_NONE, TEEC_NONE);
+        destroy.params[0].value.a = output_handle;
+        destroy.params[0].value.b = output_generation;
+        (void)TEEC_InvokeCommand(&sess, LLM_TZ_CMD_TNB_TENSOR_DESTROY,
+                                 &destroy, &origin);
+    }
+    if (policy_open) {
+        (void)close_policy_session(&sess);
+    }
+    llm_tz_teec_dma_buffer_release(&weight_dma);
+    if (fd >= 0) {
+        memset(session_id, 0, sizeof(session_id));
+    }
+    if (session_open) {
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+    }
+out_memory:
+    free(input);
+    free(weight);
+    free(expected_output);
+    free(actual_output);
+    return rc;
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr, "usage:\n");
@@ -2072,6 +3147,19 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s info\n", argv0);
     fprintf(stderr, "  %s protected-linear-info [block_index]\n", argv0);
     fprintf(stderr, "  %s matmul-test protected_layer.meta.json\n", argv0);
+    fprintf(stderr, "  %s tnb-caps\n", argv0);
+    fprintf(stderr, "  %s tnb-dmabuf-selftest\n", argv0);
+    fprintf(stderr, "  %s tnb-tensor-selftest\n", argv0);
+    fprintf(stderr, "  %s tnb-linear-selftest [--shape=6144x2048] [--rows=1..%u]\n",
+            argv0, LLM_TZ_TNB_MAX_BATCH_ROWS);
+    fprintf(stderr, "  %s tnb-single-linear-stress [--iterations=N]\n",
+            argv0);
+    fprintf(stderr, "  %s tnb-selftest [--secure-pte=0|1] "
+                    "[--full-security=0|1] [--iommu=0|1] "
+                    "[--trace-steps=0|1] [--uncached-command=0|1] "
+                    "[--prepare-only=0|1] [--nonsecure-weight=0|1] "
+                    "[--tamper-weight=0|1] [--iterations=N]\n",
+                    argv0);
 }
 
 int main(int argc, char **argv)
@@ -2213,6 +3301,144 @@ int main(int argc, char **argv)
             return 1;
         }
         return command_matmul_test(argv[2]) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-caps") == 0) {
+        if (argc != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_tnb_caps() == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-dmabuf-selftest") == 0) {
+        if (argc != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_tnb_dmabuf_selftest() == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-tensor-selftest") == 0) {
+        if (argc != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_tnb_tensor_selftest() == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-linear-selftest") == 0) {
+        int reverse = 0;
+        uint32_t rows = 1;
+        int i;
+
+        for (i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--shape=6144x2048") == 0) {
+                reverse = 1;
+            } else if (strncmp(argv[i], "--rows=", 7) == 0) {
+                char *end = NULL;
+                unsigned long value;
+
+                errno = 0;
+                value = strtoul(argv[i] + 7, &end, 10);
+                if (errno || !end || *end || value == 0 ||
+                    value > LLM_TZ_TNB_MAX_BATCH_ROWS) {
+                    usage(argv[0]);
+                    return 1;
+                }
+                rows = (uint32_t)value;
+            } else {
+                usage(argv[0]);
+                return 1;
+            }
+        }
+        return command_tnb_linear_selftest(reverse, rows) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-single-linear-stress") == 0) {
+        uint32_t iterations = 200;
+        int i;
+
+        for (i = 2; i < argc; ++i) {
+            if (strncmp(argv[i], "--iterations=", 13) == 0) {
+                char *end = NULL;
+                unsigned long value;
+
+                errno = 0;
+                value = strtoul(argv[i] + 13, &end, 10);
+                if (errno || !end || *end || value == 0 ||
+                    value > UINT32_MAX) {
+                    usage(argv[0]);
+                    return 1;
+                }
+                iterations = (uint32_t)value;
+            } else {
+                usage(argv[0]);
+                return 1;
+            }
+        }
+        return command_tnb_single_linear_stress(iterations) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-selftest") == 0) {
+        uint32_t flags = TNB_TA_SELFTEST_FLAG_FULL_SECURITY |
+                         TNB_TA_SELFTEST_FLAG_UNCACHED_COMMAND;
+        uint32_t iterations = 1;
+        int tamper_weight = 0;
+        int i;
+
+        for (i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--secure-pte=0") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_SECURE_PTE;
+            else if (strcmp(argv[i], "--secure-pte=1") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_SECURE_PTE;
+            else if (strcmp(argv[i], "--full-security=0") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_FULL_SECURITY;
+            else if (strcmp(argv[i], "--full-security=1") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_FULL_SECURITY;
+            else if (strcmp(argv[i], "--iommu=0") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_DIRECT_PHYS;
+            else if (strcmp(argv[i], "--iommu=1") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_DIRECT_PHYS;
+            else if (strcmp(argv[i], "--trace-steps=0") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_TRACE_STEPS;
+            else if (strcmp(argv[i], "--trace-steps=1") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_TRACE_STEPS;
+            else if (strcmp(argv[i], "--uncached-command=0") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_UNCACHED_COMMAND;
+            else if (strcmp(argv[i], "--uncached-command=1") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_UNCACHED_COMMAND;
+            else if (strcmp(argv[i], "--prepare-only=0") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_PREPARE_ONLY;
+            else if (strcmp(argv[i], "--prepare-only=1") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_PREPARE_ONLY;
+            else if (strcmp(argv[i], "--nonsecure-weight=0") == 0)
+                flags &= ~TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT;
+            else if (strcmp(argv[i], "--nonsecure-weight=1") == 0)
+                flags |= TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT;
+            else if (strcmp(argv[i], "--tamper-weight=0") == 0)
+                tamper_weight = 0;
+            else if (strcmp(argv[i], "--tamper-weight=1") == 0)
+                tamper_weight = 1;
+            else if (strncmp(argv[i], "--iterations=", 13) == 0) {
+                char *end = NULL;
+                unsigned long value;
+
+                errno = 0;
+                value = strtoul(argv[i] + 13, &end, 10);
+                if (errno || !end || *end || value == 0 ||
+                    value > UINT32_MAX) {
+                    usage(argv[0]);
+                    return 1;
+                }
+                iterations = (uint32_t)value;
+            }
+            else {
+                usage(argv[0]);
+                return 1;
+            }
+        }
+        if (tamper_weight &&
+            !(flags & TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT)) {
+            usage(argv[0]);
+            return 1;
+        }
+        return command_tnb_selftest(flags, tamper_weight, iterations) == 0 ?
+               0 : 1;
     }
 
     usage(argv[0]);

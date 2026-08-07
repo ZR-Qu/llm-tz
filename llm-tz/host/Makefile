@@ -32,7 +32,9 @@ all: $(BINARY)
 $(BINARY): main.o hmac_sha256.o sha256.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-main.o: main.c ../ta/include/layer_common.h ../ta/include/ta_uuid.h
+main.o: main.c ../common/teec_dma_buf.h ../common/tnb_trace.h \
+	../ta/include/layer_common.h \
+	../ta/include/ta_uuid.h ../tnb/include/tnb_ta.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 hmac_sha256.o: ../common/hmac_sha256.c ../common/hmac_sha256.h
