@@ -1,0 +1,10 @@
+*.cmd
+*.d
+*.dmp
+*.elf
+*.map
+*.o
+*.stripped.elf
+*.ta
+dyn_list
+ta.lds
