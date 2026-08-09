@@ -766,9 +766,12 @@ private:
 
         slots.clear();
 
-        const bool can_spec = common_speculative_is_compat(ctx);
-        if (!can_spec) {
-            SRV_WRN("%s", "speculative decoding not supported by this context\n");
+        bool can_spec = false;
+        if (params_base.speculative.type != COMMON_SPECULATIVE_TYPE_NONE || params_base.speculative.has_dft()) {
+            can_spec = common_speculative_is_compat(ctx);
+            if (!can_spec) {
+                SRV_WRN("%s", "speculative decoding not supported by this context\n");
+            }
         }
 
         // initialize slots

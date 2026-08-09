@@ -54,6 +54,8 @@
 #define LLM_TZ_CMD_TNB_RECOVER_DOWN                   45
 #define LLM_TZ_CMD_TNB_ABORT                          46
 #define LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR             47
+#define LLM_TZ_CMD_TNB_GET_PROFILE                    48
+#define LLM_TZ_CMD_TNB_FFN                            49
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -130,9 +132,12 @@ struct llm_tz_tnb_matmul_request {
     uint32_t version;
     uint32_t template_id;
     uint32_t flags;
-    llm_tz_tensor_handle input;
-    uint32_t input_generation;
-    uint32_t reserved[4];
+	llm_tz_tensor_handle input;
+	uint32_t input_generation;
+	uint32_t profile;
+	uint32_t weight_slot;
+	uint32_t weight_cookie;
+	uint32_t reserved;
 };
 
 #define LLM_TZ_TNB_FAILURE_VERSION 2
@@ -162,6 +167,34 @@ struct llm_tz_tnb_failure {
 struct llm_tz_tnb_scale_segment {
     uint32_t n;
     float scale;
+};
+
+#define LLM_TZ_TNB_FFN_STAGE_GATE 1
+#define LLM_TZ_TNB_FFN_STAGE_UP 2
+#define LLM_TZ_TNB_FFN_STAGE_DOWN 3
+#define LLM_TZ_TNB_FFN_STAGE_FULL 4
+
+struct llm_tz_tnb_ffn_request {
+    uint32_t version;
+    uint32_t stage;
+    uint32_t profile;
+    uint32_t block_index;
+    uint32_t m;
+    llm_tz_tensor_handle input;
+    uint32_t input_generation;
+    llm_tz_tensor_handle intermediate;
+    uint32_t intermediate_generation;
+    uint32_t gate_scale_count;
+    uint32_t up_scale_count;
+    uint32_t down_scale_count;
+	llm_tz_tensor_handle output;
+	uint32_t output_generation;
+	uint32_t weight_slot;
+	uint32_t weight_cookie;
+	struct llm_tz_tnb_scale_segment gate_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    struct llm_tz_tnb_scale_segment up_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    struct llm_tz_tnb_scale_segment down_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+	uint32_t reserved[2];
 };
 
 struct llm_tz_tnb_recover_request {
@@ -267,6 +300,11 @@ struct llm_tz_ffn_profile {
     uint64_t cmd_down_calls;
     uint64_t cmd_down_total_us;
     uint64_t cmd_down_read_meta_us;
+    uint64_t tnb_matmul_calls;
+    uint64_t tnb_matmul_total_us;
+    uint64_t tnb_matmul_quantize_us;
+    uint64_t tnb_matmul_child_calls;
+    uint64_t tnb_matmul_child_us;
 };
 
 struct llm_tz_act_perm_meta {
