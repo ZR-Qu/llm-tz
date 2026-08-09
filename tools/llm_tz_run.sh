@@ -184,6 +184,27 @@ else:
 PY
 }
 
+policy_orthmix_blocks() {
+  python3 - "$POLICY" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    policy = json.load(f)
+
+orthmix = policy.get("activation_group_orthogonal_mix")
+if not isinstance(orthmix, dict) or orthmix.get("enabled") is not True:
+    print("")
+    raise SystemExit(0)
+
+blocks = orthmix.get("blocks")
+if not isinstance(blocks, list) or any(not isinstance(block, int) for block in blocks):
+    raise SystemExit("invalid activation_group_orthogonal_mix.blocks")
+
+print(",".join(str(block) for block in blocks))
+PY
+}
+
 policy_abs_path() {
   python3 - "$POLICY" "$1" <<'PY'
 import json
@@ -205,6 +226,7 @@ PY
 PUBLIC_MODEL="$(policy_abs_path model)"
 RUNTIME_META="$(policy_abs_path runtime_meta)"
 ACT_GROUP_BLOCKS="$(policy_value activation_group_permutation.blocks)"
+ACT_ORTHMIX_BLOCKS="$(policy_orthmix_blocks)"
 
 validate_runtime_hashes
 
@@ -270,6 +292,7 @@ case "$MODE" in
     unset LLM_TZ_META
     unset LLM_TZ_ACT_GROUP_PERMUTE_BLOCK
     unset LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS
+    unset LLM_TZ_ACT_ORTHMIX_BLOCKS
     unset LLM_TZ_ACT_PERMUTE_BLOCK
     unset LLM_TZ_DISABLE_ACT_INVERSE
     ;;
@@ -298,6 +321,7 @@ if [[ "$MODE" == "tee" ]]; then
     LLM_TZ_POLICY="$POLICY"
     LLM_TZ_META="$RUNTIME_META"
     LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS="$ACT_GROUP_BLOCKS"
+    LLM_TZ_ACT_ORTHMIX_BLOCKS="$ACT_ORTHMIX_BLOCKS"
     LLM_TZ_BENCH="${LLM_TZ_BENCH:-}"
     LLM_TZ_BENCH_LABEL="${LLM_TZ_BENCH_LABEL:-}"
     LLM_TZ_FFN_CHUNK_M="${LLM_TZ_FFN_CHUNK_M:-}"
