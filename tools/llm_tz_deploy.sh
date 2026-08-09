@@ -151,7 +151,8 @@ def resolve(ref):
     return ref if os.path.isabs(ref) else os.path.abspath(os.path.join(base, ref))
 
 obj["policy_id"] = policy_id
-for key in ("model", "runtime_meta", "secret_dir", "secret_manifest", "act_group_perm_manifest"):
+for key in ("model", "runtime_meta", "secret_dir", "secret_manifest", "act_group_perm_manifest",
+            "orthmix_manifest"):
     if key in obj:
         obj[key] = resolve(obj[key])
 
@@ -254,6 +255,8 @@ for key in (
     "secret_manifest_sha256",
     "act_group_perm_manifest",
     "act_group_perm_manifest_sha256",
+    "orthmix_manifest",
+    "orthmix_manifest_sha256",
 ):
     obj.pop(key, None)
 with open(dst, "w", encoding="utf-8") as f:
