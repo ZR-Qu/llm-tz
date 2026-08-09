@@ -9,13 +9,16 @@
 	{ 0x96d83ee6, 0x5ca4, 0x427e, \
 	  { 0xb3, 0xea, 0x90, 0xa7, 0x85, 0xd2, 0xe8, 0xa3 } }
 
-#define TNB_TA_ABI_VERSION 18
+#define TNB_TA_ABI_VERSION 22
 
 #define TNB_TA_CMD_GET_CAPS 0
 #define TNB_TA_CMD_SELFTEST 1
 #define TNB_TA_CMD_MATMUL 2
 #define TNB_TA_CMD_ABORT 3
 #define TNB_TA_CMD_DIAG_SINGLE_LINEAR 4
+#define TNB_TA_CMD_GET_PROFILE 5
+#define TNB_TA_CMD_BEGIN_FFN_SLOT 6
+#define TNB_TA_CMD_MATMUL_SLOT 7
 
 #define TNB_TA_DIAG_SINGLE_INPUT_SIZE 2048u
 #define TNB_TA_DIAG_SINGLE_WEIGHT_SIZE 4194304u
@@ -56,6 +59,27 @@ struct tnb_ta_matmul_request {
 	uint32_t weight_cookie;
 	uint32_t reserved[4];
 };
+
+#define TNB_TA_FFN_WEIGHT_SLOT_COUNT 3
+#define TNB_TA_FFN_WEIGHT_SLOT_GATE 0
+#define TNB_TA_FFN_WEIGHT_SLOT_UP 1
+#define TNB_TA_FFN_WEIGHT_SLOT_DOWN 2
+
+struct tnb_ta_ffn_slot_request {
+	uint32_t version;
+	uint32_t weight_slot;
+	uint32_t weight_cookie;
+	uint32_t reserved[5];
+};
+
+struct tnb_ta_matmul_slot_request {
+	uint32_t version;
+	uint32_t template_id;
+	uint32_t flags;
+	uint32_t weight_slot;
+	uint32_t weight_cookie;
+	uint32_t reserved[3];
+};
 #define TNB_TA_DEBUG_WORDS 76
 
 struct tnb_ta_selftest_request {
@@ -80,6 +104,35 @@ struct tnb_ta_selftest_request {
 #define TNB_TA_CAP_FAILURE_DIAGNOSTICS (1u << 14)
 #define TNB_TA_CAP_WEIGHT_REOPEN (1u << 15)
 #define TNB_TA_CAP_DIAG_SINGLE_LINEAR (1u << 16)
+#define TNB_TA_CAP_PROFILE (1u << 17)
+#define TNB_TA_CAP_FFN_WEIGHT_SLOTS (1u << 18)
+
+#define TNB_TA_PROFILE_VERSION 1
+
+struct tnb_ta_profile {
+	uint32_t version;
+	uint32_t counter_frequency;
+	uint64_t prepare_calls;
+	uint64_t prepare_ticks;
+	uint64_t reprepare_calls;
+	uint64_t reprepare_ticks;
+	uint64_t activate_calls;
+	uint64_t activate_ticks;
+	uint64_t run_calls;
+	uint64_t run_ticks;
+	uint64_t poll_calls;
+	uint64_t poll_ticks;
+	uint64_t close_calls;
+	uint64_t close_ticks;
+	uint64_t weight_remap_calls;
+	uint64_t weight_remap_ticks;
+	uint64_t slot_prepare_calls;
+	uint64_t slot_prepare_ticks;
+	uint64_t slot_prepare_cold_calls;
+	uint64_t slot_prepare_cached_calls;
+	uint64_t slot_repatch_calls;
+	uint64_t slot_repatch_ticks;
+};
 
 #define TNB_TA_FAILURE_VERSION 2
 #define TNB_TA_FAILURE_CORE_COUNT 3

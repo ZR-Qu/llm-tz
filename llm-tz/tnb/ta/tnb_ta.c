@@ -40,7 +40,11 @@ _Static_assert(TNB_LINEAR_6144X704_WEIGHT_SIZE +
 struct tnb_session {
 	TEE_TASessionHandle core;
 	bool chain_active;
+	bool ffn_slots_active;
 	uint32_t weight_cookie;
+	uint32_t ffn_weight_slot;
+	uint32_t ffn_weight_slot_mask;
+	uint32_t ffn_weight_cookie[TNB_TA_FFN_WEIGHT_SLOT_COUNT];
 };
 
 static TEE_Result get_core_status(struct tnb_session *session,
@@ -67,9 +71,14 @@ static TEE_Result core_invoke(struct tnb_session *session, uint32_t command,
 			      uint32_t types, TEE_Param params[4])
 {
 	uint32_t origin = TEE_ORIGIN_TEE;
+	TEE_Result res = TEE_SUCCESS;
 
-	return TEE_InvokeTACommand(session->core, TEE_TIMEOUT_INFINITE,
-				   command, types, params, &origin);
+	res = TEE_InvokeTACommand(session->core, TEE_TIMEOUT_INFINITE,
+				  command, types, params, &origin);
+	if (res)
+		EMSG("PTA command=%" PRIu32 " failed: res=%#" PRIx32
+		     " origin=%#" PRIx32, command, res, origin);
+	return res;
 }
 
 static bool valid_core_caps(const struct pta_tnb_caps *caps)
@@ -81,7 +90,9 @@ static bool valid_core_caps(const struct pta_tnb_caps *caps)
 		PTA_TNB_CAP_REPREPARE |
 		PTA_TNB_CAP_MULTI_CORE |
 		PTA_TNB_CAP_STALLED_WEIGHT_REMAP |
-		PTA_TNB_CAP_FIXED_WEIGHT_PTES;
+		PTA_TNB_CAP_FIXED_WEIGHT_PTES |
+		PTA_TNB_CAP_PROFILE |
+		PTA_TNB_CAP_FFN_WEIGHT_SLOTS;
 
 	return caps && caps->abi_version == PTA_TNB_ABI_VERSION &&
 	       (caps->features & required) == required;
@@ -111,7 +122,9 @@ static TEE_Result get_caps(struct tnb_session *session, uint32_t types,
 				    TNB_TA_CAP_FIXED_WEIGHT_PTES |
 				    TNB_TA_CAP_FAILURE_DIAGNOSTICS |
 				    TNB_TA_CAP_WEIGHT_REOPEN |
-				    TNB_TA_CAP_DIAG_SINGLE_LINEAR,
+				    TNB_TA_CAP_DIAG_SINGLE_LINEAR |
+				    TNB_TA_CAP_PROFILE |
+				    TNB_TA_CAP_FFN_WEIGHT_SLOTS,
 	};
 	struct pta_tnb_caps core_caps = { 0 };
 	TEE_Result res;
@@ -148,6 +161,404 @@ static TEE_Result get_caps(struct tnb_session *session, uint32_t types,
 	return TEE_SUCCESS;
 }
 
+static TEE_Result get_profile(struct tnb_session *session, uint32_t types,
+			      TEE_Param params[4])
+{
+	const uint32_t expected =
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+				TEE_PARAM_TYPE_NONE);
+	struct pta_tnb_status status = { 0 };
+	struct tnb_ta_profile out = { 0 };
+	TEE_Result res = TEE_SUCCESS;
+
+	if (types != expected)
+		return TEE_ERROR_BAD_PARAMETERS;
+	if (params[0].memref.size < sizeof(out)) {
+		params[0].memref.size = sizeof(out);
+		return TEE_ERROR_SHORT_BUFFER;
+	}
+	res = get_core_status(session, &status);
+	if (res)
+		return res;
+	if (status.profile.version != PTA_TNB_PROFILE_VERSION ||
+	    !status.profile.counter_frequency)
+		return TEE_ERROR_SECURITY;
+
+	out.version = TNB_TA_PROFILE_VERSION;
+	out.counter_frequency = status.profile.counter_frequency;
+	out.prepare_calls = status.profile.prepare_calls;
+	out.prepare_ticks = status.profile.prepare_ticks;
+	out.reprepare_calls = status.profile.reprepare_calls;
+	out.reprepare_ticks = status.profile.reprepare_ticks;
+	out.activate_calls = status.profile.activate_calls;
+	out.activate_ticks = status.profile.activate_ticks;
+	out.run_calls = status.profile.run_calls;
+	out.run_ticks = status.profile.run_ticks;
+	out.poll_calls = status.profile.poll_calls;
+	out.poll_ticks = status.profile.poll_ticks;
+	out.close_calls = status.profile.close_calls;
+	out.close_ticks = status.profile.close_ticks;
+	out.weight_remap_calls = status.profile.weight_remap_calls;
+	out.weight_remap_ticks = status.profile.weight_remap_ticks;
+	out.slot_prepare_calls = status.profile.slot_prepare_calls;
+	out.slot_prepare_ticks = status.profile.slot_prepare_ticks;
+	out.slot_prepare_cold_calls = status.profile.slot_prepare_cold_calls;
+	out.slot_prepare_cached_calls = status.profile.slot_prepare_cached_calls;
+	out.slot_repatch_calls = status.profile.slot_repatch_calls;
+	out.slot_repatch_ticks = status.profile.slot_repatch_ticks;
+	TEE_MemMove(params[0].memref.buffer, &out, sizeof(out));
+	params[0].memref.size = sizeof(out);
+	return TEE_SUCCESS;
+}
+
+static TEE_Result begin_ffn_slot(struct tnb_session *session, uint32_t types,
+				 TEE_Param params[4])
+{
+	const uint32_t expected =
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_NONE,
+				TEE_PARAM_TYPE_NONE);
+	const struct tnb_ta_ffn_slot_request *request =
+		params[0].memref.buffer;
+	struct pta_tnb_ffn_slot core_request = {
+		.abi_version = PTA_TNB_ABI_VERSION,
+		.flags = PTA_TNB_PREPARE_FLAG_SECURE_PTE |
+			 PTA_TNB_PREPARE_FLAG_FULL_SECURITY |
+			 PTA_TNB_PREPARE_FLAG_UNCACHED_COMMAND |
+			 PTA_TNB_PREPARE_FLAG_NONSECURE_WEIGHT,
+		.weight_size = PTA_TNB_MAX_WEIGHT_SIZE,
+	};
+	TEE_Param core_params[4] = { 0 };
+	TEE_Result res = TEE_SUCCESS;
+	size_t n = 0;
+
+	if (types != expected || !request ||
+	    params[0].memref.size != sizeof(*request) ||
+	    request->version != 1 || session->chain_active ||
+	    session->ffn_slots_active ||
+	    request->weight_slot >= TNB_TA_FFN_WEIGHT_SLOT_COUNT ||
+	    !request->weight_cookie || !params[1].memref.buffer ||
+	    params[1].memref.size != PTA_TNB_MAX_WEIGHT_SIZE ||
+	    ((vaddr_t)params[1].memref.buffer & 4095) ||
+	    request->reserved[0] || request->reserved[1] ||
+	    request->reserved[2] || request->reserved[3] ||
+	    request->reserved[4] || session->ffn_weight_slot_mask !=
+		(1u << request->weight_slot) - 1) {
+		res = TEE_ERROR_BAD_PARAMETERS;
+		goto fail;
+	}
+	for (n = 0; n < request->weight_slot; ++n)
+		if (session->ffn_weight_cookie[n] == request->weight_cookie) {
+			res = TEE_ERROR_BAD_PARAMETERS;
+			goto fail;
+		}
+	core_request.weight_cookie = request->weight_cookie;
+	core_request.weight_slot = request->weight_slot;
+	core_params[0].memref.buffer = &core_request;
+	core_params[0].memref.size = sizeof(core_request);
+	core_params[1] = params[1];
+	res = core_invoke(session, PTA_TNB_CMD_PREPARE_FFN_SLOT,
+		expected, core_params);
+	if (res)
+		goto fail;
+	session->ffn_weight_cookie[request->weight_slot] =
+		request->weight_cookie;
+	session->ffn_weight_slot_mask |= 1u << request->weight_slot;
+	session->ffn_slots_active = session->ffn_weight_slot_mask ==
+		(1u << TNB_TA_FFN_WEIGHT_SLOT_COUNT) - 1;
+	session->ffn_weight_slot = TNB_TA_FFN_WEIGHT_SLOT_COUNT;
+	return TEE_SUCCESS;
+fail:
+	if (session->ffn_weight_slot_mask) {
+		TEE_MemFill(core_params, 0, sizeof(core_params));
+		(void)core_invoke(session, PTA_TNB_CMD_CLOSE,
+			TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+					TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+			core_params);
+	}
+	session->ffn_slots_active = false;
+	session->ffn_weight_slot_mask = 0;
+	session->ffn_weight_slot = TNB_TA_FFN_WEIGHT_SLOT_COUNT;
+	TEE_MemFill(session->ffn_weight_cookie, 0,
+		    sizeof(session->ffn_weight_cookie));
+	return res;
+}
+
+static TEE_Result build_slot_job(
+		uint32_t template_id,
+		uint64_t command_blobs[PTA_TNB_MAX_CORES *
+			TNB_LINEAR_2048X2048_COMMAND_BLOB_COUNT],
+		struct pta_tnb_prepare_multi *prepare,
+		uint32_t *input_size, uint32_t *output_size)
+{
+	size_t n = 0;
+
+	if (template_id == TNB_TA_TEMPLATE_LINEAR_2048X6144) {
+		*input_size = TNB_LINEAR_2048X2048_INPUT_SIZE;
+		*output_size = PTA_TNB_MAX_OUTPUT_SIZE;
+		for (n = 0; n < PTA_TNB_MAX_CORES; n++) {
+			TEE_MemMove(command_blobs +
+				n * TNB_LINEAR_2048X2048_COMMAND_BLOB_COUNT,
+				tnb_linear_2048x2048_command,
+				sizeof(tnb_linear_2048x2048_command));
+			prepare->segment[n] = (struct pta_tnb_segment) {
+				.command_count = TNB_LINEAR_2048X2048_COMMAND_COUNT,
+				.interrupt_mask =
+					TNB_LINEAR_2048X2048_INTERRUPT_MASK,
+				.weight_offset = n *
+					TNB_LINEAR_2048X2048_WEIGHT_SIZE,
+				.weight_size = TNB_LINEAR_2048X2048_WEIGHT_SIZE,
+				.output_offset = n *
+					TNB_LINEAR_2048X2048_OUTPUT_SIZE,
+				.output_size = TNB_LINEAR_2048X2048_OUTPUT_SIZE,
+				.input_patch = TNB_LINEAR_2048X2048_INPUT_COMMAND,
+				.weight_patch = TNB_LINEAR_2048X2048_WEIGHT_COMMAND,
+				.output_patch = TNB_LINEAR_2048X2048_OUTPUT_COMMAND,
+			};
+		}
+	} else if (template_id == TNB_TA_TEMPLATE_LINEAR_6144X2048) {
+		*input_size = TNB_LINEAR_6144X704_INPUT_SIZE;
+		*output_size = TNB_LINEAR_6144X704_OUTPUT_SIZE +
+			2 * TNB_LINEAR_6144X672_OUTPUT_SIZE;
+		TEE_MemMove(command_blobs, tnb_linear_6144x704_command,
+			    sizeof(tnb_linear_6144x704_command));
+		TEE_MemMove(command_blobs +
+			    TNB_LINEAR_6144X704_COMMAND_BLOB_COUNT,
+			    tnb_linear_6144x672_command,
+			    sizeof(tnb_linear_6144x672_command));
+		TEE_MemMove(command_blobs +
+			    TNB_LINEAR_6144X704_COMMAND_BLOB_COUNT +
+			    TNB_LINEAR_6144X672_COMMAND_BLOB_COUNT,
+			    tnb_linear_6144x672_command,
+			    sizeof(tnb_linear_6144x672_command));
+		prepare->segment[0] = (struct pta_tnb_segment) {
+			.command_count = TNB_LINEAR_6144X704_COMMAND_COUNT,
+			.interrupt_mask = TNB_LINEAR_6144X704_INTERRUPT_MASK,
+			.weight_size = TNB_LINEAR_6144X704_WEIGHT_SIZE,
+			.output_size = TNB_LINEAR_6144X704_OUTPUT_SIZE,
+			.input_patch = TNB_LINEAR_6144X704_INPUT_COMMAND,
+			.weight_patch = TNB_LINEAR_6144X704_WEIGHT_COMMAND,
+			.output_patch = TNB_LINEAR_6144X704_OUTPUT_COMMAND,
+		};
+		for (n = 1; n < PTA_TNB_MAX_CORES; n++) {
+			prepare->segment[n] = (struct pta_tnb_segment) {
+				.command_count = TNB_LINEAR_6144X672_COMMAND_COUNT,
+				.interrupt_mask =
+					TNB_LINEAR_6144X672_INTERRUPT_MASK,
+				.weight_offset = TNB_LINEAR_6144X704_WEIGHT_SIZE +
+					(n - 1) * TNB_LINEAR_6144X672_WEIGHT_SIZE,
+				.weight_size = TNB_LINEAR_6144X672_WEIGHT_SIZE,
+				.output_offset = TNB_LINEAR_6144X704_OUTPUT_SIZE +
+					(n - 1) * TNB_LINEAR_6144X672_OUTPUT_SIZE,
+				.output_size = TNB_LINEAR_6144X672_OUTPUT_SIZE,
+				.input_patch = TNB_LINEAR_6144X672_INPUT_COMMAND,
+				.weight_patch = TNB_LINEAR_6144X672_WEIGHT_COMMAND,
+				.output_patch = TNB_LINEAR_6144X672_OUTPUT_COMMAND,
+			};
+		}
+	} else {
+		return TEE_ERROR_BAD_PARAMETERS;
+	}
+	return TEE_SUCCESS;
+}
+
+static TEE_Result matmul_slot(struct tnb_session *session, uint32_t types,
+			      TEE_Param params[4])
+{
+	const uint32_t expected =
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_MEMREF_OUTPUT,
+				TEE_PARAM_TYPE_MEMREF_OUTPUT);
+	const struct tnb_ta_matmul_slot_request *request =
+		params[0].memref.buffer;
+	struct tnb_ta_failure *report = params[3].memref.buffer;
+	uint64_t command_blobs[PTA_TNB_MAX_CORES *
+		TNB_LINEAR_2048X2048_COMMAND_BLOB_COUNT] = { 0 };
+	struct pta_tnb_prepare_multi_slot slot_prepare = {
+		.prepare = {
+			.abi_version = PTA_TNB_ABI_VERSION,
+			.core_count = PTA_TNB_MAX_CORES,
+			.weight_size = PTA_TNB_MAX_WEIGHT_SIZE,
+			.flags = PTA_TNB_PREPARE_FLAG_SECURE_PTE |
+				 PTA_TNB_PREPARE_FLAG_FULL_SECURITY |
+				 PTA_TNB_PREPARE_FLAG_UNCACHED_COMMAND |
+				 PTA_TNB_PREPARE_FLAG_NONSECURE_WEIGHT,
+		},
+	};
+	struct pta_tnb_status status = { 0 };
+	TEE_Param core_params[4] = { 0 };
+	TEE_Result res = TEE_SUCCESS;
+	uint32_t input_size = 0;
+	uint32_t output_size = 0;
+	uint32_t chain_flags = 0;
+	bool chain_begin = false;
+	bool chain_end = false;
+	const char *failure_phase = "validate";
+	uint32_t failure_phase_id = TNB_TA_FAILURE_PHASE_VALIDATE;
+	size_t n = 0;
+
+	if (types != expected || !request ||
+	    params[0].memref.size != sizeof(*request) ||
+	    request->version != 1 ||
+	    request->flags & ~TNB_TA_MATMUL_FLAGS_MASK ||
+	    request->weight_slot >= TNB_TA_FFN_WEIGHT_SLOT_COUNT ||
+	    !request->weight_cookie || request->reserved[0] ||
+	    request->reserved[1] || request->reserved[2] ||
+	    !params[1].memref.buffer || !params[2].memref.buffer ||
+	    !report || params[3].memref.size < sizeof(*report) ||
+	    !session->ffn_slots_active ||
+	    request->weight_cookie !=
+		session->ffn_weight_cookie[request->weight_slot])
+		return TEE_ERROR_BAD_PARAMETERS;
+	TEE_MemFill(report, 0, sizeof(*report));
+	params[3].memref.size = sizeof(*report);
+	chain_flags = request->flags & TNB_TA_MATMUL_CHAIN_FLAGS;
+	if (!chain_flags || (chain_flags & (chain_flags - 1)))
+		return TEE_ERROR_BAD_PARAMETERS;
+	chain_begin = chain_flags == TNB_TA_MATMUL_FLAG_CHAIN_BEGIN;
+	chain_end = chain_flags == TNB_TA_MATMUL_FLAG_CHAIN_END;
+	if ((!session->chain_active && !chain_begin) ||
+	    (session->chain_active && chain_begin) ||
+	    (!session->chain_active &&
+	     request->weight_slot != TNB_TA_FFN_WEIGHT_SLOT_GATE) ||
+	    (session->chain_active &&
+	     (request->weight_slot < session->ffn_weight_slot ||
+	      request->weight_slot > session->ffn_weight_slot + 1)) ||
+	    (chain_end &&
+	     request->weight_slot != TNB_TA_FFN_WEIGHT_SLOT_DOWN) ||
+	    (request->weight_slot == TNB_TA_FFN_WEIGHT_SLOT_DOWN &&
+	     request->template_id != TNB_TA_TEMPLATE_LINEAR_6144X2048) ||
+	    (request->weight_slot != TNB_TA_FFN_WEIGHT_SLOT_DOWN &&
+	     request->template_id != TNB_TA_TEMPLATE_LINEAR_2048X6144))
+		return TEE_ERROR_BAD_STATE;
+	res = build_slot_job(request->template_id, command_blobs,
+			     &slot_prepare.prepare, &input_size, &output_size);
+	if (res)
+		return res;
+	if (params[1].memref.size != input_size ||
+	    params[2].memref.size < output_size)
+		return TEE_ERROR_BAD_PARAMETERS;
+	slot_prepare.prepare.template_id = request->template_id;
+	slot_prepare.prepare.weight_cookie = request->weight_cookie;
+	slot_prepare.prepare.input_size = input_size;
+	slot_prepare.prepare.output_size = output_size;
+	slot_prepare.weight_slot = request->weight_slot;
+	core_params[0].memref.buffer = &slot_prepare;
+	core_params[0].memref.size = sizeof(slot_prepare);
+	core_params[1].memref.buffer = command_blobs;
+	core_params[1].memref.size = sizeof(command_blobs);
+	core_params[2].memref.buffer = params[1].memref.buffer;
+	core_params[2].memref.size = input_size;
+	failure_phase = chain_begin ? "prepare-slot" : "reprepare-slot";
+	failure_phase_id = chain_begin ? TNB_TA_FAILURE_PHASE_PREPARE :
+		TNB_TA_FAILURE_PHASE_REPREPARE;
+	res = core_invoke(session, chain_begin ?
+		PTA_TNB_CMD_PREPARE_MULTI_SLOT :
+		PTA_TNB_CMD_REPREPARE_MULTI_SLOT,
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_MEMREF_INPUT,
+				TEE_PARAM_TYPE_NONE), core_params);
+	if (res)
+		goto out;
+	if (chain_begin) {
+		TEE_MemFill(core_params, 0, sizeof(core_params));
+		failure_phase = "activate";
+		failure_phase_id = TNB_TA_FAILURE_PHASE_ACTIVATE;
+		res = core_invoke(session, PTA_TNB_CMD_ACTIVATE,
+			TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+					TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+			core_params);
+		if (res)
+			goto out;
+	}
+	TEE_MemFill(core_params, 0, sizeof(core_params));
+	core_params[0].memref.buffer = params[2].memref.buffer;
+	core_params[0].memref.size = output_size;
+	core_params[1].memref.buffer = &status;
+	core_params[1].memref.size = sizeof(status);
+	failure_phase = "run";
+	failure_phase_id = TNB_TA_FAILURE_PHASE_RUN;
+	res = core_invoke(session, PTA_TNB_CMD_RUN,
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+				TEE_PARAM_TYPE_MEMREF_OUTPUT,
+				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+		core_params);
+	if (res)
+		goto out;
+	params[2].memref.size = output_size;
+	if (!chain_end) {
+		session->chain_active = true;
+		session->weight_cookie = request->weight_cookie;
+		session->ffn_weight_slot = request->weight_slot;
+		return TEE_SUCCESS;
+	}
+	TEE_MemFill(core_params, 0, sizeof(core_params));
+	failure_phase = "close";
+	failure_phase_id = TNB_TA_FAILURE_PHASE_CLOSE;
+	res = core_invoke(session, PTA_TNB_CMD_CLOSE,
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+		core_params);
+	if (!res) {
+		session->chain_active = false;
+		session->ffn_slots_active = false;
+		session->weight_cookie = 0;
+		session->ffn_weight_slot = TNB_TA_FFN_WEIGHT_SLOT_COUNT;
+		session->ffn_weight_slot_mask = 0;
+		TEE_MemFill(session->ffn_weight_cookie, 0,
+			    sizeof(session->ffn_weight_cookie));
+		return TEE_SUCCESS;
+	}
+out:
+	report->version = TNB_TA_FAILURE_VERSION;
+	report->phase = failure_phase_id;
+	report->result = res;
+	if (!get_core_status(session, &status)) {
+		report->state = status.state;
+		report->stage = status.stage;
+		report->fault = status.fault;
+		report->npu_status = status.npu_status;
+		report->npu_raw_status = status.npu_raw_status;
+		TEE_MemMove(report->iommu_status, status.iommu_status,
+			    sizeof(report->iommu_status));
+		TEE_MemMove(&report->last_success, &status.last_success,
+			    sizeof(report->last_success));
+		TEE_MemMove(&report->failure, &status.failure,
+			    sizeof(report->failure));
+		for (n = 0; n < TNB_TA_FAILURE_CORE_COUNT; ++n) {
+			report->core_int_status[n] =
+				status.failure.core[n].int_status;
+			report->core_int_raw_status[n] =
+				status.failure.core[n].int_raw_status;
+			report->core_task_status[n] =
+				status.failure.core[n].task_status;
+			report->core_data_addr[n] =
+				status.failure.core[n].data_addr;
+		}
+	}
+	EMSG("matmul-slot slot=%" PRIu32 " phase=%s res=%#" PRIx32,
+	     request->weight_slot, failure_phase, res);
+	if (session->ffn_slots_active) {
+		TEE_MemFill(core_params, 0, sizeof(core_params));
+		(void)core_invoke(session, PTA_TNB_CMD_CLOSE,
+			TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+					TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+			core_params);
+	}
+	session->chain_active = false;
+	session->ffn_slots_active = false;
+	session->weight_cookie = 0;
+	session->ffn_weight_slot = TNB_TA_FFN_WEIGHT_SLOT_COUNT;
+	session->ffn_weight_slot_mask = 0;
+	TEE_MemFill(session->ffn_weight_cookie, 0,
+		    sizeof(session->ffn_weight_cookie));
+	return res;
+}
+
 static TEE_Result matmul(struct tnb_session *session, uint32_t types,
 			 TEE_Param params[4])
 {
@@ -168,7 +579,6 @@ static TEE_Result matmul(struct tnb_session *session, uint32_t types,
 	};
 	struct pta_tnb_status status = { 0 };
 	TEE_Param core_params[4] = { 0 };
-	TEE_Param close_params[4] = { 0 };
 	TEE_Result res = TEE_SUCCESS;
 	uint32_t chain_flags = 0;
 	bool chain_begin = false;
@@ -178,7 +588,6 @@ static TEE_Result matmul(struct tnb_session *session, uint32_t types,
 	const char *failure_phase = "validate";
 	uint32_t failure_phase_id = TNB_TA_FAILURE_PHASE_VALIDATE;
 	size_t n = 0;
-	bool weight_changed = false;
 
 	if (types != TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
 				     TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -201,7 +610,8 @@ static TEE_Result matmul(struct tnb_session *session, uint32_t types,
 	chain_continue = chain_flags == TNB_TA_MATMUL_FLAG_CHAIN_CONTINUE;
 	chain_end = chain_flags == TNB_TA_MATMUL_FLAG_CHAIN_END;
 	if ((session->chain_active && !chain_continue && !chain_end) ||
-	    (!session->chain_active && (chain_continue || chain_end)))
+	    (!session->chain_active && (chain_continue || chain_end)) ||
+	    session->ffn_slots_active || session->ffn_weight_slot_mask)
 		return TEE_ERROR_BAD_STATE;
 
 	if (request->template_id == TNB_TA_TEMPLATE_LINEAR_2048X6144) {
@@ -290,25 +700,9 @@ static TEE_Result matmul(struct tnb_session *session, uint32_t types,
 	failure_phase = chain_continue || chain_end ? "reprepare" : "prepare";
 	failure_phase_id = chain_continue || chain_end ?
 		TNB_TA_FAILURE_PHASE_REPREPARE : TNB_TA_FAILURE_PHASE_PREPARE;
-	weight_changed = session->chain_active &&
-		session->weight_cookie != request->weight_cookie;
-	if (weight_changed) {
-		/* Reinstall the IOMMU domain instead of replacing live weight PTEs. */
-		failure_phase = "close";
-		failure_phase_id = TNB_TA_FAILURE_PHASE_CLOSE;
-		res = core_invoke(session, PTA_TNB_CMD_CLOSE,
-			TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
-					TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE), close_params);
-		if (res)
-			goto out;
-		core_owned = false;
-	}
-	if (weight_changed) {
-		failure_phase = "prepare";
-		failure_phase_id = TNB_TA_FAILURE_PHASE_PREPARE;
-	}
+	/* Keep the secure NPU window open; the PTA stalls IOMMU during remap. */
 	res = core_invoke(session,
-		(chain_continue || chain_end) && !weight_changed ?
+		(chain_continue || chain_end) ?
 			PTA_TNB_CMD_REPREPARE_MULTI :
 			PTA_TNB_CMD_PREPARE_MULTI,
 		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -318,7 +712,7 @@ static TEE_Result matmul(struct tnb_session *session, uint32_t types,
 	if (res)
 		goto out;
 	core_owned = true;
-	if ((!chain_continue && !chain_end) || weight_changed) {
+	if (!chain_continue && !chain_end) {
 		TEE_MemFill(core_params, 0, sizeof(core_params));
 		failure_phase = "activate";
 		failure_phase_id = TNB_TA_FAILURE_PHASE_ACTIVATE;
@@ -445,11 +839,17 @@ static TEE_Result abort_chain(struct tnb_session *session, uint32_t types)
 
 	if (types != expected)
 		return TEE_ERROR_BAD_PARAMETERS;
-	if (!session->chain_active)
+	if (!session->chain_active && !session->ffn_slots_active &&
+	    !session->ffn_weight_slot_mask)
 		return TEE_SUCCESS;
 	res = core_invoke(session, PTA_TNB_CMD_CLOSE, expected, params);
 	session->chain_active = false;
+	session->ffn_slots_active = false;
 	session->weight_cookie = 0;
+	session->ffn_weight_slot = TNB_TA_FFN_WEIGHT_SLOT_COUNT;
+	session->ffn_weight_slot_mask = 0;
+	TEE_MemFill(session->ffn_weight_cookie, 0,
+		    sizeof(session->ffn_weight_cookie));
 	return res;
 }
 
@@ -934,6 +1334,12 @@ TEE_Result TA_InvokeCommandEntryPoint(void *session, uint32_t command,
 		return abort_chain(ctx, types);
 	case TNB_TA_CMD_DIAG_SINGLE_LINEAR:
 		return diag_single_linear(ctx, types, params);
+	case TNB_TA_CMD_GET_PROFILE:
+		return get_profile(ctx, types, params);
+	case TNB_TA_CMD_BEGIN_FFN_SLOT:
+		return begin_ffn_slot(ctx, types, params);
+	case TNB_TA_CMD_MATMUL_SLOT:
+		return matmul_slot(ctx, types, params);
 	default:
 		return TEE_ERROR_NOT_SUPPORTED;
 	}
