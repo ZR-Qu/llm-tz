@@ -56,6 +56,7 @@
 #define LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR             47
 #define LLM_TZ_CMD_TNB_GET_PROFILE                    48
 #define LLM_TZ_CMD_TNB_FFN                            49
+#define LLM_TZ_CMD_TNB_FFN_IO                         50
 
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
@@ -305,6 +306,16 @@ struct llm_tz_ffn_profile {
     uint64_t tnb_matmul_quantize_us;
     uint64_t tnb_matmul_child_calls;
     uint64_t tnb_matmul_child_us;
+    uint64_t tnb_direct_ffn_calls;
+    uint64_t tnb_direct_ffn_total_us;
+    uint64_t tnb_direct_projection_calls;
+    uint64_t tnb_direct_slot_set_us;
+    uint64_t tnb_direct_gate_up_prep_us;
+    uint64_t tnb_direct_gate_up_us;
+    uint64_t tnb_direct_swiglu_us;
+    uint64_t tnb_direct_down_prep_us;
+    uint64_t tnb_direct_down_us;
+    uint64_t tnb_direct_restore_down_us;
 };
 
 struct llm_tz_act_perm_meta {

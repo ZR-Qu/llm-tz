@@ -207,6 +207,18 @@ static TEE_Result get_profile(struct tnb_session *session, uint32_t types,
 	out.slot_prepare_cached_calls = status.profile.slot_prepare_cached_calls;
 	out.slot_repatch_calls = status.profile.slot_repatch_calls;
 	out.slot_repatch_ticks = status.profile.slot_repatch_ticks;
+	out.slot_set_calls = status.profile.slot_set_calls;
+	out.slot_set_ticks = status.profile.slot_set_ticks;
+	out.slot_select_calls = status.profile.slot_select_calls;
+	out.slot_select_ticks = status.profile.slot_select_ticks;
+	out.fused_slot_select_calls =
+		status.profile.fused_slot_select_calls;
+	out.fused_slot_select_ticks =
+		status.profile.fused_slot_select_ticks;
+	out.chain_calls = status.profile.chain_calls;
+	out.chain_ticks = status.profile.chain_ticks;
+	out.chain_jobs = status.profile.chain_jobs;
+	out.chain_rows = status.profile.chain_rows;
 	TEE_MemMove(params[0].memref.buffer, &out, sizeof(out));
 	params[0].memref.size = sizeof(out);
 	return TEE_SUCCESS;

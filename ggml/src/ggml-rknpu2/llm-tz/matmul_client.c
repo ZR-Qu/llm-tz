@@ -98,9 +98,30 @@ static uint64_t g_tnb_destroy_ns;
 static uint64_t g_tnb_chain_begin_calls;
 static uint64_t g_tnb_chain_continue_calls;
 static uint64_t g_tnb_chain_end_calls;
+
+struct llm_tz_tnb_registered_weight {
+    TEEC_SharedMemory memory;
+    const void *buffer;
+    size_t size;
+    int active;
+};
+
+static struct llm_tz_tnb_registered_weight
+    g_tnb_registered_weights[LLM_TZ_MAX_FFN_BLOCKS * LLM_TZ_FFN_TENSOR_COUNT];
+static uint8_t g_tnb_ffn_weight_seeded[LLM_TZ_MAX_FFN_BLOCKS];
 static uint64_t g_tnb_call_sequence;
+static int g_tnb_m9_prompt_logged;
 
 static uint64_t monotonic_ns(void);
+
+static void log_tnb_batch_prompt(uint32_t rows)
+{
+    if (rows == 9 && !g_tnb_m9_prompt_logged) {
+        fprintf(stderr,
+                "LLM-TZ: TNB M=9 batched prompt template active\n");
+        g_tnb_m9_prompt_logged = 1;
+    }
+}
 
 static int tnb_trace_enabled(void)
 {
@@ -176,6 +197,62 @@ static uint64_t monotonic_ns(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void release_tnb_registered_weights(void)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(g_tnb_registered_weights) /
+                    sizeof(g_tnb_registered_weights[0]); ++i) {
+        struct llm_tz_tnb_registered_weight *entry =
+            &g_tnb_registered_weights[i];
+
+        if (entry->active)
+            TEEC_ReleaseSharedMemory(&entry->memory);
+        memset(entry, 0, sizeof(*entry));
+    }
+    memset(g_tnb_ffn_weight_seeded, 0, sizeof(g_tnb_ffn_weight_seeded));
+}
+
+static TEEC_Result get_tnb_registered_weight(
+    uint32_t block_index, size_t tensor_index, const void *buffer, size_t size,
+    TEEC_SharedMemory **memory)
+{
+    struct llm_tz_tnb_registered_weight *entry;
+    uint64_t start_ns;
+    size_t index;
+    TEEC_Result res;
+
+    if (block_index >= LLM_TZ_MAX_FFN_BLOCKS ||
+        tensor_index >= LLM_TZ_FFN_TENSOR_COUNT || !buffer || !size ||
+        !memory)
+        return TEEC_ERROR_BAD_PARAMETERS;
+    index = (size_t)block_index * LLM_TZ_FFN_TENSOR_COUNT + tensor_index;
+    entry = &g_tnb_registered_weights[index];
+    if (entry->active && entry->buffer == buffer && entry->size == size) {
+        *memory = &entry->memory;
+        return TEEC_SUCCESS;
+    }
+    if (entry->active) {
+        TEEC_ReleaseSharedMemory(&entry->memory);
+        memset(entry, 0, sizeof(*entry));
+    }
+    entry->memory.buffer = (void *)(uintptr_t)buffer;
+    entry->memory.size = size;
+    entry->memory.flags = TEEC_MEM_INPUT;
+    start_ns = monotonic_ns();
+    res = TEEC_RegisterSharedMemory(&g_ctx, &entry->memory);
+    g_tnb_weight_register_ns += monotonic_ns() - start_ns;
+    if (res != TEEC_SUCCESS) {
+        memset(entry, 0, sizeof(*entry));
+        return res;
+    }
+    entry->buffer = buffer;
+    entry->size = size;
+    entry->active = 1;
+    *memory = &entry->memory;
+    return TEEC_SUCCESS;
 }
 
 static void print_tnb_trace(const char *label, const struct tnb_trace *trace,
@@ -260,7 +337,11 @@ static void print_tnb_timings(void)
 				"run=%llu/%.3fms poll=%llu/%.3fms close=%llu/%.3fms "
 				"weight_remap=%llu/%.3fms slot_prepare=%llu/%.3fms "
 				"slot_prepare_cold=%llu slot_prepare_cached=%llu "
-				"slot_repatch=%llu/%.3fms\n",
+				"slot_repatch=%llu/%.3fms slot_set=%llu/%.3fms "
+				"slot_select=%llu/%.3fms "
+				"fused_slot_select=%llu/%.3fms "
+				"chain=%llu/%.3fms chain_jobs=%llu chain_rows=%llu "
+				"pta_commands=%llu\n",
 				(unsigned long long)profile.prepare_calls,
 				(double)profile.prepare_ticks / ticks_per_ms,
 				(unsigned long long)profile.reprepare_calls,
@@ -280,7 +361,21 @@ static void print_tnb_timings(void)
 				(unsigned long long)profile.slot_prepare_cold_calls,
 				(unsigned long long)profile.slot_prepare_cached_calls,
 				(unsigned long long)profile.slot_repatch_calls,
-				(double)profile.slot_repatch_ticks / ticks_per_ms);
+				(double)profile.slot_repatch_ticks / ticks_per_ms,
+				(unsigned long long)profile.slot_set_calls,
+				(double)profile.slot_set_ticks / ticks_per_ms,
+				(unsigned long long)profile.slot_select_calls,
+				(double)profile.slot_select_ticks / ticks_per_ms,
+				(unsigned long long)profile.fused_slot_select_calls,
+				(double)profile.fused_slot_select_ticks /
+					ticks_per_ms,
+				(unsigned long long)profile.chain_calls,
+				(double)profile.chain_ticks / ticks_per_ms,
+				(unsigned long long)profile.chain_jobs,
+				(unsigned long long)profile.chain_rows,
+				(unsigned long long)(profile.slot_set_calls +
+						 profile.slot_select_calls +
+						 profile.chain_calls));
 		} else {
 			fprintf(stderr,
 				"LLM-TZ: TNB core profile unavailable: 0x%x origin=0x%x\n",
@@ -381,6 +476,40 @@ static void print_ta_profile_summary(void)
                 (double)profile.tnb_matmul_quantize_us / 1000.0,
                 (unsigned long long)profile.tnb_matmul_child_calls,
                 (double)profile.tnb_matmul_child_us / 1000.0);
+    }
+    if (profile.tnb_direct_ffn_calls) {
+        uint64_t accounted_us = profile.tnb_direct_slot_set_us +
+            profile.tnb_direct_gate_up_prep_us +
+            profile.tnb_direct_gate_up_us +
+            profile.tnb_direct_swiglu_us +
+            profile.tnb_direct_down_prep_us +
+            profile.tnb_direct_down_us +
+            profile.tnb_direct_restore_down_us;
+        uint64_t other_us = profile.tnb_direct_ffn_total_us > accounted_us ?
+            profile.tnb_direct_ffn_total_us - accounted_us : 0;
+
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_TA\ttnb_direct_ffn_calls=%llu\ttnb_direct_ffn_total_ms=%.3f\ttnb_direct_projection_calls=%llu\n",
+                (unsigned long long)profile.tnb_direct_ffn_calls,
+                (double)profile.tnb_direct_ffn_total_us / 1000.0,
+                (unsigned long long)profile.tnb_direct_projection_calls);
+        fprintf(stderr,
+                "LLM_TZ_PROFILE_TA\ttnb_direct_slot_set_ms=%.3f\t"
+                "tnb_direct_gate_up_prep_ms=%.3f\t"
+                "tnb_direct_gate_up_ms=%.3f\t"
+                "tnb_direct_swiglu_ms=%.3f\t"
+                "tnb_direct_down_prep_ms=%.3f\t"
+                "tnb_direct_down_ms=%.3f\t"
+                "tnb_direct_restore_down_ms=%.3f\t"
+                "tnb_direct_other_ms=%.3f\n",
+                (double)profile.tnb_direct_slot_set_us / 1000.0,
+                (double)profile.tnb_direct_gate_up_prep_us / 1000.0,
+                (double)profile.tnb_direct_gate_up_us / 1000.0,
+                (double)profile.tnb_direct_swiglu_us / 1000.0,
+                (double)profile.tnb_direct_down_prep_us / 1000.0,
+                (double)profile.tnb_direct_down_us / 1000.0,
+                (double)profile.tnb_direct_restore_down_us / 1000.0,
+                (double)other_us / 1000.0);
     }
 }
 
@@ -1002,6 +1131,7 @@ static void close_session(void)
             fprintf(stderr, "LLM-TZ: policy session close failed: 0x%x origin=0x%x\n", res, origin);
         }
         TEEC_CloseSession(&g_sess);
+        release_tnb_registered_weights();
         TEEC_FinalizeContext(&g_ctx);
         close_rknpu_fd();
         g_state = -1;
@@ -1699,13 +1829,13 @@ int llm_tz_client_tnb_ffn(
         gate_weight_size, up_weight_size, down_weight_size,
     };
     struct llm_tz_tnb_ffn_request request = { 0 };
-    TEEC_SharedMemory weight_registered[LLM_TZ_FFN_TENSOR_COUNT] = { 0 };
+    TEEC_SharedMemory *weight_registered[LLM_TZ_FFN_TENSOR_COUNT] = { 0 };
     TEEC_Operation op;
     TEEC_Result res = TEEC_ERROR_GENERIC;
     uint32_t origin = 0;
     uint64_t start_ns;
     size_t i;
-    size_t registered_weights = 0;
+    int cached_weights;
     llm_tz_tensor_handle gate = 0;
     llm_tz_tensor_handle hidden = 0;
     llm_tz_tensor_handle result = 0;
@@ -1725,6 +1855,7 @@ int llm_tz_client_tnb_ffn(
         output_size < (size_t)rows * 2048u * sizeof(float)) {
         return -1;
     }
+    cached_weights = mode == 2 && g_tnb_ffn_weight_seeded[block_index] != 0;
     for (i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
         if (!weight[i] || weight_size[i] != 12582912 ||
             ((uintptr_t)weight[i] & (LLM_TZ_TNB_PAGE_SIZE - 1)) != 0) {
@@ -1733,19 +1864,16 @@ int llm_tz_client_tnb_ffn(
                     i);
             goto out;
         }
-        weight_registered[i].buffer = (void *)(uintptr_t)weight[i];
-        weight_registered[i].size = weight_size[i];
-        weight_registered[i].flags = TEEC_MEM_INPUT;
-        start_ns = monotonic_ns();
-        res = TEEC_RegisterSharedMemory(&g_ctx, &weight_registered[i]);
-        g_tnb_weight_register_ns += monotonic_ns() - start_ns;
-        if (res != TEEC_SUCCESS) {
+        if (!cached_weights)
+            res = get_tnb_registered_weight(block_index, i, weight[i],
+                                            weight_size[i],
+                                            &weight_registered[i]);
+        if (!cached_weights && res != TEEC_SUCCESS) {
             fprintf(stderr,
                     "LLM-TZ: FFN window weight %u/%zu registration "
                     "failed: 0x%x\n", block_index, i, res);
             goto out;
         }
-        registered_weights++;
     }
     if (!direct_registration_logged) {
         fprintf(stderr,
@@ -1770,11 +1898,13 @@ int llm_tz_client_tnb_ffn(
     memcpy(request.down_scales, down_scales,
            (size_t)down_scale_count * sizeof(request.down_scales[0]));
     memset(&op, 0, sizeof(op));
-    op.paramTypes = mode == 2 ?
+    op.paramTypes = mode == 2 && cached_weights ?
         TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INOUT,
-                         TEEC_MEMREF_PARTIAL_INPUT,
-                         TEEC_MEMREF_PARTIAL_INPUT,
-                         TEEC_MEMREF_PARTIAL_INPUT) :
+                         TEEC_NONE, TEEC_NONE, TEEC_NONE) :
+        mode == 2 ? TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INOUT,
+                                    TEEC_MEMREF_PARTIAL_INPUT,
+                                    TEEC_MEMREF_PARTIAL_INPUT,
+                                    TEEC_MEMREF_PARTIAL_INPUT) :
         TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INOUT,
                          TEEC_MEMREF_PARTIAL_INPUT,
                          TEEC_NONE, TEEC_NONE);
@@ -1782,9 +1912,9 @@ int llm_tz_client_tnb_ffn(
     op.params[0].tmpref.size = sizeof(request);
     if (mode == 2) {
         request.stage = LLM_TZ_TNB_FFN_STAGE_FULL;
-        for (i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
+        for (i = 0; !cached_weights && i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
             op.params[i + 1].memref.parent =
-                &weight_registered[i];
+                weight_registered[i];
             op.params[i + 1].memref.size = weight_size[i];
         }
         start_ns = monotonic_ns();
@@ -1804,12 +1934,14 @@ int llm_tz_client_tnb_ffn(
         }
         result = request.output;
         result_generation = request.output_generation;
+        g_tnb_ffn_weight_seeded[block_index] = 1;
+        log_tnb_batch_prompt(rows);
         g_tnb_chain_begin_calls++;
         g_tnb_chain_continue_calls++;
         g_tnb_chain_end_calls++;
         if (!fused_path_logged) {
             fprintf(stderr,
-                    "LLM-TZ: TNB single-command FFN three-weight window active\n");
+                    "LLM-TZ: TNB cached slot-select fused into gate/up PTA command active\n");
             fused_path_logged = 1;
         }
         goto out;
@@ -1821,8 +1953,7 @@ int llm_tz_client_tnb_ffn(
             i == 1 ? gate_generation : i == 2 ? hidden_generation : 0;
         request.output = 0;
         request.output_generation = 0;
-        op.params[1].memref.parent =
-            &weight_registered[i];
+        op.params[1].memref.parent = weight_registered[i];
         op.params[1].memref.size = weight_size[i];
         start_ns = monotonic_ns();
         res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_TNB_FFN, &op, &origin);
@@ -1863,8 +1994,6 @@ int llm_tz_client_tnb_ffn(
     }
 
 out:
-    for (i = 0; i < registered_weights; ++i)
-        TEEC_ReleaseSharedMemory(&weight_registered[i]);
     if (gate && gate_generation)
         (void)llm_tz_client_tnb_destroy(gate, gate_generation);
     if (hidden && hidden_generation)
@@ -1881,6 +2010,114 @@ out:
         return -1;
     }
     return tnb_export_tensor(result, result_generation, output, output_size);
+}
+
+int llm_tz_client_tnb_ffn_io(
+    uint32_t mode, uint32_t block_index, uint32_t rows,
+    const float *input,
+    const void *gate_weight, size_t gate_weight_size,
+    const struct llm_tz_tnb_scale_segment *gate_scales,
+    uint32_t gate_scale_count,
+    const void *up_weight, size_t up_weight_size,
+    const struct llm_tz_tnb_scale_segment *up_scales,
+    uint32_t up_scale_count,
+    const void *down_weight, size_t down_weight_size,
+    const struct llm_tz_tnb_scale_segment *down_scales,
+    uint32_t down_scale_count,
+    float *output, size_t output_size)
+{
+    struct llm_tz_tnb_ffn_request request = { 0 };
+    llm_tz_tensor_handle input_handle = 0;
+    uint32_t input_generation = 0;
+    TEEC_Operation op;
+    TEEC_Result res;
+    uint32_t origin = 0;
+    uint64_t start_ns;
+    size_t input_size;
+    static int fused_io_logged;
+
+    if (g_state != 1 || (mode != 1 && mode != 2) ||
+        block_index >= LLM_TZ_MAX_FFN_BLOCKS || !rows ||
+        rows > LLM_TZ_TNB_MAX_BATCH_ROWS || !input || !gate_weight ||
+        gate_weight_size != 12582912 || !gate_scales || !gate_scale_count ||
+        gate_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS || !up_weight ||
+        up_weight_size != 12582912 || !up_scales || !up_scale_count ||
+        up_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS || !down_weight ||
+        down_weight_size != 12582912 || !down_scales || !down_scale_count ||
+        down_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS || !output ||
+        output_size < (size_t)rows * 2048u * sizeof(float))
+        return -1;
+
+    if (mode != 2 || !g_tnb_ffn_weight_seeded[block_index]) {
+        int rc;
+
+        if (llm_tz_client_tnb_import_f32(input, rows * 2048u,
+                                         &input_handle,
+                                         &input_generation) != 0)
+            return -1;
+        rc = llm_tz_client_tnb_ffn(
+            mode, block_index, rows, input_handle, input_generation,
+            gate_weight, gate_weight_size, gate_scales, gate_scale_count,
+            up_weight, up_weight_size, up_scales, up_scale_count,
+            down_weight, down_weight_size, down_scales, down_scale_count,
+            output, output_size);
+        (void)llm_tz_client_tnb_destroy(input_handle, input_generation);
+        return rc;
+    }
+
+    input_size = (size_t)rows * 2048u * sizeof(float);
+    request.version = 1;
+    request.stage = LLM_TZ_TNB_FFN_STAGE_FULL;
+    request.profile = llm_tz_tnb_layer_profile_requested() ? 1u : 0u;
+    request.block_index = block_index;
+    request.m = rows;
+    request.gate_scale_count = gate_scale_count;
+    request.up_scale_count = up_scale_count;
+    request.down_scale_count = down_scale_count;
+    memcpy(request.gate_scales, gate_scales,
+           (size_t)gate_scale_count * sizeof(request.gate_scales[0]));
+    memcpy(request.up_scales, up_scales,
+           (size_t)up_scale_count * sizeof(request.up_scales[0]));
+    memcpy(request.down_scales, down_scales,
+           (size_t)down_scale_count * sizeof(request.down_scales[0]));
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INOUT,
+                                     TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE);
+    op.params[0].tmpref.buffer = &request;
+    op.params[0].tmpref.size = sizeof(request);
+    op.params[1].tmpref.buffer = (void *)(uintptr_t)input;
+    op.params[1].tmpref.size = input_size;
+    op.params[2].tmpref.buffer = output;
+    op.params[2].tmpref.size = input_size;
+    start_ns = monotonic_ns();
+    res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_TNB_FFN_IO, &op, &origin);
+    g_tnb_ffn_calls++;
+    g_tnb_ffn_ns += monotonic_ns() - start_ns;
+    if (res != TEEC_SUCCESS) {
+        fprintf(stderr,
+                "LLM-TZ: fused-I/O FFN block=%u failed: 0x%x origin=0x%x "
+                "diag=0x%08x detail=0x%08x\n",
+                block_index, res, origin, request.reserved[0],
+                request.reserved[1]);
+        (void)llm_tz_client_tnb_abort();
+        return -1;
+    }
+    g_tnb_chain_begin_calls++;
+    g_tnb_chain_continue_calls++;
+    g_tnb_chain_end_calls++;
+    if (!fused_io_logged) {
+        fprintf(stderr,
+                "LLM-TZ: TNB host I/O fused into layer-TA FFN active\n");
+        fused_io_logged = 1;
+    }
+    log_tnb_batch_prompt(rows);
+    if (tnb_reset_after_chain_enabled() && reset_rknpu_after_chain() != 0) {
+        (void)llm_tz_client_tnb_abort();
+        return -1;
+    }
+    return 0;
 }
 
 static int tnb_recover(const struct llm_tz_tnb_recover_request *request,

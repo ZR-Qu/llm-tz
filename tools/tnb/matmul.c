@@ -7,7 +7,8 @@
 #include "rknn_matmul_api.h"
 
 enum {
-	M = 1,
+	DEFAULT_M = 1,
+	MAX_M = 32,
 	UP_K = 2048,
 	UP_N = 6144,
 	DOWN_K = 6144,
@@ -74,6 +75,7 @@ int main(int argc, char **argv)
 	char *end = NULL;
 	int k_size = UP_K;
 	int n_size = UP_N;
+	int m_size = DEFAULT_M;
 	int i;
 	int j;
 	int k;
@@ -85,6 +87,14 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--small") == 0) {
 			k_size = SMALL_K;
 			n_size = SMALL_N;
+		} else if (strcmp(argv[i], "--m") == 0 && i + 1 < argc) {
+			long value = strtol(argv[++i], &end, 0);
+
+			if (!argv[i][0] || *end || value <= 0 || value > MAX_M) {
+				fprintf(stderr, "invalid M: %s\n", argv[i]);
+				return EXIT_FAILURE;
+			}
+			m_size = (int)value;
 		} else if (strcmp(argv[i], "--k") == 0 && i + 1 < argc) {
 			long value = strtol(argv[++i], &end, 0);
 
@@ -127,14 +137,14 @@ int main(int argc, char **argv)
 			dump_dir = argv[++i];
 		} else {
 			fprintf(stderr,
-				"usage: %s [--down | --small] [--k K] [--n N] "
+				"usage: %s [--down | --small] [--m M] [--k K] [--n N] "
 				"[--core 0|1|2|all] [--reserve BYTES] [--dump DIR]\n",
 				argv[0]);
 			return EXIT_FAILURE;
 		}
 	}
 
-	info.M = M;
+	info.M = m_size;
 	info.K = k_size;
 	info.N = n_size;
 	info.type = RKNN_INT8_MM_INT8_TO_INT32;
@@ -160,14 +170,16 @@ int main(int argc, char **argv)
 	b = rknn_create_mem(ctx, attr.B.size);
 	c = rknn_create_mem(ctx, attr.C.size);
 	b_normal = malloc((size_t)k_size * n_size);
-	reference = malloc((size_t)M * n_size * sizeof(*reference));
+	reference = malloc((size_t)m_size * n_size * sizeof(*reference));
 	if (!a || !b || !c || !b_normal || !reference) {
 		fprintf(stderr, "buffer allocation failed\n");
 		goto out;
 	}
 
-	for (k = 0; k < k_size; ++k)
-		((int8_t *)a->virt_addr)[k] = (int8_t)(k % 7 - 3);
+	for (i = 0; i < m_size; ++i)
+		for (k = 0; k < k_size; ++k)
+			((int8_t *)a->virt_addr)[(size_t)i * k_size + k] =
+				(int8_t)((i + k) % 7 - 3);
 	for (k = 0; k < k_size; ++k)
 		for (j = 0; j < n_size; ++j)
 			b_normal[(size_t)k * n_size + j] =
@@ -187,7 +199,7 @@ int main(int argc, char **argv)
 	    check(rknn_mem_sync(ctx, c, RKNN_MEMORY_SYNC_FROM_DEVICE), "sync C"))
 		goto out;
 
-	for (i = 0; i < M; ++i) {
+	for (i = 0; i < m_size; ++i) {
 		for (j = 0; j < n_size; ++j) {
 			int32_t sum = 0;
 
@@ -198,7 +210,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (i = 0; i < M * n_size; ++i) {
+	for (i = 0; i < m_size * n_size; ++i) {
 		if (((int32_t *)c->virt_addr)[i] != reference[i]) {
 			fprintf(stderr, "mismatch at %d: NPU=%d CPU=%d\n", i,
 				((int32_t *)c->virt_addr)[i], reference[i]);
@@ -213,7 +225,7 @@ int main(int argc, char **argv)
 		goto out;
 
 	printf("PASS: INT8 %dx%d x %dx%d -> INT32, core_mask=%d reserve=%lu\n",
-	       M, k_size, k_size, n_size, core_mask, reserve_size);
+	       m_size, k_size, k_size, n_size, core_mask, reserve_size);
 	ret = EXIT_SUCCESS;
 
 out:

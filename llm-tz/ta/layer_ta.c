@@ -10,7 +10,10 @@
 #include "policy_store.h"
 #include "secure_tensor.h"
 #include "tnb_client.h"
+#include "tnb_core_client.h"
 #include "tnb_ta.h"
+
+#define LLM_TZ_TNB_MATMUL_FLAG_DIRECT_CORE (1u << 31)
 
 _Static_assert(LLM_TZ_TNB_FAILURE_CORE_COUNT == TNB_TA_FAILURE_CORE_COUNT,
                "TNB failure diagnostics must cover the same cores");
@@ -26,6 +29,7 @@ struct llm_tz_ta_session_ctx {
     uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
     struct llm_tz_secure_tensor_pool tensors;
     struct llm_tz_tnb_client tnb;
+    struct llm_tz_tnb_core_client tnb_core;
     uint32_t tnb_weight_cookie;
 };
 
@@ -49,6 +53,16 @@ static uint64_t g_profile_tnb_matmul_total_us;
 static uint64_t g_profile_tnb_matmul_quantize_us;
 static uint64_t g_profile_tnb_matmul_child_calls;
 static uint64_t g_profile_tnb_matmul_child_us;
+static uint64_t g_profile_tnb_direct_ffn_calls;
+static uint64_t g_profile_tnb_direct_ffn_total_us;
+static uint64_t g_profile_tnb_direct_projection_calls;
+static uint64_t g_profile_tnb_direct_slot_set_us;
+static uint64_t g_profile_tnb_direct_gate_up_prep_us;
+static uint64_t g_profile_tnb_direct_gate_up_us;
+static uint64_t g_profile_tnb_direct_swiglu_us;
+static uint64_t g_profile_tnb_direct_down_prep_us;
+static uint64_t g_profile_tnb_direct_down_us;
+static uint64_t g_profile_tnb_direct_restore_down_us;
 
 static uint64_t ta_time_us(void)
 {
@@ -88,6 +102,7 @@ void TA_CloseSessionEntryPoint(void *sess_ctx)
     struct llm_tz_ta_session_ctx *ctx = (struct llm_tz_ta_session_ctx *)sess_ctx;
 
     if (ctx) {
+        llm_tz_tnb_core_close(&ctx->tnb_core);
         llm_tz_tnb_close(&ctx->tnb);
         llm_tz_secure_tensor_reset(&ctx->tensors);
         TEE_MemFill(ctx, 0, sizeof(*ctx));
@@ -128,6 +143,7 @@ static int cmd_requires_policy_session(uint32_t cmd_id)
     case LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR:
     case LLM_TZ_CMD_TNB_GET_PROFILE:
     case LLM_TZ_CMD_TNB_FFN:
+    case LLM_TZ_CMD_TNB_FFN_IO:
         return 1;
     default:
         return 0;
@@ -312,6 +328,19 @@ static TEE_Result cmd_get_ffn_profile(uint32_t param_types, TEE_Param params[4])
     profile->tnb_matmul_quantize_us = g_profile_tnb_matmul_quantize_us;
     profile->tnb_matmul_child_calls = g_profile_tnb_matmul_child_calls;
     profile->tnb_matmul_child_us = g_profile_tnb_matmul_child_us;
+    profile->tnb_direct_ffn_calls = g_profile_tnb_direct_ffn_calls;
+    profile->tnb_direct_ffn_total_us = g_profile_tnb_direct_ffn_total_us;
+    profile->tnb_direct_projection_calls =
+        g_profile_tnb_direct_projection_calls;
+    profile->tnb_direct_slot_set_us = g_profile_tnb_direct_slot_set_us;
+    profile->tnb_direct_gate_up_prep_us =
+        g_profile_tnb_direct_gate_up_prep_us;
+    profile->tnb_direct_gate_up_us = g_profile_tnb_direct_gate_up_us;
+    profile->tnb_direct_swiglu_us = g_profile_tnb_direct_swiglu_us;
+    profile->tnb_direct_down_prep_us = g_profile_tnb_direct_down_prep_us;
+    profile->tnb_direct_down_us = g_profile_tnb_direct_down_us;
+    profile->tnb_direct_restore_down_us =
+        g_profile_tnb_direct_restore_down_us;
     params[0].memref.size = sizeof(struct llm_tz_ffn_profile);
     return TEE_SUCCESS;
 }
@@ -508,7 +537,7 @@ static void tnb_destroy_output(struct llm_tz_secure_tensor_pool *pool,
 
 static TEE_Result cmd_tnb_recover_swiglu(
     struct llm_tz_ta_session_ctx *ctx, uint32_t param_types,
-    TEE_Param params[4])
+    TEE_Param params[4], uint32_t profile)
 {
     const struct llm_tz_tnb_recover_request *request = params[0].memref.buffer;
     struct llm_tz_secure_tensor *x = NULL;
@@ -598,7 +627,7 @@ static TEE_Result cmd_tnb_recover_swiglu(
         &meta, x->data, x->desc.size_bytes,
         gate_public, desc.size_bytes,
         up_public, desc.size_bytes,
-        output->data, output->desc.size_bytes, 0);
+        output->data, output->desc.size_bytes, profile);
     if (res != TEE_SUCCESS) {
         tnb_destroy_output(&ctx->tensors, output);
         output = NULL;
@@ -621,7 +650,7 @@ out:
 
 static TEE_Result cmd_tnb_recover_down(
     struct llm_tz_ta_session_ctx *ctx, uint32_t param_types,
-    TEE_Param params[4])
+    TEE_Param params[4], uint32_t profile)
 {
     const struct llm_tz_tnb_recover_request *request = params[0].memref.buffer;
     struct llm_tz_secure_tensor *hidden = NULL;
@@ -690,7 +719,8 @@ static TEE_Result cmd_tnb_recover_down(
         res = llm_tz_ffn_restore_down(
             &meta, hidden->data, hidden->desc.size_bytes,
             down_public, desc.size_bytes,
-            output->data, output->desc.size_bytes, 0);
+                                  output->data, output->desc.size_bytes,
+                                  profile);
         if (res != TEE_SUCCESS) {
             tnb_destroy_output(&ctx->tensors, output);
             output = NULL;
@@ -722,11 +752,107 @@ static void cmd_tnb_destroy_tensor(struct llm_tz_ta_session_ctx *ctx,
                         TEE_PARAM_TYPE_NONE), params);
 }
 
+static TEE_Result tnb_create_i32_tensor(
+    struct llm_tz_ta_session_ctx *ctx, uint32_t columns, uint32_t rows,
+    const float row_scales[LLM_TZ_TNB_MAX_BATCH_ROWS],
+    struct llm_tz_secure_tensor **output)
+{
+    struct llm_tz_tensor_desc desc;
+    TEE_Result res;
+
+    if (!ctx || !columns || !rows || rows > LLM_TZ_TNB_MAX_BATCH_ROWS ||
+        !row_scales || !output)
+        return TEE_ERROR_BAD_PARAMETERS;
+    TEE_MemFill(&desc, 0, sizeof(desc));
+    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
+    desc.flags = LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_WRITE;
+    desc.type = LLM_TZ_TENSOR_TYPE_I32;
+    desc.dims = 2;
+    desc.shape[0] = columns;
+    desc.shape[1] = rows;
+    desc.size_bytes = (uint64_t)columns * rows * sizeof(int32_t);
+    res = llm_tz_secure_tensor_create_internal(&ctx->tensors, &desc, output);
+    if (res != TEE_SUCCESS)
+        return res;
+    TEE_MemMove((*output)->row_scales, row_scales,
+                rows * sizeof(row_scales[0]));
+    (*output)->row_scale_count = rows;
+    (*output)->scale = row_scales[rows - 1];
+    return TEE_SUCCESS;
+}
+
+static TEE_Result tnb_quantize_f32_tensor(
+    const struct llm_tz_secure_tensor *input, uint32_t rows,
+    uint32_t row_elements, bool profile, int8_t **quantized,
+    size_t *quantized_size,
+    float row_scales[LLM_TZ_TNB_MAX_BATCH_ROWS])
+{
+    const float *source = NULL;
+    uint64_t quantize_start_us = 0;
+    size_t elements = 0;
+    size_t row = 0;
+
+    if (!input || input->desc.type != LLM_TZ_TENSOR_TYPE_F32 || !rows ||
+        rows > LLM_TZ_TNB_MAX_BATCH_ROWS || !row_elements || !quantized ||
+        !quantized_size || !row_scales ||
+        input->desc.size_bytes !=
+            (uint64_t)rows * row_elements * sizeof(float))
+        return LLM_TZ_ERR_BAD_SHAPE;
+    elements = (size_t)rows * row_elements;
+    *quantized = TEE_Malloc(elements, TEE_MALLOC_FILL_ZERO);
+    if (!*quantized)
+        return TEE_ERROR_OUT_OF_MEMORY;
+    *quantized_size = elements;
+    source = input->data;
+    if (profile)
+        quantize_start_us = ta_time_us();
+    for (row = 0; row < rows; ++row) {
+        size_t begin = row * row_elements;
+        size_t end = begin + row_elements;
+        size_t i = 0;
+        float amax = 0.0f;
+        float scale = 1.0f;
+
+        for (i = begin; i < end; ++i) {
+            float value = source[i] < 0.0f ? -source[i] : source[i];
+
+            if (value > amax)
+                amax = value;
+        }
+        scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+        row_scales[row] = scale;
+        for (i = begin; i < end; ++i) {
+            float value = source[i] * (1.0f / scale);
+
+            value += value >= 0.0f ? 0.5f : -0.5f;
+            if (value > 127.0f)
+                value = 127.0f;
+            if (value < -128.0f)
+                value = -128.0f;
+            (*quantized)[i] = (int8_t)value;
+        }
+    }
+    if (profile)
+        g_profile_tnb_matmul_quantize_us += ta_time_us() - quantize_start_us;
+    return TEE_SUCCESS;
+}
+
+static void tnb_free_quantized(int8_t **buffer, size_t *size)
+{
+    if (!buffer || !*buffer)
+        return;
+    TEE_MemFill(*buffer, 0, size ? *size : 0);
+    TEE_Free(*buffer);
+    *buffer = NULL;
+    if (size)
+        *size = 0;
+}
+
 static TEE_Result cmd_tnb_ffn_matmul(
     struct llm_tz_ta_session_ctx *ctx, uint32_t profile,
     llm_tz_tensor_handle input, uint32_t input_generation,
     uint32_t template_id, uint32_t flags, uint32_t weight_slot,
-    uint32_t weight_cookie, TEE_Param *weight,
+    uint32_t weight_cookie, bool direct_core, TEE_Param *weight,
     llm_tz_tensor_handle *output, uint32_t *output_generation,
     struct llm_tz_tnb_failure *failure)
 {
@@ -740,7 +866,8 @@ static TEE_Result cmd_tnb_ffn_matmul(
     TEE_MemFill(&request, 0, sizeof(request));
     request.version = 1;
     request.template_id = template_id;
-    request.flags = flags;
+    request.flags = flags |
+        (direct_core ? LLM_TZ_TNB_MATMUL_FLAG_DIRECT_CORE : 0);
     request.input = input;
     request.input_generation = input_generation;
     request.profile = profile;
@@ -767,18 +894,17 @@ static TEE_Result cmd_tnb_ffn_matmul(
 }
 
 static TEE_Result cmd_tnb_ffn(struct llm_tz_ta_session_ctx *ctx,
-                               uint32_t param_types, TEE_Param params[4])
+                               uint32_t param_types, TEE_Param params[4],
+                               bool direct_core)
 {
     struct llm_tz_tnb_ffn_request *request = params[0].memref.buffer;
     struct llm_tz_tnb_recover_request recover_request;
     TEE_Param child[4];
     llm_tz_tensor_handle matmul_output = 0;
     llm_tz_tensor_handle output = 0;
-    llm_tz_tensor_handle gate = 0;
     llm_tz_tensor_handle hidden = 0;
     uint32_t matmul_output_generation = 0;
     uint32_t output_generation = 0;
-    uint32_t gate_generation = 0;
     uint32_t hidden_generation = 0;
     struct llm_tz_tnb_failure failure;
     TEE_Result res;
@@ -791,102 +917,270 @@ static TEE_Result cmd_tnb_ffn(struct llm_tz_ta_session_ctx *ctx,
                         TEE_PARAM_TYPE_MEMREF_INPUT,
                         TEE_PARAM_TYPE_MEMREF_INPUT,
                         TEE_PARAM_TYPE_MEMREF_INPUT);
+    const uint32_t expected_full_cached =
+        TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INOUT,
+                        TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+                        TEE_PARAM_TYPE_NONE);
 
     TEE_MemFill(&failure, 0, sizeof(failure));
 
-    if (param_types == expected_full) {
+    if (param_types == expected_full || param_types == expected_full_cached) {
         uint32_t weight_cookie[LLM_TZ_FFN_TENSOR_COUNT] = { 0 };
+        void *weight[LLM_TZ_FFN_TENSOR_COUNT] = { 0 };
+        size_t weight_size[LLM_TZ_FFN_TENSOR_COUNT] = { 0 };
+        struct llm_tz_secure_tensor *input_tensor = NULL;
+        struct llm_tz_secure_tensor *gate_tensor = NULL;
+        struct llm_tz_secure_tensor *up_tensor = NULL;
+        struct llm_tz_secure_tensor *hidden_tensor = NULL;
+        struct llm_tz_secure_tensor *down_tensor = NULL;
+        struct tnb_ta_failure core_failure = { 0 };
+        float input_row_scales[LLM_TZ_TNB_MAX_BATCH_ROWS] = { 0 };
+        float hidden_row_scales[LLM_TZ_TNB_MAX_BATCH_ROWS] = { 0 };
+        int8_t *quantized_input = NULL;
+        int8_t *quantized_hidden = NULL;
+        size_t quantized_input_size = 0;
+        size_t quantized_hidden_size = 0;
+        uint32_t failure_stage = 0;
+        uint64_t direct_start_us = 0;
+        uint64_t phase_start_us = 0;
+        bool cached_weights = param_types == expected_full_cached;
         size_t n = 0;
 
         if (!request || params[0].memref.size != sizeof(*request) ||
             request->version != 1 ||
             request->stage != LLM_TZ_TNB_FFN_STAGE_FULL ||
-	    request->block_index >= LLM_TZ_MAX_FFN_BLOCKS ||
+            request->block_index >= LLM_TZ_MAX_FFN_BLOCKS ||
+            !request->input || !request->input_generation || !request->m ||
+            request->m > LLM_TZ_TNB_MAX_BATCH_ROWS ||
             request->intermediate || request->intermediate_generation ||
             request->weight_slot || request->weight_cookie ||
-            request->output || request->output_generation)
+            request->output || request->output_generation ||
+            !request->gate_scale_count || !request->up_scale_count ||
+            !request->down_scale_count ||
+            request->gate_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS ||
+            request->up_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS ||
+            request->down_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS)
             return TEE_ERROR_BAD_PARAMETERS;
         if (request->reserved[0] || request->reserved[1])
             return TEE_ERROR_BAD_PARAMETERS;
-        for (n = 1; n < TEE_NUM_PARAMS; n++) {
-            if (!params[n].memref.buffer ||
-                params[n].memref.size != 12582912 ||
-                ((vaddr_t)params[n].memref.buffer & 4095))
-                return TEE_ERROR_BAD_PARAMETERS;
+        res = tnb_check_scales(request->gate_scales,
+                               request->gate_scale_count, 6144);
+        if (res != TEE_SUCCESS)
+            return res;
+        res = tnb_check_scales(request->up_scales,
+                               request->up_scale_count, 6144);
+        if (res != TEE_SUCCESS)
+            return res;
+        res = tnb_check_scales(request->down_scales,
+                               request->down_scale_count, 2048);
+        if (res != TEE_SUCCESS)
+            return res;
+        if (!cached_weights) {
+            for (n = 1; n < TEE_NUM_PARAMS; n++) {
+                if (!params[n].memref.buffer ||
+                    params[n].memref.size != 12582912 ||
+                    ((vaddr_t)params[n].memref.buffer & 4095))
+                    return TEE_ERROR_BAD_PARAMETERS;
+                weight[n - 1] = params[n].memref.buffer;
+                weight_size[n - 1] = params[n].memref.size;
+            }
+        }
+        res = llm_tz_secure_tensor_lookup(
+            &ctx->tensors, request->input, request->input_generation,
+            LLM_TZ_TENSOR_FLAG_READ, &input_tensor);
+        if (res != TEE_SUCCESS)
+            return res;
+        if (input_tensor->desc.type != LLM_TZ_TENSOR_TYPE_F32 ||
+            input_tensor->desc.size_bytes !=
+                (uint64_t)request->m * 2048 * sizeof(float))
+            return LLM_TZ_ERR_BAD_SHAPE;
+        if (request->profile) {
+            g_profile_tnb_direct_ffn_calls++;
+            g_profile_tnb_direct_projection_calls += 3;
+            direct_start_us = ta_time_us();
         }
         for (n = 0; n < LLM_TZ_FFN_TENSOR_COUNT; n++) {
-            struct tnb_ta_ffn_slot_request slot_request;
-            TEE_Param slot_params[4] = { 0 };
-
             weight_cookie[n] = request->block_index *
                 LLM_TZ_FFN_TENSOR_COUNT + (uint32_t)n + 1;
-            TEE_MemFill(&slot_request, 0, sizeof(slot_request));
-            slot_request.version = 1;
-            slot_request.weight_slot = (uint32_t)n;
-            slot_request.weight_cookie = weight_cookie[n];
-            slot_params[0].memref.buffer = &slot_request;
-            slot_params[0].memref.size = sizeof(slot_request);
-            slot_params[1] = params[n + 1];
-            res = llm_tz_tnb_begin_ffn_slot(
-                &ctx->tnb,
-                TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
-                                TEE_PARAM_TYPE_MEMREF_INPUT,
-                                TEE_PARAM_TYPE_NONE,
-                                TEE_PARAM_TYPE_NONE),
-                slot_params);
-            if (res != TEE_SUCCESS) {
-                request->reserved[0] = 0x40000000u |
-                    ((uint32_t)n << 24);
-                request->reserved[1] = res;
-                goto full_fail;
-            }
         }
-        for (n = 0; n < LLM_TZ_FFN_TENSOR_COUNT; n++) {
-            TEE_Param stage_params[4] = { 0 };
 
-            request->stage = (uint32_t)n + 1;
-            request->weight_slot = (uint32_t)n + 1;
-            request->weight_cookie = weight_cookie[n];
-            request->intermediate =
-                n == 1 ? gate : n == 2 ? hidden : 0;
-            request->intermediate_generation =
-                n == 1 ? gate_generation :
-                n == 2 ? hidden_generation : 0;
-            request->output = 0;
-            request->output_generation = 0;
-            stage_params[0] = params[0];
-            stage_params[1] = params[n + 1];
-            res = cmd_tnb_ffn(ctx, expected, stage_params);
-            if (res != TEE_SUCCESS)
-                goto full_fail;
-            if (n == 0) {
-                gate = request->output;
-                gate_generation = request->output_generation;
-            } else if (n == 1) {
-                hidden = request->output;
-                hidden_generation = request->output_generation;
-                cmd_tnb_destroy_tensor(ctx, gate, gate_generation);
-                gate = 0;
-                gate_generation = 0;
-            } else {
-                output = request->output;
-                output_generation = request->output_generation;
-                cmd_tnb_destroy_tensor(ctx, hidden, hidden_generation);
-                hidden = 0;
-                hidden_generation = 0;
-            }
+        failure_stage = 1;
+        if (request->profile)
+            phase_start_us = ta_time_us();
+		res = cached_weights ? TEE_SUCCESS :
+		    llm_tz_tnb_core_prepare_ffn_slot_set(
+				&ctx->tnb_core, weight_cookie, weight, weight_size);
+        if (request->profile)
+            g_profile_tnb_direct_slot_set_us += ta_time_us() - phase_start_us;
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        if (request->profile)
+            phase_start_us = ta_time_us();
+        res = tnb_quantize_f32_tensor(
+            input_tensor, request->m, 2048, request->profile != 0,
+            &quantized_input, &quantized_input_size, input_row_scales);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        res = tnb_create_i32_tensor(ctx, 6144, request->m,
+                                    input_row_scales, &gate_tensor);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        res = tnb_create_i32_tensor(ctx, 6144, request->m,
+                                    input_row_scales, &up_tensor);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        if (request->profile) {
+            g_profile_tnb_direct_gate_up_prep_us +=
+                ta_time_us() - phase_start_us;
+            phase_start_us = ta_time_us();
         }
-        request->stage = LLM_TZ_TNB_FFN_STAGE_FULL;
-        request->intermediate = 0;
-        request->intermediate_generation = 0;
-        request->weight_slot = 0;
-        request->weight_cookie = 0;
+        failure_stage = 2;
+        TEE_MemFill(&core_failure, 0, sizeof(core_failure));
+		res = llm_tz_tnb_core_exec_gate_up(
+		    &ctx->tnb_core, request->m, weight_cookie,
+		    cached_weights, quantized_input, quantized_input_size,
+            gate_tensor->data, gate_tensor->desc.size_bytes,
+            up_tensor->data, up_tensor->desc.size_bytes, &core_failure);
+        tnb_free_quantized(&quantized_input, &quantized_input_size);
+        if (request->profile)
+            g_profile_tnb_direct_gate_up_us += ta_time_us() - phase_start_us;
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+
+        failure_stage = 3;
+        if (request->profile)
+            phase_start_us = ta_time_us();
+        TEE_MemFill(&recover_request, 0, sizeof(recover_request));
+        recover_request.version = 1;
+        recover_request.block_index = request->block_index;
+        recover_request.m = request->m;
+        recover_request.k = 2048;
+        recover_request.n = 6144;
+        recover_request.first_scale_count = request->gate_scale_count;
+        recover_request.second_scale_count = request->up_scale_count;
+        recover_request.first = request->input;
+        recover_request.first_generation = request->input_generation;
+        recover_request.second = gate_tensor->handle;
+        recover_request.second_generation = gate_tensor->generation;
+        recover_request.third = up_tensor->handle;
+        recover_request.third_generation = up_tensor->generation;
+        TEE_MemMove(recover_request.first_scales, request->gate_scales,
+                    sizeof(recover_request.first_scales));
+        TEE_MemMove(recover_request.second_scales, request->up_scales,
+                    sizeof(recover_request.second_scales));
+        TEE_MemFill(child, 0, sizeof(child));
+        child[0].memref.buffer = &recover_request;
+        child[0].memref.size = sizeof(recover_request);
+        res = cmd_tnb_recover_swiglu(
+            ctx, TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                 TEE_PARAM_TYPE_VALUE_OUTPUT,
+                                 TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+            child, request->profile);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        hidden = child[1].value.a;
+        hidden_generation = child[1].value.b;
+        tnb_destroy_output(&ctx->tensors, gate_tensor);
+        gate_tensor = NULL;
+        tnb_destroy_output(&ctx->tensors, up_tensor);
+        up_tensor = NULL;
+        res = llm_tz_secure_tensor_lookup(
+            &ctx->tensors, hidden, hidden_generation,
+            LLM_TZ_TENSOR_FLAG_READ, &hidden_tensor);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        if (request->profile) {
+            g_profile_tnb_direct_swiglu_us += ta_time_us() - phase_start_us;
+            phase_start_us = ta_time_us();
+        }
+        res = tnb_quantize_f32_tensor(
+            hidden_tensor, request->m, 6144, request->profile != 0,
+            &quantized_hidden, &quantized_hidden_size, hidden_row_scales);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        res = tnb_create_i32_tensor(ctx, 2048, request->m,
+                                    hidden_row_scales, &down_tensor);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        if (request->profile) {
+            g_profile_tnb_direct_down_prep_us +=
+                ta_time_us() - phase_start_us;
+            phase_start_us = ta_time_us();
+        }
+        failure_stage = 4;
+        TEE_MemFill(&core_failure, 0, sizeof(core_failure));
+        res = llm_tz_tnb_core_exec_down(
+            &ctx->tnb_core, request->m, weight_cookie[2],
+            quantized_hidden, quantized_hidden_size,
+            down_tensor->data, down_tensor->desc.size_bytes, &core_failure);
+        tnb_free_quantized(&quantized_hidden, &quantized_hidden_size);
+        if (request->profile)
+            g_profile_tnb_direct_down_us += ta_time_us() - phase_start_us;
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+
+        failure_stage = 5;
+        if (request->profile)
+            phase_start_us = ta_time_us();
+        TEE_MemFill(&recover_request, 0, sizeof(recover_request));
+        recover_request.version = 1;
+        recover_request.flags = TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT;
+        recover_request.block_index = request->block_index;
+        recover_request.m = request->m;
+        recover_request.k = 6144;
+        recover_request.n = 2048;
+        recover_request.second_scale_count = request->down_scale_count;
+        recover_request.first = hidden;
+        recover_request.first_generation = hidden_generation;
+        recover_request.second = down_tensor->handle;
+        recover_request.second_generation = down_tensor->generation;
+        TEE_MemMove(recover_request.second_scales, request->down_scales,
+                    sizeof(recover_request.second_scales));
+        TEE_MemFill(child, 0, sizeof(child));
+        child[0].memref.buffer = &recover_request;
+        child[0].memref.size = sizeof(recover_request);
+        res = cmd_tnb_recover_down(
+            ctx, TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+                                 TEE_PARAM_TYPE_VALUE_OUTPUT,
+                                 TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
+            child, request->profile);
+        if (res != TEE_SUCCESS)
+            goto full_fail;
+        output = child[1].value.a;
+        output_generation = child[1].value.b;
+        cmd_tnb_destroy_tensor(ctx, hidden, hidden_generation);
+        hidden = 0;
+        hidden_generation = 0;
+        hidden_tensor = NULL;
+        tnb_destroy_output(&ctx->tensors, down_tensor);
+        down_tensor = NULL;
         request->output = output;
         request->output_generation = output_generation;
+        if (request->profile) {
+            g_profile_tnb_direct_restore_down_us +=
+                ta_time_us() - phase_start_us;
+            g_profile_tnb_direct_ffn_total_us +=
+                ta_time_us() - direct_start_us;
+        }
         return TEE_SUCCESS;
 full_fail:
+        tnb_free_quantized(&quantized_input, &quantized_input_size);
+        tnb_free_quantized(&quantized_hidden, &quantized_hidden_size);
+        tnb_destroy_output(&ctx->tensors, down_tensor);
+        tnb_destroy_output(&ctx->tensors, up_tensor);
+        tnb_destroy_output(&ctx->tensors, gate_tensor);
         cmd_tnb_destroy_tensor(ctx, hidden, hidden_generation);
-        cmd_tnb_destroy_tensor(ctx, gate, gate_generation);
+        cmd_tnb_destroy_tensor(ctx, output, output_generation);
+        request->reserved[0] = 0x40000000u |
+            ((failure_stage & 0x3fu) << 24);
+        request->reserved[1] = res;
+        if (core_failure.version == TNB_TA_FAILURE_VERSION) {
+            request->reserved[0] |=
+                (core_failure.phase & 0xffu) << 16 |
+                (core_failure.state & 0xffu) << 8 |
+                (core_failure.fault & 0xffu);
+            request->reserved[1] = core_failure.npu_raw_status;
+        }
         request->stage = LLM_TZ_TNB_FFN_STAGE_FULL;
         request->intermediate = 0;
         request->intermediate_generation = 0;
@@ -894,6 +1188,10 @@ full_fail:
         request->weight_cookie = 0;
         request->output = 0;
         request->output_generation = 0;
+        if (request->profile)
+            g_profile_tnb_direct_ffn_total_us +=
+                ta_time_us() - direct_start_us;
+        (void)llm_tz_tnb_core_abort(&ctx->tnb_core);
         (void)llm_tz_tnb_abort(&ctx->tnb);
         return res;
     }
@@ -929,7 +1227,7 @@ full_fail:
             ctx, request->profile, request->input,
             request->input_generation, TNB_TA_TEMPLATE_LINEAR_2048X6144,
             TNB_TA_MATMUL_FLAG_CHAIN_BEGIN, request->weight_slot,
-            request->weight_cookie, &params[1], &output,
+            request->weight_cookie, direct_core, &params[1], &output,
             &output_generation, &failure);
         if (res != TEE_SUCCESS)
             goto fail;
@@ -946,7 +1244,7 @@ full_fail:
             ctx, request->profile, request->input,
             request->input_generation, TNB_TA_TEMPLATE_LINEAR_2048X6144,
             TNB_TA_MATMUL_FLAG_CHAIN_CONTINUE, request->weight_slot,
-            request->weight_cookie, &params[1], &matmul_output,
+            request->weight_cookie, direct_core, &params[1], &matmul_output,
             &matmul_output_generation, &failure);
         if (res != TEE_SUCCESS)
             goto fail;
@@ -975,7 +1273,7 @@ full_fail:
             ctx, TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
                                  TEE_PARAM_TYPE_VALUE_OUTPUT,
                                  TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
-            child);
+            child, request->profile);
         if (res != TEE_SUCCESS)
             goto fail;
         output = child[1].value.a;
@@ -990,7 +1288,7 @@ full_fail:
             request->intermediate_generation,
             TNB_TA_TEMPLATE_LINEAR_6144X2048,
             TNB_TA_MATMUL_FLAG_CHAIN_END, request->weight_slot,
-            request->weight_cookie, &params[1], &matmul_output,
+            request->weight_cookie, direct_core, &params[1], &matmul_output,
             &matmul_output_generation, &failure);
         if (res != TEE_SUCCESS)
             goto fail;
@@ -1015,7 +1313,7 @@ full_fail:
             ctx, TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
                                  TEE_PARAM_TYPE_VALUE_OUTPUT,
                                  TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE),
-            child);
+            child, request->profile);
         if (res != TEE_SUCCESS)
             goto fail;
         output = child[1].value.a;
@@ -1037,7 +1335,92 @@ fail:
     }
     cmd_tnb_destroy_tensor(ctx, output, output_generation);
     cmd_tnb_destroy_tensor(ctx, matmul_output, matmul_output_generation);
+    if (direct_core)
+        (void)llm_tz_tnb_core_abort(&ctx->tnb_core);
     (void)llm_tz_tnb_abort(&ctx->tnb);
+    return res;
+}
+
+static TEE_Result cmd_tnb_ffn_io(struct llm_tz_ta_session_ctx *ctx,
+                                 uint32_t param_types, TEE_Param params[4])
+{
+    const uint32_t expected =
+        TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INOUT,
+                        TEE_PARAM_TYPE_MEMREF_INPUT,
+                        TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                        TEE_PARAM_TYPE_NONE);
+    struct llm_tz_tnb_ffn_request *request = params[0].memref.buffer;
+    struct llm_tz_secure_tensor *input = NULL;
+    struct llm_tz_secure_tensor *output = NULL;
+    struct llm_tz_tensor_desc desc;
+    TEE_Param child[4] = { 0 };
+    TEE_Result res = TEE_SUCCESS;
+    size_t input_size = 0;
+    size_t output_size = 0;
+
+    if (!ctx || param_types != expected || !request ||
+        params[0].memref.size != sizeof(*request) ||
+        request->version != 1 ||
+        request->stage != LLM_TZ_TNB_FFN_STAGE_FULL ||
+        !request->m || request->m > LLM_TZ_TNB_MAX_BATCH_ROWS ||
+        request->input || request->input_generation ||
+        request->intermediate || request->intermediate_generation ||
+        request->output || request->output_generation ||
+        request->weight_slot || request->weight_cookie ||
+        request->reserved[0] || request->reserved[1] ||
+        !params[1].memref.buffer || !params[2].memref.buffer)
+        return TEE_ERROR_BAD_PARAMETERS;
+    input_size = (size_t)request->m * 2048u * sizeof(float);
+    output_size = input_size;
+    if (params[1].memref.size != input_size ||
+        params[2].memref.size != output_size)
+        return TEE_ERROR_BAD_PARAMETERS;
+
+    TEE_MemFill(&desc, 0, sizeof(desc));
+    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
+    desc.flags = LLM_TZ_TENSOR_FLAG_READ;
+    desc.type = LLM_TZ_TENSOR_TYPE_F32;
+    desc.dims = 2;
+    desc.shape[0] = 2048;
+    desc.shape[1] = request->m;
+    desc.size_bytes = input_size;
+    res = llm_tz_secure_tensor_create_internal(&ctx->tensors, &desc, &input);
+    if (res)
+        goto out;
+    TEE_MemMove(input->data, params[1].memref.buffer, input_size);
+    request->input = input->handle;
+    request->input_generation = input->generation;
+
+    child[0] = params[0];
+    res = cmd_tnb_ffn(ctx,
+        TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INOUT,
+                        TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+                        TEE_PARAM_TYPE_NONE), child, false);
+    if (res)
+        goto out;
+    res = llm_tz_secure_tensor_lookup(
+        &ctx->tensors, request->output, request->output_generation,
+        LLM_TZ_TENSOR_FLAG_EXPORT, &output);
+    if (res)
+        goto out;
+    if (output->desc.type != LLM_TZ_TENSOR_TYPE_F32 ||
+        output->desc.size_bytes != output_size) {
+        res = LLM_TZ_ERR_BAD_SHAPE;
+        goto out;
+    }
+    TEE_MemMove(params[2].memref.buffer, output->data, output_size);
+    params[2].memref.size = output_size;
+
+out:
+    cmd_tnb_destroy_tensor(ctx, request ? request->output : 0,
+                           request ? request->output_generation : 0);
+    tnb_destroy_output(&ctx->tensors, input);
+    if (request) {
+        request->input = 0;
+        request->input_generation = 0;
+        request->output = 0;
+        request->output_generation = 0;
+    }
     return res;
 }
 
@@ -1633,6 +2016,7 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         uint32_t chain_flags = 0;
         uint32_t profile = 0;
         bool slot_mode = false;
+        bool direct_core = false;
         uint64_t cmd_start_us = 0;
         uint64_t quantize_start_us = 0;
         TEE_Result res;
@@ -1644,7 +2028,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
             return TEE_ERROR_BAD_PARAMETERS;
         if (!request || params[0].memref.size != sizeof(*request) ||
             request->version != 1 ||
-            request->flags & ~TNB_TA_MATMUL_FLAGS_MASK ||
+            request->flags & ~(TNB_TA_MATMUL_FLAGS_MASK |
+                               LLM_TZ_TNB_MATMUL_FLAG_DIRECT_CORE) ||
             request->reserved || request->weight_slot >
                 TNB_TA_FFN_WEIGHT_SLOT_COUNT ||
             ((!request->weight_slot) != (!request->weight_cookie)) ||
@@ -1657,11 +2042,18 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         params[3].memref.size = sizeof(*failure);
         profile = request->profile != 0;
         slot_mode = request->weight_slot != 0;
+        direct_core = (request->flags &
+                       LLM_TZ_TNB_MATMUL_FLAG_DIRECT_CORE) != 0;
+        if (direct_core && !slot_mode)
+            return TEE_ERROR_BAD_PARAMETERS;
         chain_flags = request->flags & TNB_TA_MATMUL_CHAIN_FLAGS;
         if (chain_flags && (chain_flags & (chain_flags - 1)))
             return TEE_ERROR_BAD_PARAMETERS;
         if (profile) {
-            g_profile_tnb_matmul_calls++;
+            if (direct_core)
+                g_profile_tnb_direct_projection_calls++;
+            else
+                g_profile_tnb_matmul_calls++;
             cmd_start_us = ta_time_us();
         }
         res = llm_tz_secure_tensor_lookup(&ctx->tensors,
@@ -1810,11 +2202,23 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                         (uint8_t *)output->data + row * output_row_size;
                     tnb_params[3].memref.size = output_row_size;
                 }
-                if (profile) {
+                if (profile && !direct_core) {
                     g_profile_tnb_matmul_child_calls++;
                     child_start_us = ta_time_us();
                 }
-                if (slot_mode) {
+                if (direct_core) {
+                    size_t direct_output_size = output_row_size;
+
+                    res = llm_tz_tnb_core_matmul_slot(
+                        &ctx->tnb_core, request->template_id, child_flags,
+                        request->weight_slot - 1, request->weight_cookie,
+                        tnb_params[1].memref.buffer,
+                        tnb_params[1].memref.size,
+                        tnb_params[2].memref.buffer, &direct_output_size,
+                        &child_report);
+                    tnb_params[2].memref.size = direct_output_size;
+                    child_failure = &child_report;
+                } else if (slot_mode) {
                     res = llm_tz_tnb_matmul_slot(&ctx->tnb,
                         TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
                                         TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -1832,7 +2236,7 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
                     child_failure = (struct tnb_ta_failure *)
                         tnb_params[3].memref.buffer;
                 }
-                if (profile)
+                if (profile && !direct_core)
                     g_profile_tnb_matmul_child_us += ta_time_us() - child_start_us;
                 if (res != TEE_SUCCESS) {
                     if (child_failure->version == TNB_TA_FAILURE_VERSION) {
@@ -1880,6 +2284,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx,
         }
         if (res != TEE_SUCCESS) {
 matmul_fail:
+            if (direct_core)
+                (void)llm_tz_tnb_core_abort(&ctx->tnb_core);
             (void)llm_tz_tnb_abort(&ctx->tnb);
             if (quantized) {
                 TEE_MemFill(quantized, 0, npu_input_size);
@@ -1903,36 +2309,64 @@ matmul_fail:
         }
         params[2].value.a = output->handle;
         params[2].value.b = output->generation;
-        if (profile)
+        if (profile && !direct_core)
             g_profile_tnb_matmul_total_us += ta_time_us() - cmd_start_us;
         return TEE_SUCCESS;
     }
     case LLM_TZ_CMD_TNB_RECOVER_SWIGLU:
         return cmd_tnb_recover_swiglu(
             (struct llm_tz_ta_session_ctx *)sess_ctx,
-            param_types, params);
+            param_types, params, 0);
     case LLM_TZ_CMD_TNB_RECOVER_DOWN:
         return cmd_tnb_recover_down(
             (struct llm_tz_ta_session_ctx *)sess_ctx,
-            param_types, params);
+            param_types, params, 0);
     case LLM_TZ_CMD_TNB_ABORT:
+    {
+        struct llm_tz_ta_session_ctx *ctx = sess_ctx;
+        TEE_Result direct_res = TEE_SUCCESS;
+        TEE_Result child_res = TEE_SUCCESS;
+
         if (param_types != TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE,
                                            TEE_PARAM_TYPE_NONE,
                                            TEE_PARAM_TYPE_NONE,
                                            TEE_PARAM_TYPE_NONE))
             return TEE_ERROR_BAD_PARAMETERS;
-        return llm_tz_tnb_abort(
-            &((struct llm_tz_ta_session_ctx *)sess_ctx)->tnb);
+        direct_res = llm_tz_tnb_core_abort(&ctx->tnb_core);
+        child_res = llm_tz_tnb_abort(&ctx->tnb);
+        return direct_res ? direct_res : child_res;
+    }
     case LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR:
         return llm_tz_tnb_diag_single_linear(
             &((struct llm_tz_ta_session_ctx *)sess_ctx)->tnb,
             param_types, params);
     case LLM_TZ_CMD_TNB_GET_PROFILE:
-        return llm_tz_tnb_get_profile(
-            &((struct llm_tz_ta_session_ctx *)sess_ctx)->tnb,
-            param_types, params);
+    {
+        struct llm_tz_ta_session_ctx *ctx = sess_ctx;
+        const uint32_t expected =
+            TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                            TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+                            TEE_PARAM_TYPE_NONE);
+
+        if (param_types != expected || !params[0].memref.buffer ||
+            params[0].memref.size < sizeof(struct tnb_ta_profile))
+            return TEE_ERROR_BAD_PARAMETERS;
+        if (llm_tz_tnb_core_is_open(&ctx->tnb_core)) {
+            TEE_Result res = llm_tz_tnb_core_get_profile(
+                &ctx->tnb_core, params[0].memref.buffer);
+
+            if (!res)
+                params[0].memref.size = sizeof(struct tnb_ta_profile);
+            return res;
+        }
+        return llm_tz_tnb_get_profile(&ctx->tnb, param_types, params);
+    }
     case LLM_TZ_CMD_TNB_FFN:
         return cmd_tnb_ffn(
+            (struct llm_tz_ta_session_ctx *)sess_ctx,
+            param_types, params, false);
+    case LLM_TZ_CMD_TNB_FFN_IO:
+        return cmd_tnb_ffn_io(
             (struct llm_tz_ta_session_ctx *)sess_ctx,
             param_types, params);
     default:
