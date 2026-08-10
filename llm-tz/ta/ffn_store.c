@@ -1343,6 +1343,7 @@ static TEE_Result restore_swiglu_fm_rank8(const struct llm_tz_ffn_tensor_meta *g
                                           const float *gate_public, uint32_t gate_size,
                                           const float *up_public, uint32_t up_size,
                                           float *hidden, uint32_t hidden_size,
+                                          float *up_real_override,
                                           uint32_t profile)
 {
     uint32_t m;
@@ -1364,9 +1365,13 @@ static TEE_Result restore_swiglu_fm_rank8(const struct llm_tz_ffn_tensor_meta *g
         return LLM_TZ_ERR_BAD_SHAPE;
     }
 
-    res = ensure_swiglu_up_scratch(up_size, &up_real, profile);
-    if (res != TEE_SUCCESS) {
-        return res;
+    if (up_real_override) {
+        up_real = up_real_override;
+    } else {
+        res = ensure_swiglu_up_scratch(up_size, &up_real, profile);
+        if (res != TEE_SUCCESS) {
+            return res;
+        }
     }
 
     res = restore_linear(gate, block_index, x, x_size, gate_public, gate_size, hidden, hidden_size, profile);
@@ -1428,6 +1433,7 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
                                        gate_public, gate_size,
                                        up_public, up_size,
                                        hidden, hidden_size,
+                                       NULL,
                                        profile);
     }
     gate_real = TEE_Malloc(gate_size, 0);
@@ -1459,6 +1465,68 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
 
     TEE_Free(gate_real);
     TEE_Free(up_real);
+    return res;
+}
+
+TEE_Result llm_tz_ffn_restore_swiglu_inplace(
+    const struct llm_tz_ffn_meta *meta,
+    const float *x, uint32_t x_size,
+    float *gate, uint32_t gate_size,
+    float *up, uint32_t up_size,
+    uint32_t profile)
+{
+    const struct llm_tz_ffn_tensor_meta *gate_meta;
+    const struct llm_tz_ffn_tensor_meta *up_meta;
+    uint32_t m;
+    uint64_t start_us = 0;
+    TEE_Result res;
+
+    if (!meta || !x || !gate || !up) {
+        return LLM_TZ_ERR_BAD_FORMAT;
+    }
+    gate_meta = &meta->tensors[0];
+    up_meta = &meta->tensors[1];
+    if (profile) {
+        g_profile_swiglu_calls++;
+    }
+    if (swiglu_fm_rank8_supported(gate_meta, up_meta)) {
+        return restore_swiglu_fm_rank8(gate_meta, up_meta,
+                                       meta->block_index,
+                                       x, x_size,
+                                       gate, gate_size,
+                                       up, up_size,
+                                       gate, gate_size,
+                                       up,
+                                       profile);
+    }
+    if (gate_meta->k != up_meta->k || gate_meta->n != up_meta->n ||
+        x_size % (gate_meta->k * sizeof(float)) != 0) {
+        return LLM_TZ_ERR_BAD_SHAPE;
+    }
+    m = x_size / (gate_meta->k * sizeof(float));
+    if (!m || gate_size != (uint64_t)m * gate_meta->n * sizeof(float) ||
+        up_size != (uint64_t)m * up_meta->n * sizeof(float)) {
+        return LLM_TZ_ERR_BAD_SHAPE;
+    }
+    res = restore_linear(gate_meta, meta->block_index,
+                         x, x_size, gate, gate_size,
+                         gate, gate_size, profile);
+    if (res == TEE_SUCCESS) {
+        res = restore_linear(up_meta, meta->block_index,
+                             x, x_size, up, up_size,
+                             up, up_size, profile);
+    }
+    if (res == TEE_SUCCESS) {
+        if (profile) {
+            start_us = tee_time_us();
+        }
+        for (uint32_t i = 0; i < m * gate_meta->n; ++i) {
+            gate[i] = silu(gate[i]) * up[i];
+        }
+        if (profile) {
+            g_profile_swiglu_silu_us += tee_time_us() - start_us;
+        }
+    }
     return res;
 }
 

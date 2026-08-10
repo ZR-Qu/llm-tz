@@ -492,13 +492,17 @@ static TEE_Result tnb_check_scales(
     return total == n ? TEE_SUCCESS : LLM_TZ_ERR_BAD_SHAPE;
 }
 
-static void tnb_dequantize_i32(const struct llm_tz_secure_tensor *raw,
-                               const struct llm_tz_tnb_scale_segment *scales,
-                               uint32_t scale_count,
-                               uint32_t m, uint32_t n,
-                               float *output)
+static void tnb_dequantize_i32_inplace(
+    struct llm_tz_secure_tensor *raw,
+    const struct llm_tz_tnb_scale_segment *scales,
+    uint32_t scale_count, uint32_t m, uint32_t n, uint32_t flags)
 {
-    const int32_t *source = raw->data;
+    union tnb_i32_f32_word {
+        uint32_t bits;
+        int32_t quantized;
+        float value;
+    } word;
+    uint32_t *words = raw->data;
     size_t row;
     uint32_t segment;
     uint32_t offset = 0;
@@ -513,11 +517,19 @@ static void tnb_dequantize_i32(const struct llm_tz_secure_tensor *raw,
             float scale = input_scale * scales[segment].scale;
             for (column = 0; column < scales[segment].n; ++column) {
                 size_t index = row * n + offset + column;
-                output[index] = (float)source[index] * scale;
+
+                word.bits = words[index];
+                word.value = (float)word.quantized * scale;
+                words[index] = word.bits;
             }
             offset += scales[segment].n;
         }
     }
+    raw->desc.type = LLM_TZ_TENSOR_TYPE_F32;
+    raw->desc.flags = flags;
+    TEE_MemFill(raw->row_scales, 0, sizeof(raw->row_scales));
+    raw->row_scale_count = 0;
+    raw->scale = 1.0f;
 }
 
 static void tnb_destroy_output(struct llm_tz_secure_tensor_pool *pool,
@@ -543,11 +555,7 @@ static TEE_Result cmd_tnb_recover_swiglu(
     struct llm_tz_secure_tensor *x = NULL;
     struct llm_tz_secure_tensor *gate = NULL;
     struct llm_tz_secure_tensor *up = NULL;
-    struct llm_tz_secure_tensor *output = NULL;
     struct llm_tz_ffn_meta meta;
-    struct llm_tz_tensor_desc desc;
-    float *gate_public = NULL;
-    float *up_public = NULL;
     TEE_Result res;
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
                                              TEE_PARAM_TYPE_VALUE_OUTPUT,
@@ -596,55 +604,22 @@ static TEE_Result cmd_tnb_recover_swiglu(
     res = llm_tz_ffn_store_read_meta(request->block_index, &meta);
     if (res != TEE_SUCCESS)
         return res;
-    gate_public = TEE_Malloc((size_t)request->m * request->n * sizeof(float),
-                             TEE_MALLOC_FILL_ZERO);
-    up_public = TEE_Malloc((size_t)request->m * request->n * sizeof(float),
-                           TEE_MALLOC_FILL_ZERO);
-    if (!gate_public || !up_public) {
-        res = TEE_ERROR_OUT_OF_MEMORY;
-        goto out;
-    }
-    tnb_dequantize_i32(gate, request->first_scales,
-                       request->first_scale_count, request->m, request->n,
-                       gate_public);
-    tnb_dequantize_i32(up, request->second_scales,
-                       request->second_scale_count, request->m, request->n,
-                       up_public);
-    TEE_MemFill(&desc, 0, sizeof(desc));
-    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
-    desc.flags = LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_WRITE;
-    if (request->flags & TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT)
-        desc.flags |= LLM_TZ_TENSOR_FLAG_EXPORT;
-    desc.type = LLM_TZ_TENSOR_TYPE_F32;
-    desc.dims = 2;
-    desc.shape[0] = request->n;
-    desc.shape[1] = request->m;
-    desc.size_bytes = (uint64_t)request->m * request->n * sizeof(float);
-    res = llm_tz_secure_tensor_create_internal(&ctx->tensors, &desc, &output);
-    if (res != TEE_SUCCESS)
-        goto out;
-    res = llm_tz_ffn_restore_swiglu(
+    tnb_dequantize_i32_inplace(
+        gate, request->first_scales, request->first_scale_count,
+        request->m, request->n,
+        LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_WRITE);
+    tnb_dequantize_i32_inplace(
+        up, request->second_scales, request->second_scale_count,
+        request->m, request->n,
+        LLM_TZ_TENSOR_FLAG_READ | LLM_TZ_TENSOR_FLAG_WRITE);
+    res = llm_tz_ffn_restore_swiglu_inplace(
         &meta, x->data, x->desc.size_bytes,
-        gate_public, desc.size_bytes,
-        up_public, desc.size_bytes,
-        output->data, output->desc.size_bytes, profile);
-    if (res != TEE_SUCCESS) {
-        tnb_destroy_output(&ctx->tensors, output);
-        output = NULL;
-        goto out;
-    }
-    output->scale = 1.0f;
-    params[1].value.a = output->handle;
-    params[1].value.b = output->generation;
-out:
-    if (gate_public) {
-        TEE_MemFill(gate_public, 0, (size_t)request->m * request->n * sizeof(float));
-        TEE_Free(gate_public);
-    }
-    if (up_public) {
-        TEE_MemFill(up_public, 0, (size_t)request->m * request->n * sizeof(float));
-        TEE_Free(up_public);
-    }
+        gate->data, gate->desc.size_bytes,
+        up->data, up->desc.size_bytes, profile);
+    if (res != TEE_SUCCESS)
+        return res;
+    params[1].value.a = gate->handle;
+    params[1].value.b = gate->generation;
     return res;
 }
 
@@ -655,10 +630,7 @@ static TEE_Result cmd_tnb_recover_down(
     const struct llm_tz_tnb_recover_request *request = params[0].memref.buffer;
     struct llm_tz_secure_tensor *hidden = NULL;
     struct llm_tz_secure_tensor *down = NULL;
-    struct llm_tz_secure_tensor *output = NULL;
     struct llm_tz_ffn_meta meta;
-    struct llm_tz_tensor_desc desc;
-    float *down_public = NULL;
     TEE_Result res;
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
                                              TEE_PARAM_TYPE_VALUE_OUTPUT,
@@ -697,41 +669,20 @@ static TEE_Result cmd_tnb_recover_down(
     res = llm_tz_ffn_store_read_meta(request->block_index, &meta);
     if (res != TEE_SUCCESS)
         return res;
-    down_public = TEE_Malloc((size_t)request->m * request->n * sizeof(float),
-                             TEE_MALLOC_FILL_ZERO);
-    if (!down_public)
-        return TEE_ERROR_OUT_OF_MEMORY;
-    tnb_dequantize_i32(down, request->second_scales,
-                       request->second_scale_count, request->m, request->n,
-                       down_public);
-    TEE_MemFill(&desc, 0, sizeof(desc));
-    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
-    desc.flags = LLM_TZ_TENSOR_FLAG_WRITE;
-    if (request->flags & TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT)
-        desc.flags |= LLM_TZ_TENSOR_FLAG_EXPORT;
-    desc.type = LLM_TZ_TENSOR_TYPE_F32;
-    desc.dims = 2;
-    desc.shape[0] = request->n;
-    desc.shape[1] = request->m;
-    desc.size_bytes = (uint64_t)request->m * request->n * sizeof(float);
-    res = llm_tz_secure_tensor_create_internal(&ctx->tensors, &desc, &output);
+    tnb_dequantize_i32_inplace(
+        down, request->second_scales, request->second_scale_count,
+        request->m, request->n,
+        LLM_TZ_TENSOR_FLAG_WRITE |
+        ((request->flags & TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT) ?
+         LLM_TZ_TENSOR_FLAG_EXPORT : 0));
+    res = llm_tz_ffn_restore_down(
+        &meta, hidden->data, hidden->desc.size_bytes,
+        down->data, down->desc.size_bytes,
+        down->data, down->desc.size_bytes, profile);
     if (res == TEE_SUCCESS) {
-        res = llm_tz_ffn_restore_down(
-            &meta, hidden->data, hidden->desc.size_bytes,
-            down_public, desc.size_bytes,
-                                  output->data, output->desc.size_bytes,
-                                  profile);
-        if (res != TEE_SUCCESS) {
-            tnb_destroy_output(&ctx->tensors, output);
-            output = NULL;
-        } else {
-            output->scale = 1.0f;
-            params[1].value.a = output->handle;
-            params[1].value.b = output->generation;
-        }
+        params[1].value.a = down->handle;
+        params[1].value.b = down->generation;
     }
-    TEE_MemFill(down_public, 0, (size_t)request->m * request->n * sizeof(float));
-    TEE_Free(down_public);
     return res;
 }
 
@@ -1080,7 +1031,9 @@ static TEE_Result cmd_tnb_ffn(struct llm_tz_ta_session_ctx *ctx,
             goto full_fail;
         hidden = child[1].value.a;
         hidden_generation = child[1].value.b;
-        tnb_destroy_output(&ctx->tensors, gate_tensor);
+        if (!gate_tensor || hidden != gate_tensor->handle ||
+            hidden_generation != gate_tensor->generation)
+            tnb_destroy_output(&ctx->tensors, gate_tensor);
         gate_tensor = NULL;
         tnb_destroy_output(&ctx->tensors, up_tensor);
         up_tensor = NULL;
@@ -1152,7 +1105,9 @@ static TEE_Result cmd_tnb_ffn(struct llm_tz_ta_session_ctx *ctx,
         hidden = 0;
         hidden_generation = 0;
         hidden_tensor = NULL;
-        tnb_destroy_output(&ctx->tensors, down_tensor);
+        if (!down_tensor || output != down_tensor->handle ||
+            output_generation != down_tensor->generation)
+            tnb_destroy_output(&ctx->tensors, down_tensor);
         down_tensor = NULL;
         request->output = output;
         request->output_generation = output_generation;
@@ -1318,6 +1273,11 @@ full_fail:
             goto fail;
         output = child[1].value.a;
         output_generation = child[1].value.b;
+    }
+    if (output == matmul_output &&
+        output_generation == matmul_output_generation) {
+        matmul_output = 0;
+        matmul_output_generation = 0;
     }
     cmd_tnb_destroy_tensor(ctx, matmul_output, matmul_output_generation);
     request->output = output;

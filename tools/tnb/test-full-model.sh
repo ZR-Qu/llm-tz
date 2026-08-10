@@ -85,7 +85,7 @@ printf '%s  %s\n' \
     8da7bbbeb26ccc96918c66fc11058a5a0b6dcbe5fb798a4f700bb1fed5e99cc2 "$bin/llama-cli" \
     ce8a00df6d048fe53587ad13a05816b252366cf40676b56cba8ea6da683d1782 "$bin/libggml-rknpu2.so.0.9.11" \
     6e3337bb3782f42f75078ad6c5650faf463ed34335260cdba9f2dd17f3914b9b "$bin/libllama.so.0.0.8710" \
-    a2578ae6344d8eea06f359f5388d2a9ce337a1d67ac4e5dc4bedccce3be17f60 "$ta" \
+    e9ce89e84fe6786bbd6016dd0ec033d2a2dcadbe594fa7424ad21b7c56ee7320 "$ta" \
     34ce6c7f036605e1a81a3ff95530e4cbcc1ad8cabd68036a5d3ec36c31c63f02 "$tnb_ta" \
     74dec70a96dd43d35188e50a55e39582a5463152883b37af6b85d1ed5bbff0b2 "$model" \
     f92f1a7b828d59d3b0ba3cb3b5e93a17ea91957737e6e6cbcc6964be1a075e11 "$meta" |
