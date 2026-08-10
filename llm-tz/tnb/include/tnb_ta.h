@@ -107,7 +107,7 @@ struct tnb_ta_selftest_request {
 #define TNB_TA_CAP_PROFILE (1u << 17)
 #define TNB_TA_CAP_FFN_WEIGHT_SLOTS (1u << 18)
 
-#define TNB_TA_PROFILE_VERSION 1
+#define TNB_TA_PROFILE_VERSION 4
 
 struct tnb_ta_profile {
 	uint32_t version;
@@ -132,6 +132,16 @@ struct tnb_ta_profile {
 	uint64_t slot_prepare_cached_calls;
 	uint64_t slot_repatch_calls;
 	uint64_t slot_repatch_ticks;
+	uint64_t slot_set_calls;
+	uint64_t slot_set_ticks;
+	uint64_t slot_select_calls;
+	uint64_t slot_select_ticks;
+	uint64_t fused_slot_select_calls;
+	uint64_t fused_slot_select_ticks;
+	uint64_t chain_calls;
+	uint64_t chain_ticks;
+	uint64_t chain_jobs;
+	uint64_t chain_rows;
 };
 
 #define TNB_TA_FAILURE_VERSION 2

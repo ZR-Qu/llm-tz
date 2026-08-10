@@ -692,14 +692,10 @@ static int llm_tz_tnb_run_chunk(
     const int fused_ffn_mode = llm_tz_tnb_fused_ffn_mode();
     int rc = -1;
 
-    if (llm_tz_client_tnb_import_f32(input, rows * 2048,
-                                     &x, &x_generation) != 0) {
-        goto out;
-    }
     if (fused_ffn_mode) {
-        if (llm_tz_client_tnb_ffn(
+        if (llm_tz_client_tnb_ffn_io(
                 (uint32_t) fused_ffn_mode, block_index, rows,
-                x, x_generation,
+                input,
                 gate_weight, gate_weight_size,
                 gate_scales.data(), (uint32_t) gate_scales.size(),
                 up_weight, up_weight_size,
@@ -710,6 +706,10 @@ static int llm_tz_tnb_run_chunk(
             goto out;
         }
         rc = 0;
+        goto out;
+    }
+    if (llm_tz_client_tnb_import_f32(input, rows * 2048,
+                                     &x, &x_generation) != 0) {
         goto out;
     }
     if (

@@ -305,6 +305,12 @@ if [[ "$MODE" == "tee" ]]; then
   if [[ -n "${LLM_TZ_TNB_REAL:-}" ]]; then
     tee_env+=(LLM_TZ_TNB_REAL="$LLM_TZ_TNB_REAL")
   fi
+  if [[ -n "${LLM_TZ_TNB_FUSED_FFN:-}" ]]; then
+    tee_env+=(LLM_TZ_TNB_FUSED_FFN="$LLM_TZ_TNB_FUSED_FFN")
+  fi
+  if [[ -n "${LLM_TZ_TNB_LAYER_PROFILE:-}" ]]; then
+    tee_env+=(LLM_TZ_TNB_LAYER_PROFILE="$LLM_TZ_TNB_LAYER_PROFILE")
+  fi
   if [[ -n "${LLM_TZ_PROFILE:-}" ]]; then
     tee_env+=(LLM_TZ_PROFILE="$LLM_TZ_PROFILE")
   fi

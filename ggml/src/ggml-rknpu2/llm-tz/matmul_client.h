@@ -73,6 +73,19 @@ int llm_tz_client_tnb_ffn(
     const struct llm_tz_tnb_scale_segment *down_scales,
     uint32_t down_scale_count,
     float *output, size_t output_size);
+int llm_tz_client_tnb_ffn_io(
+    uint32_t mode, uint32_t block_index, uint32_t rows,
+    const float *input,
+    const void *gate_weight, size_t gate_weight_size,
+    const struct llm_tz_tnb_scale_segment *gate_scales,
+    uint32_t gate_scale_count,
+    const void *up_weight, size_t up_weight_size,
+    const struct llm_tz_tnb_scale_segment *up_scales,
+    uint32_t up_scale_count,
+    const void *down_weight, size_t down_weight_size,
+    const struct llm_tz_tnb_scale_segment *down_scales,
+    uint32_t down_scale_count,
+    float *output, size_t output_size);
 int llm_tz_client_tnb_abort(void);
 int llm_tz_client_tnb_recover_swiglu(
     uint32_t block_index, uint32_t m, uint32_t k, uint32_t n,

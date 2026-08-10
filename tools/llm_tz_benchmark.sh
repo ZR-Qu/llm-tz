@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_benchmark.sh --mode baseline|public-only|tee [options]
+Usage: tools/llm_tz_benchmark.sh --mode baseline|public-only|tee|current-legacy|current-tnb [options]
 
 Metric scope:
   ttft_ms is llama.cpp internal prompt_ms: runtime prompt processing to first
@@ -11,7 +11,7 @@ Metric scope:
   and RKNPU protection initialization.
 
 Options:
-  --policy-id ID        policy id for tee mode (default: qwen3-1.7b-v2.10)
+  --policy-id ID        policy id for tee mode (default: qwen3-1.7b-v2.13-eval)
   --policy PATH         policy path for public-only source-tree testing
   --prompt TEXT         prompt text (default: Hello)
   -n, --n-predict N     number of tokens to generate (default: 16)
@@ -24,7 +24,8 @@ EOF
 }
 
 MODE=
-POLICY_ID=qwen3-1.7b-v2.10
+REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+POLICY_ID=qwen3-1.7b-v2.13-eval
 POLICY=
 PROMPT=Hello
 N_PREDICT=16
@@ -177,6 +178,9 @@ case "$MODE" in
   tee)
     CMD=("$LLM_TZ_RUN" --mode tee --policy-id "$POLICY_ID")
     ;;
+  current-legacy|current-tnb)
+    CMD=("$REPO/tools/tnb/test-full-model.sh")
+    ;;
   *)
     echo "unknown mode: $MODE" >&2
     exit 2
@@ -187,6 +191,8 @@ if [[ "$MODE" == "baseline" ]]; then
   echo "mode=${MODE} baseline_model=${BASELINE_MODEL@Q} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
 elif [[ -n "$POLICY" ]]; then
   echo "mode=${MODE} policy=${POLICY@Q} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
+elif [[ "$MODE" == "current-legacy" || "$MODE" == "current-tnb" ]]; then
+  echo "mode=${MODE} policy_id=qwen3-1.7b-v2.13-eval prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
 else
   echo "mode=${MODE} policy_id=${POLICY_ID} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
 fi
@@ -198,7 +204,38 @@ trap 'rm -f "$TMP_OUT"' EXIT
 for i in $(seq 1 "$REPS"); do
   label="${MODE}-${i}"
   run_log="$(mktemp)"
-  if [[ "$MODE" == "baseline" ]]; then
+  if [[ "$MODE" == "current-legacy" || "$MODE" == "current-tnb" ]]; then
+    if [[ "$MODE" == "current-tnb" ]]; then
+      tnb_real=1
+      fused_ffn=2
+    else
+      tnb_real=0
+      fused_ffn=0
+    fi
+    sudo "$REPO/tools/tnb/reset"
+    if sudo env \
+      LLM_TZ_BENCH=1 \
+      LLM_TZ_BENCH_LABEL="$label" \
+      LLM_TZ_TEST_PROMPT="$PROMPT" \
+      LLM_TZ_TEST_N="$N_PREDICT" \
+      LLM_TZ_TEST_SEED="${LLM_TZ_TEST_SEED:-1}" \
+      LLM_TZ_TEST_TEMP="${LLM_TZ_TEST_TEMP:-0.8}" \
+      LLM_TZ_TNB_REAL="$tnb_real" \
+      LLM_TZ_TNB_FUSED_FFN="$fused_ffn" \
+      LLM_TZ_TEST_NO_WARMUP="${LLM_TZ_TEST_NO_WARMUP:-1}" \
+      LLM_TZ_PROFILE="${LLM_TZ_PROFILE:-0}" \
+      LLM_TZ_TNB_LAYER_PROFILE="${LLM_TZ_TNB_LAYER_PROFILE:-0}" \
+      timeout 300s "${CMD[@]}" >"$run_log" 2>&1; then
+      cat "$run_log"
+      cat "$run_log" >> "$TMP_OUT"
+    else
+      status=$?
+      cat "$run_log"
+      cat "$run_log" >> "$TMP_OUT"
+      rm -f "$run_log"
+      exit "$status"
+    fi
+  elif [[ "$MODE" == "baseline" ]]; then
     if LLM_TZ_BENCH=1 \
       LLM_TZ_BENCH_LABEL="$label" \
       "${CMD[@]}" -m "$BASELINE_MODEL" -p "$PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" >"$run_log" 2>&1; then

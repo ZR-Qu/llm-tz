@@ -9,4 +9,8 @@ srcs-y += act_perm_store.c
 srcs-y += act_group_perm_store.c
 srcs-y += policy_store.c
 srcs-y += tnb_client.c
+srcs-y += tnb_core_client.c
 srcs-y += secure_tensor.c
+
+cflags-remove-ffn_store.c-y += -Os
+cflags-ffn_store.c-y += -O3
