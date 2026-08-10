@@ -21,6 +21,12 @@ TEE_Result llm_tz_ffn_restore_swiglu(const struct llm_tz_ffn_meta *meta,
                                      const float *up_public, uint32_t up_size,
                                      float *hidden, uint32_t hidden_size,
                                      uint32_t profile);
+TEE_Result llm_tz_ffn_restore_swiglu_inplace(
+    const struct llm_tz_ffn_meta *meta,
+    const float *x, uint32_t x_size,
+    float *gate, uint32_t gate_size,
+    float *up, uint32_t up_size,
+    uint32_t profile);
 TEE_Result llm_tz_ffn_restore_down(const struct llm_tz_ffn_meta *meta,
                                    const float *hidden, uint32_t hidden_size,
                                    const float *down_public, uint32_t down_size,
