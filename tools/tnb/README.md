@@ -78,35 +78,6 @@ sudo env \
       --iterations=200
 ```
 
-If that small single-core test is stable, boot TNB Core v13 and install the
-matching ABI 18 diagnostic TAs
-and repeat the audited 2048x2048 core0 segment. The host compares every output
-with the captured Linux-runtime result. The command accepts only public test
-vectors and is separate from the production matmul API:
-
-```sh
-sudo ./tools/tnb/install-single-diag-v14.sh
-
-sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    ./llm-tz/host/llm_tz_host tnb-single-linear-stress --iterations=200
-```
-
-For the observation-only three-core trace build, boot TNB Core v13 first and
-install the matching ABI 18 TAs. Do not use the ABI 17 installer with the v13
-Core. The failure report contains the last completed three-core snapshot and
-the current failure snapshot:
-
-```sh
-sudo ./tools/tnb/install-multitrace-v14.sh
-
-sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    LLM_TZ_META=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/runtime_public.meta.json \
-    LLM_TZ_TNB_TRACE_CALLS=1 \
-    ./tools/tnb/chain --standalone-forward --rows 1 --iterations 200
-```
-
 `regcfg_amount` counts register configurations only. The command GEM contains
 four additional protocol entries ending in `OP_ENABLE`; `inspect.py --emit-c`
 includes this fixed trailer in the generated command blob.
@@ -123,23 +94,6 @@ client active:
 
 ```sh
 sudo ./tools/tnb/reset
-```
-
-TNB Core v15 asserts all six RK3588 RKNN A/H reset lines after collecting a
-failure snapshot and entering LOCKED. The lines remain asserted, so reboot
-before any further NPU operation. After booting the v15 Core, install the
-matching ABI 18 TNB TA:
-
-```sh
-sudo ./tools/tnb/install-failclosed-v15.sh
-```
-
-TNB Core v16 changes this to the Linux-compatible reset pulse: assert all six
-lines, wait 10 us, deassert them, and keep the PTA LOCKED. Install the matching
-TA with:
-
-```sh
-sudo ./tools/tnb/install-reset-pulse-v16.sh
 ```
 
 On the board, with no active NPU client, load the temporary module and collect two real runtime tasks:
