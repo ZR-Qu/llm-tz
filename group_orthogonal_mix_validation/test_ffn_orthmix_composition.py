@@ -89,6 +89,21 @@ class CompositionTests(unittest.TestCase):
                 binding=COMPOSE.policy_binding("hybrid-test"), policy_id="hybrid-test",
                 binding_source="test", ffn_manifest=self.ffn_manifest)
 
+    def test_qwen3_4b_profile_is_preserved_in_policy(self):
+        for entry in self.orthmix_runtime["activation_group_orthogonal_mixes"]:
+            entry["channels"] = 4096
+            entry["n_groups"] = 128
+        self.assertEqual(COMPOSE.orthmix_profile(self.orthmix_runtime), (4096, 32, 128))
+        policy = COMPOSE.make_policy(
+            policy_id="hybrid-4b", binding=COMPOSE.policy_binding("hybrid-4b"),
+            binding_source="test", model_name="public_ffn_orthmix.gguf",
+            model_hash="b" * 64, runtime_hash="c" * 64,
+            ffn_manifest_hash="d" * 64, orthmix_manifest_hash="e" * 64,
+            ffn_policy=self.ffn_policy, orthmix_channels=4096,
+            orthmix_group_size=32, orthmix_n_groups=128)
+        self.assertEqual(policy["activation_group_orthogonal_mix"]["channels"], 4096)
+        self.assertEqual(policy["activation_group_orthogonal_mix"]["n_groups"], 128)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

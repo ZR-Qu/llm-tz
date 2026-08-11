@@ -438,7 +438,7 @@ static TEE_Result load_cache(const struct llm_tz_act_orthmix_meta *meta,
 
 TEE_Result llm_tz_act_orthmix_forward(uint32_t block, uint32_t location, uint32_t tokens, uint32_t channels, const float *input, uint32_t input_size, float *output, uint32_t output_size, const struct llm_tz_policy_binding *policy, const struct llm_tz_act_orthmix_session_state *session_state) {
     struct llm_tz_act_orthmix_meta meta;
-    struct orthmix_cache *cache;
+    struct orthmix_cache *cache = NULL;
     float *row;
     uint8_t binding[32];
     TEE_Result res;

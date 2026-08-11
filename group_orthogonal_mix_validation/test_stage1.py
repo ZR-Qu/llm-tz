@@ -59,6 +59,8 @@ class Stage1Tests(unittest.TestCase):
                 encode_bundle(blob_or_bundle)
 
     def test_01_actual_qwen3_wo_shapes(self):
+        if not self.model_path.is_file():
+            self.skipTest(f"model fixture not available: {self.model_path}")
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gguf-py"))
         from gguf.gguf_reader import GGUFReader
 
