@@ -74,6 +74,13 @@ static uint64_t expected_bundle_size(uint32_t groups, uint32_t group_size) {
     return ORTHMIX_HEADER_BYTES + (uint64_t)groups * sizeof(uint32_t) + matrices;
 }
 
+static int supported_profile(uint32_t channels, uint32_t group_size, uint32_t n_groups) {
+    return group_size == LLM_TZ_ACT_ORTHMIX_GROUP_SIZE &&
+           (channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B ||
+            channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B) &&
+           n_groups == channels / group_size;
+}
+
 static TEE_Result digest_sha256(const void *data, size_t size, uint8_t out[LLM_TZ_SHA256_SIZE]) {
     TEE_OperationHandle op = TEE_HANDLE_NULL;
     size_t out_len = LLM_TZ_SHA256_SIZE;
@@ -104,7 +111,7 @@ static TEE_Result validate_meta(const struct llm_tz_act_orthmix_meta *meta) {
         meta->block_index >= LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS ||
         meta->location_id != LLM_TZ_ACT_ORTHMIX_LOCATION_ATTN_OUT_BEFORE_WO ||
         meta->mode != LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX ||
-        meta->channels != 2048 || meta->group_size != 32 || meta->n_groups != 64 ||
+        !supported_profile(meta->channels, meta->group_size, meta->n_groups) ||
         meta->rotation_dtype != LLM_TZ_ACT_ORTHMIX_ROTATION_DTYPE_FP32 ||
         meta->matrix_layout != LLM_TZ_ACT_ORTHMIX_MATRIX_LAYOUT_ROW_MAJOR ||
         meta->bundle_size_bytes != expected_bundle_size(meta->n_groups, meta->group_size) ||
@@ -579,12 +586,13 @@ TEE_Result llm_tz_act_orthmix_store_provision_runtime_meta(const void *data, siz
         const char *b = strstr(cursor, "\"block_index\"");
         const char *end;
         char tensor[LLM_TZ_TENSOR_NAME_MAX];
-        uint32_t dimension;
+        uint32_t channels, group_size, n_groups;
         if (!b || !(end = strchr(b, '}')) ||
             json_u32_field_in(b, end, "\"block_index\"", &next.block_index[i]) ||
-            json_u32_field_in(b, end, "\"channels\"", &dimension) || dimension != 2048 ||
-            json_u32_field_in(b, end, "\"group_size\"", &dimension) || dimension != 32 ||
-            json_u32_field_in(b, end, "\"n_groups\"", &dimension) || dimension != 64 ||
+            json_u32_field_in(b, end, "\"channels\"", &channels) ||
+            json_u32_field_in(b, end, "\"group_size\"", &group_size) ||
+            json_u32_field_in(b, end, "\"n_groups\"", &n_groups) ||
+            !supported_profile(channels, group_size, n_groups) ||
             json_string_field_equals(b, end, "\"location\"", "attn_output_before_wo") ||
             json_string_field_equals(b, end, "\"mode\"", "group_orthogonal_mix") ||
             json_string_field_equals(b, end, "\"permutation_semantics\"", "perm[dst]=src") ||

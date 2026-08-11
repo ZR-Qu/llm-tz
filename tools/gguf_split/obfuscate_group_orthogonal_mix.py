@@ -39,6 +39,10 @@ from obfuscate_protected_linear import q8_0_dequant, q8_0_quant
 TARGET_BLOCKS = (0, 13, 27)
 GROUP_SIZE = 32
 CHANNELS = 2048
+SUPPORTED_WO_PROFILES = {
+    (2048, 2048): (2048, 2048),
+    (4096, 2560): (2560, 4096),
+}
 MODE = "group_orthogonal_mix"
 
 
@@ -105,6 +109,16 @@ def derive_policy_binding(policy_id: str) -> bytes:
     return hashlib.sha256(b"llm-tz-policy-id-v1\0" + policy_id.encode("utf-8")).digest()
 
 
+def orthmix_profile(shape: tuple[int, int]) -> tuple[int, int]:
+    profile = SUPPORTED_WO_PROFILES.get(shape)
+    if profile is None:
+        raise Stage2Error(
+            f"unsupported logical W_O shape {list(shape)}; expected one of "
+            f"{[list(value) for value in SUPPORTED_WO_PROFILES]}"
+        )
+    return profile
+
+
 def find_target_tensors(reader: GGUFReader, blocks: tuple[int, ...]) -> dict[int, object]:
     tensors = {tensor.name: tensor for tensor in reader.tensors}
     found = {}
@@ -113,8 +127,7 @@ def find_target_tensors(reader: GGUFReader, blocks: tuple[int, ...]) -> dict[int
         tensor = tensors.get(name)
         if tensor is None:
             raise Stage2Error(f"missing target tensor: {name}")
-        if tuple(int(value) for value in tensor.shape) != (CHANNELS, CHANNELS):
-            raise Stage2Error(f"{name}: expected logical shape [2048,2048]")
+        orthmix_profile(tuple(int(value) for value in tensor.shape))
         if tensor.tensor_type != GGMLQuantizationType.Q8_0:
             raise Stage2Error(f"{name}: expected Q8_0, got {tensor.tensor_type}")
         found[block] = tensor
@@ -157,14 +170,15 @@ def transform_activations(x: np.ndarray, permutation: np.ndarray,
 
 
 def numeric_metrics(original: np.ndarray, target: np.ndarray, written: np.ndarray,
-                    permutation: np.ndarray, rotations: np.ndarray, block: int) -> dict[str, object]:
+                    permutation: np.ndarray, rotations: np.ndarray, block: int,
+                    channels: int) -> dict[str, object]:
     weight_error = relative_error(written, target)
     if weight_error > 0.02:
         raise Stage2Error(f"block {block}: Q8_0 weight NRMSE {weight_error:.6f} exceeds 0.02")
     result: dict[str, object] = {"weight_nrmse": weight_error, "authorized": {}}
     rng = np.random.default_rng(20260731 + block)
     for tokens in (1, 5):
-        x = rng.standard_normal((tokens, CHANNELS)).astype(np.float32)
+        x = rng.standard_normal((tokens, channels)).astype(np.float32)
         baseline = x @ original.T
         protected = transform_activations(x, permutation, rotations, GROUP_SIZE) @ written.T
         error = relative_error(protected, baseline)
@@ -194,7 +208,7 @@ def atomic_publish(output_dir: Path, build) -> None:
 def write_policy(path: Path, *, policy_id: str, policy_binding: bytes,
                  model_name: str, model_hash: str, runtime_meta_name: str,
                  runtime_meta_hash: str, manifest_name: str, manifest_hash: str,
-                 policy_binding_source: str) -> None:
+                 policy_binding_source: str, channels: int = CHANNELS) -> None:
     """Write the existing Session-Gate policy shape for this new deployment."""
     policy = {
         "version": 1,
@@ -226,9 +240,9 @@ def write_policy(path: Path, *, policy_id: str, policy_binding: bytes,
             "scheme": MODE,
             "blocks": list(TARGET_BLOCKS),
             "location": "attn_output_before_wo",
-            "channels": CHANNELS,
+            "channels": channels,
             "group_size": GROUP_SIZE,
-            "n_groups": CHANNELS // GROUP_SIZE,
+            "n_groups": channels // GROUP_SIZE,
             "permutation_semantics": "perm[dst]=src",
         },
         "ta": {
@@ -253,15 +267,20 @@ def build_output(args, staging: Path) -> None:
     input_hash = require_expected_input_hash(args.model, args.expected_input_sha256)
     input_reader = GGUFReader(str(args.model))
     input_targets = find_target_tensors(input_reader, args.blocks)
+    input_shape = tuple(int(value) for value in next(iter(input_targets.values())).shape)
+    weight_rows, channels = orthmix_profile(input_shape)
+    if any(tuple(int(value) for value in tensor.shape) != input_shape
+           for tensor in input_targets.values()):
+        raise Stage2Error("target W_O shapes differ across orthmix blocks")
     originals: dict[int, np.ndarray] = {}
     targets: dict[int, np.ndarray] = {}
     parameters: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     root_entropy = os.urandom(32)
 
     for block, tensor in input_targets.items():
-        original = q8_0_dequant(read_tensor_bytes(args.model, tensor), CHANNELS, CHANNELS)
+        original = q8_0_dequant(read_tensor_bytes(args.model, tensor), weight_rows, channels)
         seed = int.from_bytes(hashlib.sha256(root_entropy + tensor.name.encode()).digest()[:8], "little")
-        permutation, rotations = generate_parameters(CHANNELS // GROUP_SIZE, GROUP_SIZE, seed)
+        permutation, rotations = generate_parameters(channels // GROUP_SIZE, GROUP_SIZE, seed)
         target = transform_columns(original, permutation, rotations, GROUP_SIZE)
         write_tensor_bytes(staged_model, tensor, q8_0_quant(target))
         originals[block] = original
@@ -293,15 +312,15 @@ def build_output(args, staging: Path) -> None:
     bundle_entries = []
     for block, tensor in output_targets.items():
         permutation, rotations = parameters[block]
-        written = q8_0_dequant(read_tensor_bytes(staged_model, tensor), CHANNELS, CHANNELS)
+        written = q8_0_dequant(read_tensor_bytes(staged_model, tensor), weight_rows, channels)
         block_metrics[str(block)] = numeric_metrics(
-            originals[block], targets[block], written, permutation, rotations, block
+            originals[block], targets[block], written, permutation, rotations, block, channels
         )
         bundle = BundleV2(
             block_index=block,
-            channels=CHANNELS,
+            channels=channels,
             group_size=GROUP_SIZE,
-            n_groups=CHANNELS // GROUP_SIZE,
+            n_groups=channels // GROUP_SIZE,
             model_hash=bytes.fromhex(output_hash),
             policy_binding=policy_binding,
             permutation=permutation,
@@ -319,6 +338,9 @@ def build_output(args, staging: Path) -> None:
         bundle_entries.append({
             "block_index": block,
             "secret": f"secrets_private/{secret_name}",
+            "channels": channels,
+            "group_size": GROUP_SIZE,
+            "n_groups": channels // GROUP_SIZE,
             "bundle_sha256": hashlib.sha256(encoded).hexdigest(),
             "bundle_bytes": len(encoded),
         })
@@ -329,9 +351,9 @@ def build_output(args, staging: Path) -> None:
             "location": "attn_output_before_wo",
             "weight_tensor": f"blk.{entry['block_index']}.attn_output.weight",
             "axis": "logical_input_channel_group",
-            "channels": CHANNELS,
+            "channels": channels,
             "group_size": GROUP_SIZE,
-            "n_groups": CHANNELS // GROUP_SIZE,
+            "n_groups": channels // GROUP_SIZE,
             "mode": MODE,
             "permutation_semantics": "perm[dst]=src",
             "weight_transform": "W[:,dst]=W[:,src] @ R[dst]",
@@ -389,7 +411,7 @@ def build_output(args, staging: Path) -> None:
         runtime_meta_hash=sha256_file(runtime_path),
         manifest_name=manifest_path.name,
         manifest_hash=sha256_file(manifest_path),
-        policy_binding_source=args.policy_binding_source,
+        policy_binding_source=args.policy_binding_source, channels=channels,
     )
     policy = json.loads(policy_path.read_text())
     if (policy["policy_id"] != args.policy_id
