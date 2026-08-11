@@ -22,6 +22,8 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ORTHMIX_TOOL = REPO_ROOT / "tools" / "gguf_split" / "obfuscate_group_orthogonal_mix.py"
 BLOCKS = (0, 13, 27)
+GROUP_SIZE = 32
+SUPPORTED_CHANNELS = (2048, 4096)
 
 
 class ComposeError(ValueError):
@@ -94,6 +96,24 @@ def load_ffn_package(package: Path, expected_model_sha256: str) -> tuple[Path, P
     return model, secret_dir, policy, runtime, load_json(manifest)
 
 
+def orthmix_profile(orthmix_runtime: dict[str, object]) -> tuple[int, int, int]:
+    entries = orthmix_runtime.get("activation_group_orthogonal_mixes")
+    if not isinstance(entries, list) or [item.get("block_index") for item in entries if isinstance(item, dict)] != list(BLOCKS):
+        raise ComposeError("orthmix stage did not produce blocks 0,13,27")
+    if len(entries) != len(BLOCKS) or any(not isinstance(item, dict) for item in entries):
+        raise ComposeError("invalid orthmix stage entries")
+    channels = entries[0].get("channels")
+    group_size = entries[0].get("group_size")
+    n_groups = entries[0].get("n_groups")
+    if (channels not in SUPPORTED_CHANNELS or group_size != GROUP_SIZE or
+            n_groups != channels // group_size):
+        raise ComposeError("unsupported orthmix channel profile")
+    if any((entry.get("channels"), entry.get("group_size"), entry.get("n_groups")) !=
+           (channels, group_size, n_groups) for entry in entries):
+        raise ComposeError("orthmix stage entries use inconsistent channel profiles")
+    return channels, group_size, n_groups
+
+
 def make_runtime(ffn_runtime: dict[str, object], orthmix_runtime: dict[str, object], *,
                  model_hash: str, binding: str, policy_id: str,
                  binding_source: str, ffn_manifest: dict[str, object]) -> dict[str, object]:
@@ -102,8 +122,7 @@ def make_runtime(ffn_runtime: dict[str, object], orthmix_runtime: dict[str, obje
     if not isinstance(ffn_blocks, list) or not ffn_blocks:
         raise ComposeError("missing FFN blocks while composing Runtime Meta")
     orthmix = orthmix_runtime.get("activation_group_orthogonal_mixes")
-    if not isinstance(orthmix, list) or [item.get("block_index") for item in orthmix if isinstance(item, dict)] != list(BLOCKS):
-        raise ComposeError("orthmix stage did not produce blocks 0,13,27")
+    orthmix_profile(orthmix_runtime)
     block_indices = [item.get("block_index") for item in ffn_blocks if isinstance(item, dict)]
     if len(block_indices) != len(ffn_blocks):
         raise ComposeError("invalid FFN block descriptor")
@@ -126,7 +145,9 @@ def make_runtime(ffn_runtime: dict[str, object], orthmix_runtime: dict[str, obje
 
 def make_policy(*, policy_id: str, binding: str, binding_source: str, model_name: str,
                 model_hash: str, runtime_hash: str, ffn_manifest_hash: str,
-                orthmix_manifest_hash: str, ffn_policy: dict[str, object]) -> dict[str, object]:
+                orthmix_manifest_hash: str, ffn_policy: dict[str, object],
+                orthmix_channels: int = 2048, orthmix_group_size: int = GROUP_SIZE,
+                orthmix_n_groups: int = 64) -> dict[str, object]:
     protected_linear = dict(ffn_policy["protected_linear"])
     protected_linear["enabled"] = True
     return {
@@ -152,9 +173,9 @@ def make_policy(*, policy_id: str, binding: str, binding_source: str, model_name
             "scheme": "group_orthogonal_mix",
             "blocks": list(BLOCKS),
             "location": "attn_output_before_wo",
-            "channels": 2048,
-            "group_size": 32,
-            "n_groups": 64,
+            "channels": orthmix_channels,
+            "group_size": orthmix_group_size,
+            "n_groups": orthmix_n_groups,
             "permutation_semantics": "perm[dst]=src",
         },
         "ta": {"uuid": "8aaaf200-2450-4d0e-8f0b-2b55566d1101", "command_version": 1},
@@ -208,6 +229,7 @@ def build(args: argparse.Namespace, staging: Path) -> None:
     ], check=True)
 
     stage_runtime = load_json(orthmix_stage / "runtime_public.meta.json")
+    orthmix_channels, orthmix_group_size, orthmix_n_groups = orthmix_profile(stage_runtime)
     output_model = staging / "public_ffn_orthmix.gguf"
     output_secret_dir = staging / "secrets_private"
     shutil.copyfile(orthmix_stage / "public_group_orthogonal_mix.gguf", output_model)
@@ -236,7 +258,10 @@ def build(args: argparse.Namespace, staging: Path) -> None:
                          runtime_hash=sha256_file(runtime_path),
                          ffn_manifest_hash=sha256_file(manifest_path),
                          orthmix_manifest_hash=sha256_file(staging / "orthmix_manifest.json"),
-                         ffn_policy=ffn_policy)
+                         ffn_policy=ffn_policy,
+                         orthmix_channels=orthmix_channels,
+                         orthmix_group_size=orthmix_group_size,
+                         orthmix_n_groups=orthmix_n_groups)
     write_json(staging / "policy.json", policy)
 
     if (runtime["public_model_sha256"] != sha256_file(output_model) or

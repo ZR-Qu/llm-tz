@@ -181,6 +181,21 @@ static uint64_t act_group_perm_expected_size(uint32_t n_groups)
     return 72 + (uint64_t)n_groups * 2 * sizeof(uint16_t);
 }
 
+static uint64_t orthmix_expected_bundle_size(uint32_t n_groups, uint32_t group_size)
+{
+    return 144 + (uint64_t)n_groups * sizeof(uint32_t) +
+           (uint64_t)n_groups * group_size * group_size * sizeof(float);
+}
+
+static int orthmix_profile_supported(uint64_t channels, uint64_t group_size,
+                                     uint64_t n_groups)
+{
+    return group_size == LLM_TZ_ACT_ORTHMIX_GROUP_SIZE &&
+           (channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B ||
+            channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B) &&
+           n_groups == channels / group_size;
+}
+
 static int llm_tz_profile_enabled(void)
 {
     const char *env = getenv("LLM_TZ_PROFILE");
@@ -1008,19 +1023,22 @@ static int load_orthmix_runtime_meta_json(const char *path, uint64_t expected_ve
         meta->block_index = (uint32_t)value;
         meta->location_id = LLM_TZ_ACT_ORTHMIX_LOCATION_ATTN_OUT_BEFORE_WO;
         meta->mode = LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX;
-        meta->channels = 2048; meta->group_size = 32; meta->n_groups = 64;
         meta->rotation_dtype = LLM_TZ_ACT_ORTHMIX_ROTATION_DTYPE_FP32;
         meta->matrix_layout = LLM_TZ_ACT_ORTHMIX_MATRIX_LAYOUT_ROW_MAJOR;
-        meta->bundle_size_bytes = 262544;
         if (json_get_string(cursor, "weight_tensor", tensor, sizeof(tensor)) != 0 ||
             json_get_string(cursor, "mode", entry_mode, sizeof(entry_mode)) != 0 ||
             json_get_string(cursor, "permutation_semantics", semantics, sizeof(semantics)) != 0 ||
             json_get_string(cursor, "secret_bundle_sha256", entry_hash, sizeof(entry_hash)) != 0 ||
             strcmp(entry_mode, "group_orthogonal_mix") || strcmp(semantics, "perm[dst]=src") ||
-            json_get_u64(cursor, "channels", &value) != 0 || value != 2048 ||
-            json_get_u64(cursor, "group_size", &value) != 0 || value != 32 ||
-            json_get_u64(cursor, "n_groups", &value) != 0 || value != 64 ||
+            json_get_u64(cursor, "channels", &value) != 0) goto fail;
+        meta->channels = (uint32_t)value;
+        if (json_get_u64(cursor, "group_size", &value) != 0) goto fail;
+        meta->group_size = (uint32_t)value;
+        if (json_get_u64(cursor, "n_groups", &value) != 0 ||
+            !orthmix_profile_supported(meta->channels, meta->group_size, value) ||
             parse_sha256_hex(entry_hash, meta->bundle_sha256) != 0) goto fail;
+        meta->n_groups = (uint32_t)value;
+        meta->bundle_size_bytes = orthmix_expected_bundle_size(meta->n_groups, meta->group_size);
         snprintf(meta->weight_tensor, sizeof(meta->weight_tensor), "blk.%u.attn_output.weight", meta->block_index);
         if (strcmp(tensor, meta->weight_tensor)) goto fail;
         memcpy(meta->model_hash, g_policy_binding.public_model_sha256, sizeof(meta->model_hash));
@@ -1673,8 +1691,9 @@ int llm_tz_client_init(void)
                 ta_orthmix_meta.block_index != rt->block_index ||
                 ta_orthmix_meta.location_id != rt->location_id ||
                 ta_orthmix_meta.mode != LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX ||
-                ta_orthmix_meta.channels != 2048 || ta_orthmix_meta.group_size != 32 ||
-                ta_orthmix_meta.n_groups != 64 ||
+                ta_orthmix_meta.channels != rt->channels ||
+                ta_orthmix_meta.group_size != rt->group_size ||
+                ta_orthmix_meta.n_groups != rt->n_groups ||
                 strcmp(ta_orthmix_meta.weight_tensor, rt->weight_tensor) != 0 ||
                 memcmp(ta_orthmix_meta.bundle_sha256, rt->bundle_sha256, LLM_TZ_SHA256_SIZE) != 0 ||
                 memcmp(ta_orthmix_meta.model_hash, g_policy_binding.public_model_sha256, LLM_TZ_SHA256_SIZE) != 0 ||

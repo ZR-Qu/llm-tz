@@ -2085,26 +2085,51 @@ out:
     return rc;
 }
 
+static uint64_t orthmix_expected_bundle_size(uint32_t n_groups, uint32_t group_size)
+{
+    return 144 + (uint64_t)n_groups * sizeof(uint32_t) +
+           (uint64_t)n_groups * group_size * group_size * sizeof(float);
+}
+
+static int orthmix_profile_supported(uint64_t channels, uint64_t group_size,
+                                     uint64_t n_groups)
+{
+    return group_size == LLM_TZ_ACT_ORTHMIX_GROUP_SIZE &&
+           (channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B ||
+            channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B) &&
+           n_groups == channels / group_size;
+}
+
 static int parse_orthmix_manifest_entry(const char *json,
                                         uint32_t expected_block,
                                         struct llm_tz_act_orthmix_meta *meta,
                                         char *secret_file, size_t secret_file_size)
 {
-    uint64_t value;
+    uint64_t value, channels, group_size, n_groups;
     char expected_tensor[LLM_TZ_TENSOR_NAME_MAX];
 
     if (!json || !meta || !secret_file ||
         json_get_u64(json, "block_index", &value) != 0 || value != expected_block ||
         json_get_string(json, "secret", secret_file, secret_file_size) != 0 ||
-        json_get_u64(json, "bundle_bytes", &value) != 0 || value != 262544) return -1;
+        json_get_u64(json, "bundle_bytes", &value) != 0) return -1;
+    if (json_get_u64(json, "channels", &channels) != 0) {
+        channels = LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B;
+        group_size = LLM_TZ_ACT_ORTHMIX_GROUP_SIZE;
+        n_groups = channels / group_size;
+    } else if (json_get_u64(json, "group_size", &group_size) != 0 ||
+               json_get_u64(json, "n_groups", &n_groups) != 0) {
+        return -1;
+    }
+    if (!orthmix_profile_supported(channels, group_size, n_groups) ||
+        value != orthmix_expected_bundle_size((uint32_t)n_groups, (uint32_t)group_size)) return -1;
     memset(meta, 0, sizeof(*meta));
     meta->version = LLM_TZ_ACT_ORTHMIX_META_VERSION;
     meta->block_index = expected_block;
     meta->location_id = LLM_TZ_ACT_ORTHMIX_LOCATION_ATTN_OUT_BEFORE_WO;
     meta->mode = LLM_TZ_ACT_ORTHMIX_MODE_GROUP_ORTHOGONAL_MIX;
-    meta->channels = 2048;
-    meta->group_size = 32;
-    meta->n_groups = 64;
+    meta->channels = (uint32_t)channels;
+    meta->group_size = (uint32_t)group_size;
+    meta->n_groups = (uint32_t)n_groups;
     meta->rotation_dtype = LLM_TZ_ACT_ORTHMIX_ROTATION_DTYPE_FP32;
     meta->matrix_layout = LLM_TZ_ACT_ORTHMIX_MATRIX_LAYOUT_ROW_MAJOR;
     meta->bundle_size_bytes = value;
