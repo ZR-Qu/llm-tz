@@ -223,12 +223,12 @@ def build_loro_noise_delta(w_storage, rank, noise_mag, delta_limit_ratio, rng):
     return a_corr, b_corr, delta_storage, diagnostics
 
 
-def build_loro_fm_delta(w_storage, rank, fm_pool, fm_terms, min_delta_ratio, delta_limit_ratio, rng):
+def build_loro_fm_delta(w_storage, rank, fm_pool, fm_terms, scale, rng):
+    """Build an FM delta with std(delta) == scale * std(weight)."""
     a_pool = fm_pool["a"]
     b_pool = fm_pool["b"]
     count = a_pool.shape[0]
     w_std = float(np.std(w_storage, dtype=np.float64))
-    min_std = min_delta_ratio * w_std
     pair_count = count * count
     if fm_terms > pair_count:
         raise ValueError(f"fm_terms={fm_terms} exceeds unique FM pairs={pair_count}")
@@ -249,36 +249,24 @@ def build_loro_fm_delta(w_storage, rank, fm_pool, fm_terms, min_delta_ratio, del
         if pre_std > EPS or recipe_attempts >= 16:
             break
 
-    limit = delta_limit_ratio * w_std
     pre_max = float(np.max(np.abs(delta_kn)))
-    alpha_min_rescale = 1.0
-    alpha_limit_rescale = 1.0
-    if min_delta_ratio > 0.0 and pre_std < min_std:
-        alpha_min_rescale = min_std / (pre_std + EPS)
-        alphas *= alpha_min_rescale
-        delta_kn *= alpha_min_rescale
-    pre_limit_max = float(np.max(np.abs(delta_kn)))
-    if pre_limit_max > limit:
-        alpha_limit_rescale = limit / (pre_limit_max + EPS)
-        alphas *= alpha_limit_rescale
-        delta_kn *= alpha_limit_rescale
+    target_std = scale * w_std
+    alpha_rescale = target_std / (pre_std + EPS)
+    alphas *= alpha_rescale
+    delta_kn *= alpha_rescale
 
     delta_storage = delta_kn.T.astype(np.float32)
     diagnostics = {
         "mask_mode": "loro-fm",
         "factor_distribution": "uniform_signed",
         "noise_mag": fm_pool["noise_mag"],
-        "min_delta_ratio": min_delta_ratio,
-        "delta_limit_ratio": delta_limit_ratio,
-        "delta_limit_abs": limit,
+        "requested_delta_ratio": scale,
         "alpha_distribution": "signed_fixed_inv_sqrt_terms",
-        "alpha_min_rescale": alpha_min_rescale,
-        "alpha_limit_rescale": alpha_limit_rescale,
-        "alpha_rescale": alpha_min_rescale * alpha_limit_rescale,
+        "alpha_rescale": alpha_rescale,
         "recipe_attempts": recipe_attempts,
         "pre_rescale_delta_std_ratio": pre_std / (w_std + EPS),
         "pre_rescale_delta_max_ratio": pre_max / (w_std + EPS),
-        "pre_limit_delta_max_ratio": pre_limit_max / (w_std + EPS),
+        "actual_delta_ratio": float(np.std(delta_kn, dtype=np.float64)) / (w_std + EPS),
         "post_rescale_delta_max_ratio": float(np.max(np.abs(delta_kn))) / (w_std + EPS),
         "w_std": w_std,
     }
@@ -300,11 +288,14 @@ def main():
     parser.add_argument("--secret-dir", type=Path, required=True, help="output secret bundle directory")
     parser.add_argument("--runtime-meta", type=Path, required=True, help="output runtime_public.meta.json")
     parser.add_argument("--rank", type=int, default=8)
-    parser.add_argument("--scale", type=float, default=0.05)
+    parser.add_argument("--scale", type=float, default=0.05,
+                        help="target delta_std / weight_std ratio for std-ratio and loro-fm")
     parser.add_argument("--mask-mode", choices=("std-ratio", "loro-noise", "loro-fm"), default="std-ratio")
     parser.add_argument("--noise-mag", type=float, default=0.01)
-    parser.add_argument("--min-delta-ratio", type=float, default=0.02)
-    parser.add_argument("--delta-limit-ratio", type=float, default=0.25)
+    parser.add_argument("--min-delta-ratio", type=float, default=0.02,
+                        help="legacy compatibility option; ignored by loro-fm")
+    parser.add_argument("--delta-limit-ratio", type=float, default=0.25,
+                        help="maximum delta for loro-noise; ignored by loro-fm")
     parser.add_argument("--cornerstone-count", type=int, default=4)
     parser.add_argument("--fm-terms", type=int, default=2)
     parser.add_argument("--seed", type=int, default=20260526)
@@ -466,8 +457,7 @@ def main():
                         args.rank,
                         fm_pools[(cols, rows)],
                         args.fm_terms,
-                        args.min_delta_ratio,
-                        args.delta_limit_ratio,
+                        args.scale,
                         rng,
                     )
                     a_corr = None
