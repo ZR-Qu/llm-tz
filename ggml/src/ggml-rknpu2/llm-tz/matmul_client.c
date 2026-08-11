@@ -84,6 +84,11 @@ static uint64_t g_profile_restore_swiglu_calls;
 static uint64_t g_profile_restore_swiglu_ns;
 static uint64_t g_profile_restore_down_calls;
 static uint64_t g_profile_restore_down_ns;
+static uint64_t g_profile_orthmix_calls;
+static uint64_t g_profile_orthmix_failures;
+static uint64_t g_profile_orthmix_rows;
+static uint64_t g_profile_orthmix_ns;
+static uint64_t g_profile_orthmix_block_calls[3];
 static uint64_t g_tnb_weight_register_ns;
 static uint64_t g_tnb_import_calls;
 static uint64_t g_tnb_import_ns;
@@ -439,6 +444,19 @@ static void print_profile_summary(void)
                 (unsigned long long)g_profile_restore_down_calls,
                 (double)g_profile_restore_down_ns / 1000000.0,
                 (double)g_profile_restore_down_ns / (double)g_profile_restore_down_calls / 1000.0);
+    }
+    if (g_profile_orthmix_calls || g_profile_orthmix_failures) {
+        fprintf(stderr,
+                "LLM_TZ_PROFILE\torthmix_calls=%llu\torthmix_failures=%llu\torthmix_rows=%llu\torthmix_total_ms=%.3f\torthmix_avg_us=%.3f\torthmix_block0_calls=%llu\torthmix_block13_calls=%llu\torthmix_block27_calls=%llu\n",
+                (unsigned long long)g_profile_orthmix_calls,
+                (unsigned long long)g_profile_orthmix_failures,
+                (unsigned long long)g_profile_orthmix_rows,
+                (double)g_profile_orthmix_ns / 1000000.0,
+                g_profile_orthmix_calls ?
+                    (double)g_profile_orthmix_ns / (double)g_profile_orthmix_calls / 1000.0 : 0.0,
+                (unsigned long long)g_profile_orthmix_block_calls[0],
+                (unsigned long long)g_profile_orthmix_block_calls[1],
+                (unsigned long long)g_profile_orthmix_block_calls[2]);
     }
 }
 
@@ -1746,10 +1764,11 @@ int llm_tz_client_init(void)
         if (g_act_group_n_perms > 0) {
             fprintf(stderr, "LLM-TZ: enabled activation group permutation forward blocks=%u\n", g_act_group_n_perms);
         }
-        if (g_mode & (LLM_TZ_MODE_FFN | LLM_TZ_MODE_ACT_PERM | LLM_TZ_MODE_ACT_GROUP_PERM)) {
+        if (g_mode & (LLM_TZ_MODE_FFN | LLM_TZ_MODE_ACT_PERM |
+                      LLM_TZ_MODE_ACT_GROUP_PERM | LLM_TZ_MODE_ACT_ORTHMIX)) {
             fprintf(stderr,
-                    "LLM-TZ: protection active: TA secret restore gate, RKNPU measurement verified, FFN blocks=%u, activation group blocks=%u\n",
-                    g_ffn_n_blocks, g_act_group_n_perms);
+                    "LLM-TZ: protection active: TA secret restore gate, RKNPU measurement verified, FFN blocks=%u, group-permutation blocks=%u, orthmix blocks=%u\n",
+                    g_ffn_n_blocks, g_act_group_n_perms, g_act_orthmix_n_blocks);
         }
     }
     return 0;
@@ -3006,6 +3025,8 @@ static int invoke_act_forward_orthmix(const float *input, float *output,
     TEEC_Result res;
     uint32_t origin = 0;
     size_t bytes = (size_t)n_tokens * channels * sizeof(float);
+    const int profile = llm_tz_profile_enabled();
+    uint64_t start_ns = 0;
 
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT, TEEC_VALUE_INPUT,
@@ -3018,11 +3039,31 @@ static int invoke_act_forward_orthmix(const float *input, float *output,
     op.params[2].tmpref.size = bytes;
     op.params[3].tmpref.buffer = output;
     op.params[3].tmpref.size = bytes;
+    if (profile) {
+        start_ns = monotonic_ns();
+    }
     res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_ACT_FORWARD_ORTHMIX, &op, &origin);
+    if (profile) {
+        g_profile_orthmix_ns += monotonic_ns() - start_ns;
+    }
     if (res != TEEC_SUCCESS) {
+        if (profile) {
+            g_profile_orthmix_failures++;
+        }
         fprintf(stderr, "LLM-TZ: orthmix activation forward block=%u failed: 0x%x origin=0x%x\n",
                 block_index, res, origin);
         return -1;
+    }
+    if (profile) {
+        g_profile_orthmix_calls++;
+        g_profile_orthmix_rows += n_tokens;
+        if (block_index == 0) {
+            g_profile_orthmix_block_calls[0]++;
+        } else if (block_index == 13) {
+            g_profile_orthmix_block_calls[1]++;
+        } else if (block_index == 27) {
+            g_profile_orthmix_block_calls[2]++;
+        }
     }
     return 0;
 }

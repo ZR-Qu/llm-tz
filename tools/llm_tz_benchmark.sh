@@ -3,15 +3,20 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_benchmark.sh --mode baseline|public-only|tee|current-legacy|current-tnb [options]
+Usage: tools/llm_tz_benchmark.sh --mode baseline|public-only|tee|legacy|tnb|current-legacy|current-tnb [options]
 
 Metric scope:
   ttft_ms is llama.cpp internal prompt_ms: runtime prompt processing to first
   generated token. It excludes process startup, model load, TEE session setup,
   and RKNPU protection initialization.
 
+Protected modes:
+  tnb                    TEE policy with the TNB FFN backend
+  legacy                 TEE policy with the legacy FFN restore backend
+  tee                    TEE policy using backend settings from the environment
+
 Options:
-  --policy-id ID        policy id for tee mode (default: qwen3-1.7b-v2.13-eval)
+  --policy-id ID        policy id for tee/legacy/tnb mode (default: qwen3-1.7b-v2.13-eval)
   --policy PATH         policy path for public-only source-tree testing
   --prompt TEXT         prompt text (default: Hello)
   -n, --n-predict N     number of tokens to generate (default: 16)
@@ -37,6 +42,7 @@ SKIP_PERF_PROFILE=0
 
 EXTRA_ARGS=()
 BENCH_ARGS=(--single-turn --no-display-prompt --no-perf --skip-chat-parsing --simple-io)
+MODE_ENV=()
 while (($#)); do
   case "$1" in
     --mode)
@@ -175,8 +181,13 @@ case "$MODE" in
       CMD=("$LLM_TZ_RUN" --mode public-only --policy-id "$POLICY_ID")
     fi
     ;;
-  tee)
+  tee|legacy|tnb)
     CMD=("$LLM_TZ_RUN" --mode tee --policy-id "$POLICY_ID")
+    if [[ "$MODE" == "tnb" ]]; then
+      MODE_ENV=(LLM_TZ_TNB_REAL=1 LLM_TZ_TNB_FUSED_FFN=2)
+    elif [[ "$MODE" == "legacy" ]]; then
+      MODE_ENV=(LLM_TZ_TNB_REAL=0 LLM_TZ_TNB_FUSED_FFN=0)
+    fi
     ;;
   current-legacy|current-tnb)
     CMD=("$REPO/tools/tnb/test-full-model.sh")
@@ -249,7 +260,8 @@ for i in $(seq 1 "$REPS"); do
       exit "$status"
     fi
   else
-    if LLM_TZ_BENCH=1 \
+    if env "${MODE_ENV[@]}" \
+      LLM_TZ_BENCH=1 \
       LLM_TZ_BENCH_LABEL="$label" \
       LLM_TZ_SKIP_PERF_PROFILE=1 \
       "${CMD[@]}" --prompt "$PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" >"$run_log" 2>&1; then
@@ -262,6 +274,28 @@ for i in $(seq 1 "$REPS"); do
       rm -f "$run_log"
       exit "$status"
     fi
+  fi
+  if grep -Eq \
+    'Error: Compute error|graph_compute: .*failed|process_ubatch: failed to compute|llama_decode: failed to decode|srv .*Compute error|policy session begin failed' \
+    "$run_log"; then
+    echo "benchmark reported an inference error: run=$i log=$run_log" >&2
+    exit 1
+  fi
+  if ! awk '
+    /LLM_TZ_BENCH[[:space:]]/ {
+      prompt = generated = throughput = ""
+      for (i = 1; i <= NF; i++) {
+        split($i, field, "=")
+        if (field[1] == "prompt_n") prompt = field[2] + 0
+        if (field[1] == "generated_n") generated = field[2] + 0
+        if (field[1] == "throughput_tps") throughput = field[2] + 0
+      }
+      if (prompt >= 0 && generated > 0 && throughput > 0) valid = 1
+    }
+    END { exit valid ? 0 : 1 }
+  ' "$run_log"; then
+    echo "benchmark produced no valid positive result: run=$i log=$run_log" >&2
+    exit 1
   fi
   rm -f "$run_log"
 done
