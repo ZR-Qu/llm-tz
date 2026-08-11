@@ -50,7 +50,7 @@ git -C tnb-host-optee am ../rk-llama.cpp/platform/patches/optee-os/*.patch
 ```
 
 The production build parameters are recorded in
-`tools/tnb/build-rk3588-pgt40-dynshm.sh`. Its output also supplies the
+`tools/tnb/build.sh`. Its output also supplies the
 `export-ta_arm64` dev kit used to build both user TAs.
 
 ## Reconstruct the Linux/RKNPU tree
