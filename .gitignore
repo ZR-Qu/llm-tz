@@ -146,6 +146,14 @@ poetry.toml
 # emscripten
 a.out.*
 
+# Audited TNB firmware inputs kept for reproducible platform builds
+!/platform/tnb-firmware/base/*.bin
+!/platform/tnb-firmware/captures/*.bin
+
+# Local TNB TA rollback artifacts
+/llm-tz/ta/*.before-*.ta*
+/llm-tz/tnb/ta/*.before-*.ta*
+
 # LLM-TZ demo local dependencies and build outputs
 /demo/backend/.venv/
 /demo/backend/__pycache__/
