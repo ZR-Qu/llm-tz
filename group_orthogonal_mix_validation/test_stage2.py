@@ -23,6 +23,7 @@ from obfuscate_group_orthogonal_mix import (
     atomic_publish,
     derive_policy_binding,
     parse_blocks,
+    orthmix_profile,
     require_expected_input_hash,
     write_policy,
 )
@@ -101,6 +102,12 @@ class Stage2Tests(unittest.TestCase):
             self.assertFalse(policy["activation_group_permutation"]["enabled"])
             self.assertTrue(policy["activation_group_orthogonal_mix"]["enabled"])
             self.assertEqual(policy["activation_group_orthogonal_mix"]["blocks"], [0, 13, 27])
+
+    def test_08_supported_wo_profiles_include_qwen3_4b(self):
+        self.assertEqual(orthmix_profile((2048, 2048)), (2048, 2048))
+        self.assertEqual(orthmix_profile((4096, 2560)), (2560, 4096))
+        with self.assertRaises(Stage2Error):
+            orthmix_profile((2560, 2560))
 
 
 if __name__ == "__main__":

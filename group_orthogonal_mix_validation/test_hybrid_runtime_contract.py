@@ -28,10 +28,11 @@ def validate_hybrid_runtime_meta(meta: dict[str, object]) -> None:
     for expected_block, entry in zip(EXPECTED_BLOCKS, entries):
         if not isinstance(entry, dict) or entry.get("block_index") != expected_block:
             raise ValueError("wrong, duplicate, or swapped orthmix block")
+        channels = entry.get("channels")
         if (entry.get("location") != "attn_output_before_wo" or
                 entry.get("weight_tensor") != f"blk.{expected_block}.attn_output.weight" or
-                entry.get("channels") != 2048 or entry.get("group_size") != 32 or
-                entry.get("n_groups") != 64 or
+                channels not in (2048, 4096) or entry.get("group_size") != 32 or
+                entry.get("n_groups") != channels // 32 or
                 entry.get("mode") != "group_orthogonal_mix" or
                 entry.get("permutation_semantics") != "perm[dst]=src" or
                 len(str(entry.get("secret_bundle_sha256", ""))) != 64):
@@ -94,6 +95,13 @@ class HybridRuntimeContractTests(unittest.TestCase):
     def test_valid_hybrid_meta_and_policy(self):
         validate_hybrid_runtime_meta(valid_meta())
         validate_hybrid_policy(valid_policy())
+
+    def test_valid_qwen3_4b_hybrid_meta(self):
+        meta = valid_meta()
+        for entry in meta["activation_group_orthogonal_mixes"]:
+            entry["channels"] = 4096
+            entry["n_groups"] = 128
+        validate_hybrid_runtime_meta(meta)
 
     def test_meta_rejects_partial_or_swapped_protection(self):
         for mutate in (

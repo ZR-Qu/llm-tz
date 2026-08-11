@@ -31,6 +31,8 @@ class HybridPackageContractTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not (cls.package / "policy.json").is_file():
+            raise unittest.SkipTest(f"package fixture not available: {cls.package}")
         cls.policy = json.loads((cls.package / "policy.json").read_text())
         cls.meta_raw = (cls.package / "runtime_public.meta.json").read_bytes()
         cls.meta = json.loads(cls.meta_raw)

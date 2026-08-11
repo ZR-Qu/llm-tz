@@ -39,10 +39,12 @@ def validate_runtime_meta(meta: dict[str, object]) -> list[dict[str, object]]:
     for expected, entry in zip(EXPECTED_BLOCKS, entries):
         if not isinstance(entry, dict) or entry.get("block_index") != expected:
             raise ValueError("wrong, duplicate, or swapped block")
+        channels = entry.get("channels")
         if (entry.get("location") != "attn_output_before_wo" or
                 entry.get("weight_tensor") != f"blk.{expected}.attn_output.weight" or
-                entry.get("channels") != 2048 or entry.get("group_size") != 32 or
-                entry.get("n_groups") != 64 or entry.get("mode") != "group_orthogonal_mix" or
+                channels not in (2048, 4096) or entry.get("group_size") != 32 or
+                entry.get("n_groups") != channels // 32 or
+                entry.get("mode") != "group_orthogonal_mix" or
                 entry.get("permutation_semantics") != "perm[dst]=src" or
                 len(str(entry.get("secret_bundle_sha256", ""))) != 64):
             raise ValueError("bad orthmix entry")
@@ -72,6 +74,8 @@ class RuntimeContractTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not (cls.package / "policy.json").is_file():
+            raise unittest.SkipTest(f"package fixture not available: {cls.package}")
         cls.policy = json.loads((cls.package / "policy.json").read_text())
         cls.raw_meta = (cls.package / "runtime_public.meta.json").read_bytes()
         cls.meta = json.loads(cls.raw_meta)
