@@ -54,8 +54,8 @@ export function Sidebar({ mode, activeView, onViewChange }: Props) {
 
       <div className="mt-auto rounded-lg border border-zinc-200 bg-white px-3 py-3 text-xs text-zinc-500">
         <div className="mb-1 flex items-center gap-2 text-zinc-700">
-          <span className={`h-2 w-2 rounded-full ${mode === "tee" ? "bg-[#166534]" : mode === "public-only" ? "bg-[#b45309]" : "bg-zinc-400"}`} />
-          {mode === "tee" ? "Protected Active" : mode === "public-only" ? "Public-only Degraded" : "Baseline (No TEE)"}
+          <span className={`h-2 w-2 rounded-full ${mode === "tee" || mode === "tnb" ? "bg-[#166534]" : mode === "public-only" ? "bg-[#b45309]" : "bg-zinc-400"}`} />
+          {mode === "tee" ? "Protected Active" : mode === "tnb" ? "TNB Active" : mode === "public-only" ? "Public-only Degraded" : "Baseline (No TEE)"}
         </div>
         <div>v2.13 Demo · RKNPU / OP-TEE</div>
       </div>

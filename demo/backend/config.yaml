@@ -14,9 +14,9 @@ server:
 models:
   default: qwen3_1_7b
   qwen3_1_7b:
-    display_name: Qwen3-1.7B-Q8_0
+    display_name: Qwen3-1.7B-0.35 TNB
     baseline_model: /home/radxa/file/model/Qwen3-1.7B-Q8_0.gguf
-    policy_id: qwen3-1.7b-v2.13-eval
+    policy_id: qwen3-1.7b-0.35
     protected_ffn_blocks: 28
     activation_group_blocks: 3
   qwen3_4b:
@@ -32,7 +32,7 @@ timeouts:
   attack_seconds: 120
 
 demo:
-  default_mode: tee
+  default_mode: tnb
   infer_default_n_predict: 2048
   public_only_compare_n_predict: 48
   protected_default_n_predict: 2048

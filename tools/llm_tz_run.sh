@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_run.sh [--policy-id ID|--policy policy.json] [--mode tee|public-only] [--prompt TEXT] [llama-cli args...]
+Usage: tools/llm_tz_run.sh [--policy-id ID|--policy policy.json] [--mode tee|public-only] [--tnb] [--prompt TEXT] [llama-cli args...]
 
 Examples:
   tools/llm_tz_run.sh --policy-id qwen3-1.7b-v2.10 --mode tee --prompt 'Hello' -n 64
@@ -12,6 +12,7 @@ Examples:
 Environment:
   public-only mode may use LLAMA_CLI and TEEC_LIB_DIR for local testing.
   tee mode only uses root-owned /etc/llm-tz/runner.conf.
+  --tnb enables the TNB direct-core FFN path for tee mode.
 EOF
 }
 
@@ -26,6 +27,7 @@ POLICY_ID=
 MODE=tee
 PROMPT=
 EXTRA_ARGS=()
+TNB_MODE=0
 
 while (($#)); do
   case "$1" in
@@ -43,6 +45,11 @@ while (($#)); do
       ;;
     --tee)
       MODE=tee
+      shift
+      ;;
+    --tnb)
+      MODE=tee
+      TNB_MODE=1
       shift
       ;;
     --public-only|--public)
@@ -68,6 +75,11 @@ while (($#)); do
       ;;
   esac
 done
+
+if [[ "$TNB_MODE" == "1" ]]; then
+  LLM_TZ_TNB_REAL=1
+  LLM_TZ_TNB_FUSED_FFN=2
+fi
 
 load_runner_conf() {
   if [[ ! -f "$RUNNER_CONF" ]]; then

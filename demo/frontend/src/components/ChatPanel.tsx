@@ -84,10 +84,10 @@ export function ChatPanel({
               </div>
               <div>
                 <div className="text-sm font-semibold text-zinc-900">
-                  {mode === "tee" ? "LLM-TZ Agent" : mode === "public-only" ? "Public-only Path" : "Baseline Model"}
+                  {mode === "tee" ? "LLM-TZ Agent" : mode === "tnb" ? "TNB Agent" : mode === "public-only" ? "Public-only Path" : "Baseline Model"}
                 </div>
                 <div className="text-xs text-zinc-500">
-                  {mode === "tee" ? "Protected Path Active" : mode === "public-only" ? "输出退化（缺少 TEE restore）" : "原始模型（无 TEE 保护）"}
+                  {mode === "tee" ? "Protected Path Active" : mode === "tnb" ? "TNB direct-core Path Active" : mode === "public-only" ? "输出退化（缺少 TEE restore）" : "原始模型（无 TEE 保护）"}
                 </div>
               </div>
             </div>
@@ -120,7 +120,7 @@ export function ChatPanel({
 
           {lastRun && lastRun.mode !== mode ? (
             <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-              当前结果来自 {lastRun.mode === "tee" ? "Protected" : lastRun.mode === "public-only" ? "Public-only" : "Baseline"} 模式。切换到 {mode === "tee" ? "Protected" : mode === "public-only" ? "Public-only" : "Baseline"} 后请重新运行。
+              当前结果来自 {modeLabel(lastRun.mode)} 模式。切换到 {modeLabel(mode)} 后请重新运行。
             </div>
           ) : null}
           <div ref={answerRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto pr-1 text-[15px] leading-7 text-zinc-800 thin-scrollbar">
@@ -179,7 +179,7 @@ export function ChatPanel({
             onChange={(event: { target: { value: string } }) => onPromptChange(event.target.value)}
             rows={2}
             className="block w-full resize-none rounded-xl border-0 bg-transparent px-2 py-2 text-sm leading-6 text-zinc-900 outline-none placeholder:text-zinc-400"
-            placeholder={mode === "tee" ? "向 Protected 路径提问..." : mode === "public-only" ? "向 Public-only 路径提问（输出将退化）..." : "向 Baseline 原始模型提问..."}
+            placeholder={mode === "tee" ? "向 Protected 路径提问..." : mode === "tnb" ? "向 TNB direct-core 路径提问..." : mode === "public-only" ? "向 Public-only 路径提问（输出将退化）..." : "向 Baseline 原始模型提问..."}
           />
           <div className="mt-2 flex items-center justify-between border-t border-zinc-100 pt-2">
             <div className="text-xs text-zinc-400">
@@ -236,6 +236,10 @@ export function ChatPanel({
       </div>
     </main>
   );
+}
+
+function modeLabel(mode: Mode): string {
+  return mode === "tee" ? "Protected" : mode === "tnb" ? "TNB" : mode === "public-only" ? "Public-only" : "Baseline";
 }
 
 function AssistantBubble({ text }: { text: string }) {

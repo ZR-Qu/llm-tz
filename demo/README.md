@@ -5,6 +5,7 @@
 ## 功能范围
 
 - Protected 单路聊天演示
+- TNB单路聊天演示
 - Public-only -> Protected 一键串行对比
 - 右侧 Trust Rail：TEE/RKNPU/TA restore 状态
 - 轻量运行摘要：generated tokens、decode throughput
@@ -39,7 +40,19 @@ models:
   default: qwen3_4b
 ```
 
+## TNB模式
+
+选择`TNB`后输入问题并点击`运行`，用于验证TNB安全NPU数据面和Layer TA协同推理
+
+TNB模式使用策略`qwen3-1.7b-0.35`，当前只支持单次推理
+
 ## 启动后端
+
+启动Protected或TNB模式前刷新sudo凭据
+
+```bash
+sudo -v
+```
 
 ```bash
 cd /home/radxa/file/rk-llama.cpp/demo/backend

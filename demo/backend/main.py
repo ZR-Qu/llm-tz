@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from config import load_config
 from log_parser import extract_output, parse_evidence, parse_metrics, parse_trust, tail_lines
 from runner import CommandRunner
-from schemas import AttackName, AttackReport, AttackResult, AttackSummary, CompareRequest, CompareResponse, CompareResult, InferRequest, InferResponse, Metrics, TrustState
+from schemas import AttackName, AttackReport, AttackResult, AttackSummary, CompareRequest, CompareResponse, CompareResult, InferRequest, InferResponse, InferenceMode, Metrics, TrustState
 from server_runner import TeeServerRunner
 
 
@@ -116,7 +116,7 @@ async def infer(request: InferRequest) -> InferResponse:
         )
     trust = None
     evidence = parse_evidence(result.combined)
-    if request.mode == "tee":
+    if _is_protected_mode(request.mode):
         trust = parse_trust(
             result.combined,
             config.model.protected_ffn_blocks,
@@ -136,7 +136,7 @@ async def infer(request: InferRequest) -> InferResponse:
 
 
 @app.get("/api/infer/stream")
-async def infer_stream(mode: str, prompt: str, n_predict: int | None = None) -> StreamingResponse:
+async def infer_stream(mode: InferenceMode, prompt: str, n_predict: int | None = None) -> StreamingResponse:
     if inference_lock.locked():
         raise HTTPException(status_code=423, detail="Inference engine is busy. Please wait for the current task to complete.")
     count = n_predict or config.infer_default_n_predict
@@ -154,7 +154,7 @@ async def infer_stream(mode: str, prompt: str, n_predict: int | None = None) -> 
                     await asyncio.sleep(0)
                 text = "".join(combined)
                 trust = None
-                if mode == "tee":
+                if _is_protected_mode(mode):
                     trust = parse_trust(text, config.model.protected_ffn_blocks, config.model.activation_group_blocks)
                     _mark_verified()
                 result = InferResponse(
@@ -345,7 +345,7 @@ async def run_attack(name: AttackName) -> AttackReport:
 def _compare_result(mode: str, semantic: str, n_predict: int, text: str) -> CompareResult:
     trust = None
     evidence = parse_evidence(text)
-    if mode == "tee":
+    if _is_protected_mode(mode):
         trust = parse_trust(text, config.model.protected_ffn_blocks, config.model.activation_group_blocks)
     return CompareResult(
         mode=mode,
@@ -358,6 +358,10 @@ def _compare_result(mode: str, semantic: str, n_predict: int, text: str) -> Comp
         evidence=evidence,
         trust=trust,
     )
+
+
+def _is_protected_mode(mode: str) -> bool:
+    return mode in {"tee", "tnb"}
 
 
 async def _run_attack(name: str) -> AttackReport:
@@ -444,7 +448,7 @@ def _remember_logs(text: str) -> None:
 
 def _mark_verified() -> None:
     global last_trust_source
-    last_trust_source = "last_successful_tee_run"
+    last_trust_source = "last_successful_protected_run"
 
 
 async def _wait_inference_idle(timeout: float) -> bool:
@@ -467,7 +471,7 @@ def _visible_text(text: str) -> str:
     chunks = []
     for raw in text.splitlines(keepends=True):
         stripped = raw.strip()
-        if not stripped or stripped.startswith(("LLM_TZ_", "[ Prompt:", "build      :", "model      :", "modalities :", "available commands:", "Loading model", "Exiting", "llama_memory_breakdown_print:")):
+        if not stripped or stripped.startswith(("LLM_TZ_", "LLM-TZ: TNB timings", "LLM-TZ: TNB core timings", "[ Prompt:", "build      :", "model      :", "modalities :", "available commands:", "Loading model", "Exiting", "llama_memory_breakdown_print:")):
             continue
         if stripped.startswith(">") or stripped.startswith("/"):
             continue

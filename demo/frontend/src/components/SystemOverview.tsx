@@ -33,7 +33,7 @@ export function SystemOverview({ mode, status, trust, metrics, sessionActive }: 
               </p>
             </div>
             <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600">
-              {mode === "tee" ? "Protected Path" : mode === "public-only" ? "Public-only Path" : "Baseline Path"}
+              {mode === "tee" ? "Protected Path" : mode === "tnb" ? "TNB direct-core Path" : mode === "public-only" ? "Public-only Path" : "Baseline Path"}
             </div>
           </div>
         </section>

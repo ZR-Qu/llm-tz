@@ -17,8 +17,8 @@ export function TopBar({ mode, onModeChange }: Props) {
       <div className="flex items-center gap-3">
         <ModeSelector mode={mode} onChange={onModeChange} />
         <div className="flex h-8 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-600">
-          <Circle size={8} fill={mode === "tee" ? "#166534" : mode === "public-only" ? "#b45309" : "#6b7280"} strokeWidth={0} />
-          {mode === "tee" ? "Protected Active" : mode === "public-only" ? "Public-only Degraded" : "Baseline (No TEE)"}
+          <Circle size={8} fill={mode === "tee" || mode === "tnb" ? "#166534" : mode === "public-only" ? "#b45309" : "#6b7280"} strokeWidth={0} />
+          {mode === "tee" ? "Protected Active" : mode === "tnb" ? "TNB Active" : mode === "public-only" ? "Public-only Degraded" : "Baseline (No TEE)"}
         </div>
         <button className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100" type="button">
           <Moon size={17} strokeWidth={1.5} />

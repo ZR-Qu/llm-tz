@@ -43,10 +43,11 @@ export function SettingsView({
               <h3 className="text-sm font-semibold text-zinc-900">推理路径</h3>
             </div>
             <ModeSelector mode={mode} onChange={onModeChange} />
-            <div className="mt-4 grid grid-cols-3 gap-3">
+            <div className="mt-4 grid grid-cols-4 gap-3">
               <ModeNote title="Baseline" text="原始模型路径，用作效果和性能参照" active={mode === "baseline"} />
               <ModeNote title="Public-only" text="公开模型单独运行，用于展示保护后的退化效果" active={mode === "public-only"} />
               <ModeNote title="Protected" text="通过 OP-TEE 与 RKNPU 协同完成可信推理" active={mode === "tee"} />
+              <ModeNote title="TNB" text="通过 TNB PTA 承载安全 NPU 数据面" active={mode === "tnb"} />
             </div>
           </div>
 
@@ -102,7 +103,7 @@ export function SettingsView({
               <PathRow label="Project Root" value="./" />
               <PathRow label="LLM-TZ Source" value="./llm-tz" />
               <PathRow label="Policy" value="/opt/llm-tz/policies/<policy-id>/policy.json" />
-              <PathRow label="Protected Model" value="/opt/llm-tz/policies/<policy-id>/public_protected.gguf" />
+              <PathRow label="Protected Model" value="/opt/llm-tz/policies/qwen3-1.7b-0.35/public_ffn_orthmix.gguf" />
               <PathRow label="Runtime Meta" value="/opt/llm-tz/policies/<policy-id>/runtime_public.meta.json" />
             </div>
           </div>

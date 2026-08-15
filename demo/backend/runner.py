@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import resource
 import select
 import signal
 import subprocess
@@ -27,9 +28,22 @@ class RunResult:
 
 class CommandRunner:
     def __init__(self, config: AppConfig):
+        self._ensure_nofile_limit()
         self.config = config
         self._proc_lock = threading.Lock()
         self._current_proc: subprocess.Popen | None = None
+
+    @staticmethod
+    def _ensure_nofile_limit() -> None:
+        required = 65536
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = required if hard == resource.RLIM_INFINITY else min(required, hard)
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        if target < required:
+            raise RuntimeError(
+                f"open-file hard limit is too low: {hard}, required: {required}"
+            )
 
     def build_command(self, mode: str, prompt: str, n_predict: int) -> list[str]:
         continuous = [
@@ -62,6 +76,16 @@ class CommandRunner:
             return [
                 *self.config.llm_tz_run,
                 "--mode", "tee",
+                "--policy-id", self.config.model.policy_id,
+                "--prompt", prompt,
+                "--",
+                *continuous,
+            ]
+        if mode == "tnb":
+            return [
+                *self.config.llm_tz_run,
+                "--mode", "tee",
+                "--tnb",
                 "--policy-id", self.config.model.policy_id,
                 "--prompt", prompt,
                 "--",

@@ -66,6 +66,10 @@ def parse_evidence(text: str) -> list[str]:
         "enabled protected-linear",
         "enabled activation group",
         "protection active",
+        "TNB direct registered-weight path active",
+        "TNB cached slot-select",
+        "TNB protected-linear",
+        "TNB host I/O fused",
     ]
     for line in text.splitlines():
         if any(pattern in line for pattern in patterns):

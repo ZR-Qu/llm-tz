@@ -28,7 +28,7 @@ type ChatMessage = {
 const initialPrompt = "请一句话解释LLM-TZ如何结合RKNPU和OP-TEE实现可信端侧大模型推理";
 
 export default function App() {
-  const [mode, setMode] = useState<Mode>("tee");
+  const [mode, setMode] = useState<Mode>("tnb");
   const [prompt, setPrompt] = useState(initialPrompt);
   const [answer, setAnswer] = useState("");
   const [conversationMode, setConversationMode] = useState<"single" | "continuous">("single");
@@ -413,6 +413,10 @@ export default function App() {
     }
     if (nextMode !== "tee") {
       setConversationMode("single");
+      if (sessionActive || sessionStarting) {
+        setSessionActive(false);
+        void stopContinuousSession();
+      }
     }
     setMode(nextMode);
   };

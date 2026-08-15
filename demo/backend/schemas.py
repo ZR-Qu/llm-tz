@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-InferenceMode = Literal["baseline", "public-only", "tee"]
+InferenceMode = Literal["baseline", "public-only", "tee", "tnb"]
 
 
 class InferRequest(BaseModel):

@@ -10,6 +10,7 @@ const modes: Array<{ key: Mode; label: string }> = [
   { key: "baseline", label: "Baseline" },
   { key: "public-only", label: "Public-only" },
   { key: "tee", label: "Protected" },
+  { key: "tnb", label: "TNB" },
 ];
 
 export function ModeSelector({ mode, onChange }: Props) {

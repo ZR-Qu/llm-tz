@@ -1,4 +1,4 @@
-export type Mode = "baseline" | "public-only" | "tee";
+export type Mode = "baseline" | "public-only" | "tee" | "tnb";
 
 export type Metrics = {
   prompt_n?: number | null;
