@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <tee_internal_api.h>
 
+#include "include/layer_common.h"
 #include "tnb_ta.h"
 
 struct llm_tz_tnb_core_client {
@@ -47,5 +48,16 @@ TEE_Result llm_tz_tnb_core_matmul_slot(
 TEE_Result llm_tz_tnb_core_get_profile(
 	struct llm_tz_tnb_core_client *client, struct tnb_ta_profile *profile);
 bool llm_tz_tnb_core_is_open(const struct llm_tz_tnb_core_client *client);
+
+#ifdef LLM_TZ_SECURE_RAM_TEST
+TEE_Result llm_tz_tnb_core_secure_ram_test_begin(
+	struct llm_tz_tnb_core_client *client,
+	struct llm_tz_secure_ram_test_info *info);
+TEE_Result llm_tz_tnb_core_secure_ram_test_check(
+	struct llm_tz_tnb_core_client *client,
+	struct llm_tz_secure_ram_test_check *check);
+TEE_Result llm_tz_tnb_core_secure_ram_test_end(
+	struct llm_tz_tnb_core_client *client);
+#endif
 
 #endif

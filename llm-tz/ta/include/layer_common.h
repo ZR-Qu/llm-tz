@@ -64,6 +64,30 @@
 #define LLM_TZ_CMD_ACT_FORWARD_ORTHMIX                55
 #define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META 56
 #define LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION        57
+#define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_BEGIN          60
+#define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_CHECK         61
+#define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_END           62
+
+#define LLM_TZ_SECURE_RAM_TEST_VERSION 1
+#define LLM_TZ_SECURE_RAM_TEST_PAGE_SIZE 4096u
+#define LLM_TZ_SECURE_RAM_TEST_PATTERN_SIZE 32u
+
+/* Must remain byte-compatible with pta_tnb_secure_ram_test_{info,check}. */
+struct llm_tz_secure_ram_test_info {
+    uint32_t version;
+    uint32_t page_size;
+    uint64_t physical_address;
+    uint64_t token;
+    uint8_t pattern[LLM_TZ_SECURE_RAM_TEST_PATTERN_SIZE];
+};
+
+struct llm_tz_secure_ram_test_check {
+    uint32_t version;
+    uint32_t active;
+    uint32_t unchanged;
+    uint32_t changed_bytes;
+};
+
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
 #define LLM_TZ_ACT_PERM_META_VERSION 1

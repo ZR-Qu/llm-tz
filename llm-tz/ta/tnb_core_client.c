@@ -10,6 +10,18 @@
 #include "../tnb/ta/tnb_linear_m9_6144x672_template.h"
 #include "../tnb/ta/tnb_linear_m9_6144x704_template.h"
 
+#ifdef LLM_TZ_SECURE_RAM_TEST
+_Static_assert(LLM_TZ_SECURE_RAM_TEST_VERSION ==
+	       PTA_TNB_SECURE_RAM_TEST_VERSION,
+	       "Secure RAM test version mismatch");
+_Static_assert(sizeof(struct llm_tz_secure_ram_test_info) ==
+	       sizeof(struct pta_tnb_secure_ram_test_info),
+	       "Secure RAM test info ABI mismatch");
+_Static_assert(sizeof(struct llm_tz_secure_ram_test_check) ==
+	       sizeof(struct pta_tnb_secure_ram_test_check),
+	       "Secure RAM test check ABI mismatch");
+#endif
+
 _Static_assert(TNB_LINEAR_2048X2048_COMMAND_BLOB_COUNT ==
 	       TNB_LINEAR_6144X704_COMMAND_BLOB_COUNT,
 	       "multi-core command blobs must have equal sizes");
@@ -147,6 +159,60 @@ bool llm_tz_tnb_core_is_open(const struct llm_tz_tnb_core_client *client)
 {
 	return client && client->session != TEE_HANDLE_NULL;
 }
+
+#ifdef LLM_TZ_SECURE_RAM_TEST
+TEE_Result llm_tz_tnb_core_secure_ram_test_begin(
+	struct llm_tz_tnb_core_client *client,
+	struct llm_tz_secure_ram_test_info *info)
+{
+	TEE_Param params[4] = { 0 };
+	TEE_Result res;
+
+	if (!client || !info)
+		return TEE_ERROR_BAD_PARAMETERS;
+	res = ensure_open(client);
+	if (res)
+		return res;
+	params[0].memref.buffer = info;
+	params[0].memref.size = sizeof(*info);
+	return core_invoke(client, PTA_TNB_CMD_SECURE_RAM_TEST_BEGIN,
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+				TEE_PARAM_TYPE_NONE), params);
+}
+
+TEE_Result llm_tz_tnb_core_secure_ram_test_check(
+	struct llm_tz_tnb_core_client *client,
+	struct llm_tz_secure_ram_test_check *check)
+{
+	TEE_Param params[4] = { 0 };
+	TEE_Result res;
+
+	if (!client || !check)
+		return TEE_ERROR_BAD_PARAMETERS;
+	res = ensure_open(client);
+	if (res)
+		return res;
+	params[0].memref.buffer = check;
+	params[0].memref.size = sizeof(*check);
+	return core_invoke(client, PTA_TNB_CMD_SECURE_RAM_TEST_CHECK,
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+				TEE_PARAM_TYPE_NONE), params);
+}
+
+TEE_Result llm_tz_tnb_core_secure_ram_test_end(
+	struct llm_tz_tnb_core_client *client)
+{
+	TEE_Param params[4] = { 0 };
+
+	if (!client)
+		return TEE_ERROR_BAD_PARAMETERS;
+	return core_invoke(client, PTA_TNB_CMD_SECURE_RAM_TEST_END,
+		TEE_PARAM_TYPES(TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE), params);
+}
+#endif
 
 TEE_Result llm_tz_tnb_core_abort(struct llm_tz_tnb_core_client *client)
 {

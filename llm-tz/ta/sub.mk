@@ -17,5 +17,10 @@ ifeq ($(CFG_LLM_TZ_RESIDENCY_TEST),y)
 cflags-layer_ta.c-y += -DLLM_TZ_RESIDENCY_TEST=1
 endif
 
+ifeq ($(CFG_LLM_TZ_SECURE_RAM_TEST),y)
+cflags-layer_ta.c-y += -DLLM_TZ_SECURE_RAM_TEST=1
+cflags-tnb_core_client.c-y += -DLLM_TZ_SECURE_RAM_TEST=1
+endif
+
 cflags-remove-ffn_store.c-y += -Os
 cflags-ffn_store.c-y += -O3

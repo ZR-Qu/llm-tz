@@ -3059,6 +3059,164 @@ static int wait_for_memory_test_file(const char *path, unsigned int seconds)
     return g_memory_test_stop ? 1 : -1;
 }
 
+#ifdef LLM_TZ_SECURE_RAM_TEST
+static int write_secure_ram_test_state(
+    const char *path, const char *phase,
+    const struct llm_tz_secure_ram_test_info *info,
+    const struct llm_tz_secure_ram_test_check *check)
+{
+    char temporary[1024];
+    char pattern[LLM_TZ_SECURE_RAM_TEST_PATTERN_SIZE * 2 + 1];
+    FILE *file;
+    size_t i;
+
+    if (!path || !phase || !info ||
+        snprintf(temporary, sizeof(temporary), "%s.%ld", path,
+                 (long)getpid()) >= (int)sizeof(temporary)) {
+        fprintf(stderr, "secure RAM test state path is too long\n");
+        return -1;
+    }
+    for (i = 0; i < sizeof(info->pattern); ++i)
+        snprintf(pattern + i * 2, sizeof(pattern) - i * 2,
+                 "%02x", info->pattern[i]);
+    pattern[sizeof(pattern) - 1] = '\0';
+    file = fopen(temporary, "w");
+    if (!file) {
+        perror(temporary);
+        return -1;
+    }
+    if (fprintf(file,
+                "pid=%ld\nphase=%s\nversion=%u\nsecure_pa=0x%llx\n"
+                "secure_size=%u\ntoken=0x%llx\npattern=%s\n",
+                (long)getpid(), phase, info->version,
+                (unsigned long long)info->physical_address, info->page_size,
+                (unsigned long long)info->token, pattern) < 0) {
+        fclose(file);
+        unlink(temporary);
+        return -1;
+    }
+    if (check && fprintf(file,
+                         "check_active=%u\ncheck_unchanged=%u\n"
+                         "check_changed_bytes=%u\n",
+                         check->active, check->unchanged,
+                         check->changed_bytes) < 0) {
+        fclose(file);
+        unlink(temporary);
+        return -1;
+    }
+    if (fclose(file) != 0 || rename(temporary, path) != 0) {
+        perror(path);
+        unlink(temporary);
+        return -1;
+    }
+    return 0;
+}
+
+static int command_tnb_secure_ram_victim(const char *state_path,
+                                          const char *stop_path,
+                                          unsigned int timeout_seconds)
+{
+    struct llm_tz_rknpu_measurement measurement;
+    struct llm_tz_secure_ram_test_info info;
+    struct llm_tz_secure_ram_test_check check;
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    int session_open = 0;
+    int policy_open = 0;
+    int canary_active = 0;
+    int fd = -1;
+    int rc = -1;
+
+    if (!state_path || !stop_path || !timeout_seconds)
+        return -1;
+    signal(SIGINT, memory_test_signal);
+    signal(SIGTERM, memory_test_signal);
+    unlink(state_path);
+    unlink(stop_path);
+    memset(&measurement, 0, sizeof(measurement));
+    memset(&info, 0, sizeof(info));
+    memset(&check, 0, sizeof(check));
+
+    if (open_session(&ctx, &sess) != 0)
+        goto out;
+    session_open = 1;
+    if (open_policy_session_from_env(&sess) != 0)
+        goto out;
+    policy_open = 1;
+    fd = tnb_driver_prepare(&measurement, session_id);
+    if (fd < 0 || verify_measurement(&sess, &measurement) != 0)
+        goto out;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &info;
+    op.params[0].tmpref.size = sizeof(info);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_SECURE_RAM_TEST_BEGIN, &op) != 0 ||
+        info.version != LLM_TZ_SECURE_RAM_TEST_VERSION ||
+        info.page_size != LLM_TZ_SECURE_RAM_TEST_PAGE_SIZE ||
+        !info.physical_address ||
+        (info.physical_address & (info.page_size - 1)) ||
+        info.token == 0) {
+        fprintf(stderr, "Secure RAM canary BEGIN returned invalid info\n");
+        goto out;
+    }
+    canary_active = 1;
+    printf("SECURE_RAM_TEE phase=ready pa=0x%llx size=%u token=0x%llx\n",
+           (unsigned long long)info.physical_address, info.page_size,
+           (unsigned long long)info.token);
+    fflush(stdout);
+    if (write_secure_ram_test_state(state_path, "ready", &info, NULL) != 0 ||
+        wait_for_memory_test_file(stop_path, timeout_seconds) != 0)
+        goto out;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT,
+                                     TEEC_NONE, TEEC_NONE, TEEC_NONE);
+    op.params[0].tmpref.buffer = &check;
+    op.params[0].tmpref.size = sizeof(check);
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_SECURE_RAM_TEST_CHECK, &op) != 0 ||
+        check.version != LLM_TZ_SECURE_RAM_TEST_VERSION ||
+        check.active != 1) {
+        fprintf(stderr, "Secure RAM canary CHECK failed\n");
+        goto out;
+    }
+    printf("SECURE_RAM_TEE phase=checked active=%u unchanged=%u "
+           "changed_bytes=%u\n", check.active, check.unchanged,
+           check.changed_bytes);
+    fflush(stdout);
+    if (write_secure_ram_test_state(state_path, "checked", &info, &check) != 0)
+        goto out;
+    if (check.unchanged != 1)
+        goto out;
+    rc = 0;
+
+out:
+    if (canary_active) {
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE,
+                                         TEEC_NONE, TEEC_NONE);
+        if (invoke_simple(&sess, LLM_TZ_CMD_TNB_SECURE_RAM_TEST_END, &op) != 0)
+            rc = -1;
+    }
+    if (policy_open)
+        (void)close_policy_session(&sess);
+    if (fd >= 0)
+        close(fd);
+    if (session_open) {
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+    }
+    memset(&measurement, 0, sizeof(measurement));
+    memset(&info, 0, sizeof(info));
+    memset(&check, 0, sizeof(check));
+    memset(session_id, 0, sizeof(session_id));
+    return rc;
+}
+#endif
+
 static int command_tnb_memory_victim(const char *state_path,
                                      const char *continue_path,
                                      const char *stop_path,
@@ -3612,6 +3770,10 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s tnb-tensor-selftest\n", argv0);
     fprintf(stderr, "  %s tnb-memory-victim STATE CONTINUE STOP [timeout_seconds]\n",
             argv0);
+#ifdef LLM_TZ_SECURE_RAM_TEST
+    fprintf(stderr, "  %s tnb-secure-ram-victim STATE STOP [timeout_seconds]\n",
+            argv0);
+#endif
     fprintf(stderr, "  %s tnb-linear-selftest [--shape=6144x2048] [--rows=1..%u]\n",
             argv0, LLM_TZ_TNB_MAX_BATCH_ROWS);
     fprintf(stderr, "  %s tnb-single-linear-stress [--iterations=N]\n",
@@ -3806,6 +3968,29 @@ int main(int argc, char **argv)
                                          (unsigned int)timeout_seconds) == 0 ?
                0 : 1;
     }
+#ifdef LLM_TZ_SECURE_RAM_TEST
+    if (strcmp(argv[1], "tnb-secure-ram-victim") == 0) {
+        unsigned long timeout_seconds = 60;
+        char *end = NULL;
+
+        if (argc < 4 || argc > 5) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (argc == 5) {
+            errno = 0;
+            timeout_seconds = strtoul(argv[4], &end, 10);
+            if (errno || !end || *end || timeout_seconds == 0 ||
+                timeout_seconds > UINT32_MAX) {
+                usage(argv[0]);
+                return 1;
+            }
+        }
+        return command_tnb_secure_ram_victim(
+                   argv[2], argv[3], (unsigned int)timeout_seconds) == 0 ?
+               0 : 1;
+    }
+#endif
     if (strcmp(argv[1], "tnb-linear-selftest") == 0) {
         int reverse = 0;
         uint32_t rows = 1;

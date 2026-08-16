@@ -153,6 +153,12 @@ static int cmd_requires_policy_session(uint32_t cmd_id)
     case LLM_TZ_CMD_ACT_FORWARD_ORTHMIX:
     case LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION:
         return 1;
+#ifdef LLM_TZ_SECURE_RAM_TEST
+    case LLM_TZ_CMD_TNB_SECURE_RAM_TEST_BEGIN:
+    case LLM_TZ_CMD_TNB_SECURE_RAM_TEST_CHECK:
+    case LLM_TZ_CMD_TNB_SECURE_RAM_TEST_END:
+        return 1;
+#endif
     default:
         return 0;
     }
@@ -1499,6 +1505,54 @@ out:
     return res;
 }
 
+#ifdef LLM_TZ_SECURE_RAM_TEST
+static TEE_Result cmd_tnb_secure_ram_test_begin(
+	struct llm_tz_ta_session_ctx *ctx, uint32_t param_types,
+	TEE_Param params[4])
+{
+	const uint32_t expected = TEE_PARAM_TYPES(
+		TEE_PARAM_TYPE_MEMREF_OUTPUT, TEE_PARAM_TYPE_NONE,
+		TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+
+	if (!ctx || param_types != expected || !params[0].memref.buffer ||
+		params[0].memref.size < sizeof(struct llm_tz_secure_ram_test_info))
+		return TEE_ERROR_BAD_PARAMETERS;
+	params[0].memref.size = sizeof(struct llm_tz_secure_ram_test_info);
+	return llm_tz_tnb_core_secure_ram_test_begin(
+		&ctx->tnb_core,
+		(struct llm_tz_secure_ram_test_info *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_tnb_secure_ram_test_check(
+	struct llm_tz_ta_session_ctx *ctx, uint32_t param_types,
+	TEE_Param params[4])
+{
+	const uint32_t expected = TEE_PARAM_TYPES(
+		TEE_PARAM_TYPE_MEMREF_OUTPUT, TEE_PARAM_TYPE_NONE,
+		TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+
+	if (!ctx || param_types != expected || !params[0].memref.buffer ||
+		params[0].memref.size < sizeof(struct llm_tz_secure_ram_test_check))
+		return TEE_ERROR_BAD_PARAMETERS;
+	params[0].memref.size = sizeof(struct llm_tz_secure_ram_test_check);
+	return llm_tz_tnb_core_secure_ram_test_check(
+		&ctx->tnb_core,
+		(struct llm_tz_secure_ram_test_check *)params[0].memref.buffer);
+}
+
+static TEE_Result cmd_tnb_secure_ram_test_end(
+	struct llm_tz_ta_session_ctx *ctx, uint32_t param_types)
+{
+	const uint32_t expected = TEE_PARAM_TYPES(
+		TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
+		TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
+
+	if (!ctx || param_types != expected)
+		return TEE_ERROR_BAD_PARAMETERS;
+	return llm_tz_tnb_core_secure_ram_test_end(&ctx->tnb_core);
+}
+#endif
+
 static TEE_Result cmd_provision_act_perm_begin(uint32_t param_types, TEE_Param params[4])
 {
     const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
@@ -2516,6 +2570,20 @@ matmul_fail:
         return cmd_tnb_ffn_io(
             (struct llm_tz_ta_session_ctx *)sess_ctx,
             param_types, params);
+#ifdef LLM_TZ_SECURE_RAM_TEST
+    case LLM_TZ_CMD_TNB_SECURE_RAM_TEST_BEGIN:
+        return cmd_tnb_secure_ram_test_begin(
+            (struct llm_tz_ta_session_ctx *)sess_ctx,
+            param_types, params);
+    case LLM_TZ_CMD_TNB_SECURE_RAM_TEST_CHECK:
+        return cmd_tnb_secure_ram_test_check(
+            (struct llm_tz_ta_session_ctx *)sess_ctx,
+            param_types, params);
+    case LLM_TZ_CMD_TNB_SECURE_RAM_TEST_END:
+        return cmd_tnb_secure_ram_test_end(
+            (struct llm_tz_ta_session_ctx *)sess_ctx,
+            param_types);
+#endif
     default:
         return TEE_ERROR_NOT_SUPPORTED;
     }
