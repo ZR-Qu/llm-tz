@@ -1,34 +1,17 @@
-# LLM-TZ Attack Validation
+# LLM-TZ安全性验证
 
-本目录提供 LLM-TZ 的命令行攻击验证脚本，用于检查 protected session、measurement gate 和 policy hash binding 是否按预期拒绝未授权访问
+用于检查受保护会话、完整性度量、策略绑定、REE内存残留、FFN中间数据驻留和Secure RAM访问隔离
 
-## 用法
+完整测试环境、实测结果和安全边界见[安全性验证文档](../docs-llmtz/安全性验证文档.md)
 
-在仓库根目录运行
+## 运行前准备
 
-```bash
-cd <repo>
-```
+- 完成LLM-TZ、TNB和REE-side RKNPU driver部署
+- 准备已导入的`<policy-id>`
+- 重启后先按[RKNPU驱动部署文档](../docs-llmtz/RKNPU驱动部署文档.md)完成measurement provisioning
+- 从`rk-llama.cpp`仓库根目录运行命令
 
-运行全部验证：
-
-```bash
-AttackValidation/llm_tz_attack_demo.sh recommended \
-  --policy-id <policy-id>
-```
-
-单独运行某一项：
-
-```bash
-AttackValidation/llm_tz_attack_demo.sh malicious-ca
-
-AttackValidation/llm_tz_attack_demo.sh unmeasured-rknpu
-
-AttackValidation/llm_tz_attack_demo.sh policy-tamper \
-  --policy-id <policy-id>
-```
-
-如果 `driver-npu` 不在默认位置：
+默认驱动目录为相邻的`../driver-npu`，使用其他目录时执行：
 
 ```bash
 AttackValidation/llm_tz_attack_demo.sh recommended \
@@ -37,41 +20,78 @@ AttackValidation/llm_tz_attack_demo.sh recommended \
   --tester <driver-npu-dir>/build-tools/rknpu_llmtz_prepare_test
 ```
 
-## 验证项
+## 基础验证
 
-| 名称 | 内容 | 通过效果 |
-| --- | --- | --- |
-| `malicious-ca` | 未授权客户端尝试抢占 active RKNPU protected session | `SUBMIT`、`GET_MEASUREMENT`、`PREPARE_SESSION` 被拒绝 |
-| `unmeasured-rknpu` | 未经过 measurement/session gate 的路径尝试访问受保护状态 | 未准备、重复激活、竞争 session 被拒绝 |
-| `policy-tamper` | 篡改临时 policy 的 hash binding | 检测到 `policy hash mismatch` |
+推荐入口：
 
-`policy-tamper` 只修改 `AttackValidation/tmp/` 下的临时副本，不会修改已安装的 policy 目录
-
-## 预期输出
-
-全部通过时会看到类似输出：
-
-```text
-LLM_TZ_ATTACK name=malicious-ca status=pass evidence="external CA denied"
-LLM_TZ_ATTACK name=unmeasured-rknpu status=pass evidence="measurement gate denied"
-LLM_TZ_ATTACK name=policy-tamper status=pass evidence="policy hash mismatch"
-LLM_TZ_ATTACK_REPORT path=AttackValidation/reports/latest.json
+```bash
+AttackValidation/llm_tz_attack_demo.sh recommended \
+  --policy-id <policy-id>
 ```
 
-结构化结果：
+`recommended`依次验证未授权CA、未度量RKNPU会话和策略篡改，不运行内存扫描或破坏性内核测试
 
-```text
-AttackValidation/reports/latest.json
+单独运行：
+
+```bash
+AttackValidation/llm_tz_attack_demo.sh malicious-ca
+AttackValidation/llm_tz_attack_demo.sh unmeasured-rknpu
+AttackValidation/llm_tz_attack_demo.sh policy-tamper \
+  --policy-id <policy-id>
 ```
 
-原始日志：
+## REE用户态内存残留验证
 
-```text
-AttackValidation/reports/samples/malicious-ca-client.log
-AttackValidation/reports/samples/rknpu-session-gate.log
-AttackValidation/reports/samples/policy-tamper.log
+```bash
+AttackValidation/test-memory-theft.sh \
+  --policy-id <policy-id>
 ```
 
-## 边界
+脚本先确认扫描器能够找到普通REE canary，再将相同canary导入secure tensor并擦除REE缓冲区，随后检查其是否仍出现在目标进程可读映射中
 
-脚本用于验证未授权用户态客户端、session hijack、未测量 RKNPU 路径和 policy/artifact 篡改防护
+该测试覆盖REE用户态虚拟地址空间
+
+## FFN中间数据驻留验证
+
+```bash
+AttackValidation/test-ffn-memory.sh <policy-id>
+```
+
+脚本临时构建并安装启用`CFG_LLM_TZ_RESIDENCY_TEST=y`的Layer TA，在实际推理请求暂停期间扫描Gate、Up、hidden和Down数据，结束后恢复稳定Layer TA
+
+当前实测对象为Qwen3-1.7B的TNB路径，运行结束后必须确认输出包含`[RESTORE] stable Layer TA restored`
+
+## Secure RAM访问隔离验证
+
+该测试需要测试专用固件和Layer TA：
+
+```text
+CFG_TNB_SECURITY_TEST=y
+CFG_LLM_TZ_SECURE_RAM_TEST=y
+```
+
+构建内核探针：
+
+```bash
+make -C AttackValidation/probes
+```
+
+执行写探测：
+
+```bash
+AttackValidation/test-kernel-memory-theft.sh \
+  --policy-id <policy-id> \
+  --allow-fatal-probe \
+  --attempt ioremap-write
+```
+
+该命令可能触发异步SError、内核panic和设备重启，只能在具备串口或持久化panic日志的测试环境运行
+
+当前结果说明被测地址上的Secure RAM写操作未按普通内存访问完成
+
+## 输出文件
+
+- `AttackValidation/reports/`：测试报告
+- `AttackValidation/tmp/`：临时文件
+- `AttackValidation/probes/`：内核模块构建产物
+
