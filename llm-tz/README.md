@@ -185,8 +185,8 @@ Run with TEE enabled:
 
 ```sh
 tools/llm_tz_run.sh \
-  --policy "$LLM_TZ_WORK/policy.json" \
-  --mode tee \
+  --policy-id "<policy-id>" \
+  --mode protected \
   --prompt "Hello" \
   -n 64
 ```

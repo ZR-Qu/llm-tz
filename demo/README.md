@@ -1,6 +1,6 @@
 # LLM-TZ Demo
 
-这个目录是 LLM-TZ 的前后端演示层，只调用现有命令，不修改 TA、driver、GGML/RKNPU backend 或模型保护逻辑。
+LLM-TZ 的前后端演示层
 
 ## 功能范围
 
@@ -11,11 +11,9 @@
 - 轻量运行摘要：generated tokens、decode throughput
 - Evidence Log：展示后端日志中解析到的可信路径证据
 
-当前版本不展示 TTFT，不实现 Attack Lab，也不做完整 benchmark dashboard。
-
 ## 配置
 
-先确认 `demo/backend/config.yaml` 中的路径符合当前开发板：
+`demo/backend/config.yaml` 路径需符合当前开发板：
 
 ```yaml
 project_root: /home/radxa/file/rk-llama.cpp
@@ -25,7 +23,7 @@ commands:
   llm_tz_run: sudo -n /usr/local/bin/llm-tz-run
 ```
 
-如果在另一块板上运行，例如项目目录是 `/home/radxa/project3136859-387887`，需要同步改：
+如项目目录为 `/home/radxa/project3136859-387887`，需要同步修改：
 
 ```yaml
 project_root: /home/radxa/project3136859-387887
@@ -33,7 +31,7 @@ commands:
   llama_cli: /home/radxa/project3136859-387887/build-llmtz/bin/llama-cli
 ```
 
-4B 演示可把默认模型改成：
+4B 演示需要将默认模型改成：
 
 ```yaml
 models:

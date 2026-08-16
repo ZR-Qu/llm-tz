@@ -1,6 +1,6 @@
 # 2026年全国大学生计算机系统能力大赛-操作系统设计赛(全国)-OS功能挑战赛道
 
-## LLM-TZ：基于 OP-TEE 与 RKNPU 的边缘大模型可信推理系统
+## LLM-TZ：基于 OP-TEE 与 RKNPU 的端侧大模型可信推理系统
 
 ## 参赛信息
 
@@ -31,7 +31,7 @@ LLM-TZ 将大规模公开计算保留在 Normal World 和 RKNPU 路径中执行�
 
 新增的核心实现主要位于 `./llm-tz` 目录，包含 OP-TEE TA、host provision 工具、安全存储、策略校验、关键计算可信校正和激活保护逻辑
 
-`ggml/src/ggml-rknpu2` 中包含与 RKNPU backend 的接入代码，`driver-npu/` 中包含 RKNPU 驱动可信接入模块，`tools/` 中包含部署、运行、评测和攻击验证脚本
+`ggml/src/ggml-rknpu2`中包含RKNPU backend接入代码，`platform/patches/`中包含OP-TEE和RKNPU平台补丁，`tools/`中包含部署、运行、评测和攻击验证脚本
 
 项目以 Qwen、Hermes、Ministral 等量化大模型为实验对象，围绕首 token 延迟、单样本推理时间、吞吐量、PPL 恢复质量和公开模型单独运行退化效果进行验证
 
@@ -88,7 +88,7 @@ LLM-TZ 保留 RKNPU 的主要推理计算能力，将少量私有参数、策略
 
 ### 4. RKNPU 驱动可信接入模块
 
-项目在 `driver-npu/` 中提供 RKNPU 驱动 overlay，引入 LLM-TZ session state machine，增加 `PREPARE_SESSION`、`GET_MEASUREMENT`、`ACTIVATE_SESSION`、`CLOSE_SESSION` 等 ioctl 流程
+项目在`platform/patches/rknpu/`中提供RKNPU补丁，引入LLM-TZ session state machine，增加`PREPARE_SESSION`、`GET_MEASUREMENT`、`ACTIVATE_SESSION`、`CLOSE_SESSION`等ioctl流程
 
 驱动侧提供 RKNPU module text measurement，并在 TA 验证通过后进入 ACTIVE 状态，对非 owner 进程的 submit 进行拦截，从而把 RKNPU 提交路径纳入可信推理会话
 
@@ -103,11 +103,12 @@ LLM-TZ 保留 RKNPU 的主要推理计算能力，将少量私有参数、策略
 ├── llm-tz/                     # OP-TEE TA、host CA 与安全存储逻辑
 │   ├── ta/                     # TA 侧命令分发、安全存储、可信校正与激活保护
 │   └── host/                   # provision、measurement、self-test 等 host 工具
-├── driver-npu/                 # RKNPU 驱动可信接入 overlay
-│   ├── drivers/rknpu/          # session、measurement、submit gate 等驱动改动
-│   └── tools/                  # measurement provision 与驱动状态测试工具
 ├── ggml/src/ggml-rknpu2/       # RKNPU backend 与 LLM-TZ runtime bridge
 │   └── llm-tz/                 # Normal World 到 OP-TEE TA 的 client bridge
+├── platform/                   # TNB平台补丁和固件打包输入
+│   ├── patches/optee-os/       # TNB PTA补丁
+│   ├── patches/rknpu/          # REE-side RKNPU driver补丁
+│   └── tnb-firmware/           # TNB OP-TEE FIT打包输入
 ├── tools/                      # 部署、运行、benchmark、PPL 评估脚本
 ├── tools/gguf_split/           # 保护模型与 policy package 生成工具
 ├── AttackValidation/           # 攻击验证与对比脚本
@@ -124,37 +125,37 @@ tools/llm_tz_deploy.sh                  部署 LLM-TZ runtime
 tools/llm_tz_run.sh                     受控运行入口
 tools/llm_tz_benchmark.sh               推理性能测试
 tools/llm_tz_eval_ppl.sh                PPL 恢复质量测试
-driver-npu/drivers/rknpu/rknpu_llmtz.c  RKNPU LLM-TZ session 与 measurement 支持
-driver-npu/drivers/rknpu/rknpu_job.c    RKNPU submit gate 接入
-driver-npu/tools/llmtz-provision-rknpu.sh  RKNPU measurement provision
-driver-npu/tools/rknpu_llmtz_prepare_test.c RKNPU session state machine 测试
+platform/patches/rknpu/                 REE-side RKNPU driver补丁
+platform/patches/optee-os/              TNB PTA补丁
+platform/tnb-firmware/pack.sh           TNB OP-TEE FIT打包
+platform/README.md                       TNB平台源码与补丁基线
+tools/tnb/README.md                      TNB构建与诊断工具说明
 llm-tz/ta/layer_ta.c                    TA command 分发
 llm-tz/ta/ffn_store.c                   关键线性层与非线性恢复
 llm-tz/ta/act_group_perm_store.c        激活分组置换
 ggml/src/ggml-rknpu2/llm-tz/matmul_client.c  Normal World 到 TA 的 bridge
 ggml/src/ggml-rknpu2/ggml-rknpu2.cpp    RKNPU graph 执行与 protected 节点接入
 docs-llmtz/代码说明文档.md              代码结构与调用链说明
+docs-llmtz/TNB部署文档.md               TNB OP-TEE固件部署
+docs-llmtz/RKNPU驱动部署文档.md         REE-side RKNPU driver部署
 ```
 
 ## 完整部署流程
 
 ### 1. RKNPU 驱动可信接入模块
 
-`driver-npu/` 是 RKNPU 驱动 overlay，需要覆盖到匹配 kernel tree 的 `drivers/rknpu/` 中
+RKNPU驱动以`platform/patches/rknpu/`补丁集交付，需要应用到匹配的完整kernel tree
 
 该模块提供 RKNPU session state machine、module text measurement 和 ACTIVE submit gate
 
 ```bash
-RKNPU_DRIVER_TREE=<rknpu-driver-tree>
-
-cp -a driver-npu/drivers/rknpu/. "$RKNPU_DRIVER_TREE/drivers/rknpu/"
-cp -a driver-npu/tools/llmtz-provision-rknpu.sh "$RKNPU_DRIVER_TREE/tools/"
-cp -a driver-npu/tools/rknpu_llmtz_prepare_test.c "$RKNPU_DRIVER_TREE/tools/"
+git -C <rknpu-kernel-tree> am \
+  <rk-llama.cpp>/platform/patches/rknpu/*.patch
 ```
 
 编译并替换 `rknpu.ko` 后重启系统
 
-完整 kernel 编译细节见 `driver-npu/README.md`
+源码基线和补丁应用方式见[`platform/README.md`](./platform/README.md)，模块编译、冷部署和measurement provisioning见[`RKNPU驱动部署文档`](./docs-llmtz/RKNPU驱动部署文档.md)
 
 ### 2. RKNPU measurement provision
 
@@ -208,7 +209,70 @@ cmake -B build-llmtz \
 cmake --build build-llmtz -j$(nproc)
 ```
 
-### 5. 部署 policy package
+### 5. 离线生成保护模型
+
+离线工具先生成覆盖全部完整FFN块的public disturbed model和protection secrets，再组合OrthMix。通用参数固定使用35%扰动、rank 8和Factor Multiplexing
+
+当前限制：
+
+- 输入模型需为Q8_0 GGUF；
+- Protected Linear自动选择全部完整FFN块，当前最多48块；
+- OrthMix当前固定处理`0,13,27`；
+- `compose_ffn_orthmix.py`当前只接受2048或4096通道模型。
+
+生成FFN-only包：
+
+```bash
+MODEL="<original-model.gguf>"
+FFN="<ffn-output-dir>"
+FFN_POLICY_ID="<ffn-policy-id>"
+PROTECTED_LINEAR_SEED="<private-random-seed>"
+
+test -f "$MODEL" || { echo "找不到模型：$MODEL"; exit 1; }
+test ! -e "$FFN" || { echo "输出目录已存在：$FFN"; exit 1; }
+mkdir -p "$FFN"
+
+python3 tools/gguf_split/obfuscate_protection_policy.py \
+  "$MODEL" \
+  --public-model "$FFN/public_protected.gguf" \
+  --secret-dir "$FFN/secrets" \
+  --runtime-meta "$FFN/runtime_public.meta.json" \
+  --policy "$FFN/policy.json" \
+  --policy-id "$FFN_POLICY_ID" \
+  --act-blocks "" \
+  --rank 8 \
+  --mask-mode loro-fm \
+  --scale 0.35 \
+  --noise-mag 0.04 \
+  --min-delta-ratio 0.02 \
+  --delta-limit-ratio 0.25 \
+  --cornerstone-count 4 \
+  --fm-terms 2 \
+  --protected-linear-seed "$PROTECTED_LINEAR_SEED"
+```
+
+不传`--ffn-blocks`时，脚本自动保护模型中的全部完整FFN块。`PROTECTED_LINEAR_SEED`用于生成protection secrets，应随机生成、保密，且不同policy不应复用
+
+组合OrthMix：
+
+```bash
+HYBRID="<hybrid-output-dir>"
+POLICY_ID="<policy-id>"
+FFN_SHA="$(sha256sum "$FFN/public_protected.gguf" | awk '{print $1}')"
+
+test ! -e "$HYBRID" || { echo "输出目录已存在：$HYBRID"; exit 1; }
+
+python3 tools/gguf_split/compose_ffn_orthmix.py \
+  "$FFN" \
+  --output-dir "$HYBRID" \
+  --expected-ffn-model-sha256 "$FFN_SHA" \
+  --policy-id "$POLICY_ID" \
+  --policy-binding-source "policy.json:policy_id"
+```
+
+最终的`$HYBRID`包含public disturbed model、runtime meta、policy和provision-only的protection secrets。运行时不应依赖明文protection secrets
+
+### 6. 部署policy package
 
 policy package 包含公开模型、公开元数据、策略文件和 provision-only 的私有参数
 
@@ -220,7 +284,7 @@ tools/llm_tz_deploy.sh \
   --work-dir <policy-workdir>
 ```
 
-### 6. 推理验证
+### 7. 推理验证
 
 ```bash
 tools/llm_tz_run.sh \
@@ -235,7 +299,7 @@ RKNPU measurement verified
 protection active
 ```
 
-### 7. PPL 评估
+### 8. PPL评估
 
 ```bash
 LLM_TZ_FFN_CHUNK_M=<chunk-m> \
@@ -251,13 +315,13 @@ tools/llm_tz_eval_ppl.sh \
 
 ## 测试结果
 
-### 推理性能
+### Protected LLM-TZ推理性能（历史数据）
 
-在 Qwen3、Hermes、Qwen2.5 等多个量化大模型上，LLM-TZ 对首 token 延迟、单样本推理时间和吞吐量进行了对比测试
+以下历史五模型数据使用Protected LLM-TZ恢复路径，未启用TNB
 
 Qwen3-1.7B、Qwen3-4B、Hermes-3-3B 的首 token 延迟损耗控制在 30% 以内，Ministral-3-3B 的首 token 数据未纳入下表汇总
 
-| 模型 | Baseline 首 token 延迟 | TEE 首 token 延迟 | 绝对变化 | 损耗 |
+| 模型 | Baseline首token延迟 | Protected LLM-TZ首token延迟 | 绝对变化 | 损耗 |
 |---|---:|---:|---:|---:|
 | Qwen3-1.7B | 503.878 ms | 611.554 ms | +107.676 ms | +21.37% |
 | Qwen3-4B | 858.072 ms | 1094.962 ms | +236.890 ms | +27.61% |
@@ -266,7 +330,7 @@ Qwen3-1.7B、Qwen3-4B、Hermes-3-3B 的首 token 延迟损耗控制在 30% 以�
 
 128 token 单样本推理时间和吞吐量对比如下：
 
-| 模型 | 指标 | Baseline | TEE | 绝对变化 | 损耗 |
+| 模型 | 指标 | Baseline | Protected LLM-TZ | 绝对变化 | 损耗 |
 |---|---|---:|---:|---:|---:|
 | Qwen3-1.7B | 单样本推理时间 | 11237.938 ms | 13385.368 ms | +2147.430 ms | +19.11% |
 | Qwen3-1.7B | 吞吐量 | 5.962354 tok/s | 5.010450 tok/s | -0.951904 tok/s | -15.97% |
@@ -279,13 +343,27 @@ Qwen3-1.7B、Qwen3-4B、Hermes-3-3B 的首 token 延迟损耗控制在 30% 以�
 | Qwen2.5-7B | 单样本推理时间 | 4933.115 ms | 6507.562 ms | +1574.447 ms | +31.91% |
 | Qwen2.5-7B | 吞吐量 | 2.690785 tok/s | 2.119883 tok/s | -0.570902 tok/s | -21.22% |
 
+### Qwen3-1.7B TEE-TNB性能
+
+使用Qwen3-1.7B Q8_0、policy ID`qwen3-1.7b-0.35`、`hello`输入9token、生成64token，每种模式重复5次
+
+| 模式 | TTFT | 运行时样本时间 | 吞吐量 |
+|---|---:|---:|---:|
+| Baseline | 513.045ms | 10964.022ms | 6.123850tok/s |
+| Protected LLM-TZ | 602.858ms | 13285.601ms | 5.052224tok/s |
+| TEE-TNB LLM-TZ | 573.208ms | 10504.934ms | 6.444021tok/s |
+
+TEE-TNB LLM-TZ相对Protected LLM-TZ的吞吐量提高27.55%，本次测试吞吐量为6.44tok/s，Baseline为6.12tok/s
+
+完整测试方法、数据和真实截图见[性能测试文档](./docs-llmtz/性能测试文档.md)
+
 ### 多模型 PPL 恢复效果
 
 在多模型 PPL 对照实验中，公开模型单独运行时模型质量明显退化
 
-启用 TEE 可信路径后，PPL 基本恢复到 baseline 水平
+启用Protected LLM-TZ可信路径后，PPL基本恢复到baseline水平
 
-| 模型 | 保护块数 | Baseline | Public-only | LLM-TZ 保护推理 | 恢复偏差 |
+| 模型 | 保护块数 | Baseline | Public-only | Protected LLM-TZ | 恢复偏差 |
 |---|---:|---:|---:|---:|---:|
 | Qwen3-1.7B | 28 | 83.51 | 19185638.10 | 80.42 | -3.70% |
 | Ministral-3-3B | 26 | 30.82 | 394.46 | 31.19 | +1.22% |

@@ -1,128 +1,160 @@
-# TNB Task Capture
+# TNB工具说明
 
-`matmul` submits a deterministic `INT8 1x2048 x 2048x6144 -> INT32` operation and checks the result against a CPU reference. `inspect.py` only parses captures emitted by the temporary RKNPU driver patch.
+`tools/tnb/`包含TNB固件构建、链路诊断、NPU复位和command template采集工具
 
-Passing `--reserve BYTES` allocates an unused GEM before A/B/C so their IOVAs move. Comparing a normal capture with a reserved capture identifies relocatable command fields.
+TNB完整部署流程见[`docs-llmtz/TNB部署文档.md`](../../docs-llmtz/TNB部署文档.md)
 
-Passing `--down` changes the operation to the audited reverse shape,
-`INT8 1x6144 x 6144x2048 -> INT32`.
+## 1. 工具分类
 
-Passing `--small` uses `INT8 1x64 x 64x64 -> INT32` for secure-memory and task-submission bring-up.
+| 文件 | 用途 | 使用场景 |
+|---|---|---|
+| `build.sh` | 构建包含TNB PTA的OP-TEE Core | TNB固件构建 |
+| `matmul.c` | 运行确定性REE侧RKNN矩阵乘并校验CPU结果 | NPU基础验证、测试数据生成 |
+| `chain.c` | 验证Gate/Up、SwiGLU、Down和输出恢复链 | TNB链路诊断 |
+| `reset.c` | 通过RKNPU ioctl复位NPU | TNB超时后的诊断恢复 |
+| `capture.sh` | 采集多NPU core的真实RKNPU任务 | command template重新采集 |
+| `inspect.py` | 解析capture、识别地址字段并生成模板 | command template审计 |
+| `test-chain.sh` | 固定开发环境的链路回归 | 开发回归 |
+| `test-full-model.sh` | 固定Qwen3-1.7B环境的完整模型回归 | 开发回归 |
 
-Passing `--dump DIR` writes the runtime A, native-layout B, and verified C buffers for a diagnostic vector.
 
-`chain` exercises the protected-linear gate, up, SwiGLU recovery, down, and
-final export path with the two captured template weights. It validates secure
-tensor permissions, shapes, lifetime, and finite output for `1..10` rows. It
-uses page-aligned weights so the client exercises direct registered-weight
-mapping. It does not validate model accuracy because the diagnostic weights
-are not model weights.
+## 2. 构建TNB OP-TEE
 
-```sh
+`build.sh`使用当前RK3588 TNB内存参数构建OP-TEE Core：
+
+```bash
+export OPTEE_ROOT="<optee-os-dir>"
+export OPTEE_OUT="<optee-output-dir>"
+
+./tools/tnb/build.sh
+```
+
+主要输出为`$OPTEE_OUT/core/tee.bin`和`$OPTEE_OUT/export-ta_arm64`
+
+## 3. 构建诊断工具
+
+构建REE侧矩阵乘和NPU复位工具：
+
+```bash
+make -C tools/tnb matmul reset
+```
+
+`chain`依赖已经构建的`build-llmtz/bin/libggml-rknpu2.so`：
+
+```bash
+make -C tools/tnb chain
+```
+
+清理生成文件：
+
+```bash
+make -C tools/tnb clean
+```
+
+## 4. 验证普通NPU矩阵乘
+
+`matmul`通过REE侧RKNN接口执行INT8矩阵乘，并将NPU输出与CPU结果比较。它不经过Layer TA或TNB PTA，不能证明受保护推理链可用
+
+```bash
+./tools/tnb/matmul
+./tools/tnb/matmul --down
+./tools/tnb/matmul --small
+```
+
+生成`chain`需要的测试输入和weight：
+
+```bash
+mkdir -p /tmp/tnb-linear /tmp/tnb-linear-down
+./tools/tnb/matmul --dump /tmp/tnb-linear
+./tools/tnb/matmul --down --dump /tmp/tnb-linear-down
+```
+
+## 5. 验证TNB FFN链
+
+`chain`通过`matmul_client`进入Layer TA，再由`tnb_core_client`调用TNB PTA。它使用诊断weight验证secure tensor权限、形状、生命周期和输出有效性，不验证模型精度
+
+```bash
 sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    LLM_TZ_META=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/runtime_public.meta.json \
-    ./tools/tnb/chain --rows 2
+  LLM_TZ_POLICY="<policy.json>" \
+  LLM_TZ_META="<runtime_public.meta.json>" \
+  ./tools/tnb/chain --rows 2
 ```
 
-Repeat the complete gate/up/recovery/down chain in one process and one TEE
-session to isolate persistent device-state failures from full-model graph
-execution:
+重复完整FFN链：
 
-```sh
+```bash
 sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    LLM_TZ_META=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/runtime_public.meta.json \
-    LLM_TZ_TNB_TRACE_CALLS=1 \
-    ./tools/tnb/chain --rows 1 --iterations 100
+  LLM_TZ_POLICY="<policy.json>" \
+  LLM_TZ_META="<runtime_public.meta.json>" \
+  ./tools/tnb/chain --rows 1 --iterations 100
 ```
 
-Use `--forward-only` to repeat only the two 2048x6144 tasks. This isolates the
-template that appears in the current timeout reports from SwiGLU recovery and
-the 6144x2048 down task:
+仅测试Gate/Up连续执行：
 
-```sh
+```bash
 sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    LLM_TZ_META=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/runtime_public.meta.json \
-    LLM_TZ_TNB_TRACE_CALLS=1 \
-    ./tools/tnb/chain --forward-only --rows 1 --iterations 500
+  LLM_TZ_POLICY="<policy.json>" \
+  LLM_TZ_META="<runtime_public.meta.json>" \
+  ./tools/tnb/chain --forward-only --rows 1 --iterations 100
 ```
 
-Use `--standalone-forward` to repeat one independent 2048x6144 task per
-iteration with no chain flags. Each call performs a complete
-prepare/activate/run/close cycle. This distinguishes repeated NPU ownership
-cycles from state retained between paired chain calls:
+`--standalone-forward`会为每次forward执行独立的prepare、activate、run和close，用于区分连续chain状态与NPU所有权切换问题
 
-```sh
-sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    LLM_TZ_META=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/runtime_public.meta.json \
-    LLM_TZ_TNB_TRACE_CALLS=1 \
-    ./tools/tnb/chain --standalone-forward --rows 1 --iterations 200
-```
+## 6. 复位NPU
 
-If the standalone three-core test fails, repeat the verified 1x64 single-core
-selftest in one measured driver session. This is a diagnostic comparison only;
-it does not replace the three-core production template:
+TNB硬件超时后，可在没有其他NPU client运行时执行：
 
-```sh
-sudo env \
-    LLM_TZ_POLICY=/opt/llm-tz/policies/qwen3-1.7b-v2.13-eval/policy.json \
-    ./llm-tz/host/llm_tz_host tnb-selftest \
-      --secure-pte=1 \
-      --full-security=1 \
-      --iommu=1 \
-      --uncached-command=1 \
-      --nonsecure-weight=1 \
-      --iterations=200
-```
-
-`regcfg_amount` counts register configurations only. The command GEM contains
-four additional protocol entries ending in `OP_ENABLE`; `inspect.py --emit-c`
-includes this fixed trailer in the generated command blob.
-
-Build the tool:
-
-```sh
-make -C tools/tnb
-```
-
-After a TNB hardware timeout and reboot, reset all RK3588 NPU cores and the
-IOMMU before opening an LLM-TZ measurement session. Run this with no other NPU
-client active:
-
-```sh
+```bash
 sudo ./tools/tnb/reset
 ```
 
-On the board, with no active NPU client, load the temporary module and collect two real runtime tasks:
+该工具扫描`/dev/dri/renderD*`，找到RKNPU设备后调用`RKNPU_ACT_RESET`。TNB已经进入`LOCKED`状态时仍可能需要重启系统
 
-```sh
-sudo rmmod rknpu
-sudo insmod ~/file/driver-npu/drivers/rknpu/rknpu.ko capture_id=1
-./tools/tnb/matmul
-sudo cp /sys/kernel/debug/rknpu/task_capture /tmp/tnb-1.bin
-echo 2 | sudo tee /sys/module/rknpu/parameters/capture_id
-./tools/tnb/matmul
-sudo cp /sys/kernel/debug/rknpu/task_capture /tmp/tnb-2.bin
-python3 tools/tnb/inspect.py /tmp/tnb-1.bin /tmp/tnb-2.bin
+## 7. 采集command template
+
+`capture.sh`和`inspect.py`只用于重新生成或审计command template，不属于正常部署和推理流程
+
+前置条件：
+
+- REE-side RKNPU driver暴露`capture_id`模块参数和`task_capture`debugfs节点
+- 没有其他NPU任务运行
+- 已构建`tools/tnb/matmul`
+
+采集decode模板：
+
+```bash
+sudo ./tools/tnb/capture.sh "<output-dir>"
 ```
 
-The temporary capture must be removed after task-template extraction; it is not part of the final TNB path.
+采集其他batch行数：
 
-Generate command-only headers for the two audited decode templates. The
-relocated capture is required so generation fails unless only the three
-whitelisted A/B/C addresses changed:
+```bash
+sudo env TNB_CAPTURE_M="<rows>" \
+  ./tools/tnb/capture.sh "<output-dir>"
+```
 
-```sh
-python3 tools/tnb/inspect.py --emit-template \
-    ../tnb-platform/captures/up.bin \
-    ../tnb-platform/captures/up-shift.bin \
-    linear_2048x6144 2048 12582912 24576
+脚本会为不同NPU core采集任务，通过额外GEM移动IOVA，调用`inspect.py`识别input、weight和output地址字段，并输出模板header和`SHA256SUMS`
 
-python3 tools/tnb/inspect.py --emit-template \
-    ../tnb-platform/captures/down.bin \
-    ../tnb-platform/captures/down-shift.bin \
-    linear_6144x2048 6144 12582912 8192
+单独比较capture：
+
+```bash
+python3 tools/tnb/inspect.py "<capture-a.bin>" "<capture-b.bin>"
+```
+
+command template发生变化时，必须重新审计允许变化的字段，不能直接把新capture作为可信模板
+
+## 8. 回归脚本
+
+`test-chain.sh`和`test-full-model.sh`包含固定文件hash、policy路径和实验参数，只用于复现当前开发环境，不作为通用部署入口
+
+普通用户验证TNB时应使用：
+
+```bash
+tools/llm_tz_run.sh \
+  --policy-id "<policy-id>" \
+  --mode tee-tnb \
+  --prompt hello \
+  --fit off \
+  --no-kv-offload \
+  -n 16
 ```
