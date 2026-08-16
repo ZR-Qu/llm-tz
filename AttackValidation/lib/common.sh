@@ -22,7 +22,7 @@ Usage:
 Options:
   --policy-id ID       Policy id under /opt/llm-tz/policies.
   --prefix PATH        Runtime prefix. Default: /opt/llm-tz.
-  --driver-dir PATH    driver-npu directory. Default: repo driver-npu if present.
+  --driver-dir PATH    Complete driver-npu tree. Default: ../driver-npu.
   --tester PATH        rknpu_llmtz_prepare_test path.
   --timeout SEC        Command timeout. Default: 60.
   -h, --help           Show this help.
@@ -62,57 +62,41 @@ status_line() {
 
 detect_driver_dir() {
   local explicit="${1:-}"
-  local candidate
   if [[ -n "$explicit" ]]; then
+    if [[ ! -d "$explicit" ]]; then
+      echo "missing driver-npu directory: $explicit" >&2
+      return 1
+    fi
     printf '%s\n' "$explicit"
-    return
+    return 0
   fi
-  for candidate in \
-    "$REPO_ROOT/driver-npu" \
-    "$REPO_ROOT/../driver-npu" \
-    "$HOME/driver-npu" \
-    "/home/radxa/file/driver-npu" \
-    "/home/radxa/driver-npu"; do
-    if [[ -x "$candidate/build-tools/rknpu_llmtz_prepare_test" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-  done
-  for candidate in \
-    "$REPO_ROOT/driver-npu" \
-    "$REPO_ROOT/../driver-npu" \
-    "$HOME/driver-npu" \
-    "/home/radxa/file/driver-npu" \
-    "/home/radxa/driver-npu"; do
-    if [[ -d "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-  done
-  printf '%s\n' "$REPO_ROOT/driver-npu"
+  if [[ -d "$REPO_ROOT/../driver-npu" ]]; then
+    printf '%s\n' "$REPO_ROOT/../driver-npu"
+    return 0
+  fi
+  echo "missing complete driver-npu tree: $REPO_ROOT/../driver-npu" >&2
+  echo "pass --driver-dir PATH to select another tree" >&2
+  return 1
 }
 
 detect_tester() {
   local explicit="${1:-}"
   local driver_dir="$2"
-  local candidate
   if [[ -n "$explicit" ]]; then
-    printf '%s\n' "$explicit"
-    return
-  fi
-  for candidate in \
-    "$driver_dir/build-tools/rknpu_llmtz_prepare_test" \
-    "$REPO_ROOT/driver-npu/build-tools/rknpu_llmtz_prepare_test" \
-    "$REPO_ROOT/../driver-npu/build-tools/rknpu_llmtz_prepare_test" \
-    "$HOME/driver-npu/build-tools/rknpu_llmtz_prepare_test" \
-    "/home/radxa/file/driver-npu/build-tools/rknpu_llmtz_prepare_test" \
-    "/home/radxa/driver-npu/build-tools/rknpu_llmtz_prepare_test"; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return
+    if [[ ! -x "$explicit" ]]; then
+      echo "missing executable tester: $explicit" >&2
+      return 1
     fi
-  done
-  printf '%s\n' "$driver_dir/build-tools/rknpu_llmtz_prepare_test"
+    printf '%s\n' "$explicit"
+    return 0
+  fi
+  if [[ -x "$driver_dir/build-tools/rknpu_llmtz_prepare_test" ]]; then
+    printf '%s\n' "$driver_dir/build-tools/rknpu_llmtz_prepare_test"
+    return 0
+  fi
+  echo "missing executable tester: $driver_dir/build-tools/rknpu_llmtz_prepare_test" >&2
+  echo "build it or pass --tester PATH" >&2
+  return 1
 }
 
 write_latest_json() {
