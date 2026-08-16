@@ -162,7 +162,16 @@ a.out.*
 /demo/frontend/dist/
 
 # LLM-TZ attack validation runtime outputs
-/AttackValidation/reports/latest.json
-/AttackValidation/reports/samples/*.log
+/AttackValidation/probes/.*.cmd
+/AttackValidation/probes/*.ko
+/AttackValidation/probes/*.mod
+/AttackValidation/probes/*.mod.c
+/AttackValidation/probes/Module.symvers
+/AttackValidation/probes/modules.order
+/AttackValidation/reports/*
+!/AttackValidation/reports/.gitkeep
+!/AttackValidation/reports/samples/
+/AttackValidation/reports/samples/*
+!/AttackValidation/reports/samples/.gitkeep
 /AttackValidation/tmp/*
 !/AttackValidation/tmp/.gitkeep
