@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_benchmark.sh --mode baseline|public-only|tee|legacy|tnb|current-legacy|current-tnb [options]
+Usage: tools/llm_tz_benchmark.sh --mode baseline|public-only|protected|tee-tnb|current-protected|current-tee-tnb [options]
 
 Metric scope:
   ttft_ms is llama.cpp internal prompt_ms: runtime prompt processing to first
@@ -11,17 +11,16 @@ Metric scope:
   and RKNPU protection initialization.
 
 Protected modes:
-  tnb                    TEE policy with the TNB FFN backend
-  legacy                 TEE policy with the legacy FFN restore backend
-  tee                    TEE policy using backend settings from the environment
+  protected              TEE policy with the protected restore path
+  tee-tnb                TEE policy with the TNB FFN backend
 
 Options:
-  --policy-id ID        policy id for tee/legacy/tnb mode (default: qwen3-1.7b-v2.13-eval)
+  --policy-id ID        policy id for protected/tee-tnb mode (default: qwen3-1.7b-v2.13-eval)
   --policy PATH         policy path for public-only source-tree testing
   --prompt TEXT         prompt text (default: Hello)
   -n, --n-predict N     number of tokens to generate (default: 16)
   -r, --repetitions N   number of repetitions (default: 3)
-  --llm-tz-run PATH     runner script (default: /usr/local/bin/llm-tz-run)
+  --llm-tz-run PATH     runner script (default: tools/llm_tz_run.sh)
   --llama-cli PATH      direct llama-cli path for baseline mode
   --baseline-model PATH original GGUF for baseline mode
   --skip-perf-profile   do not set CPU/GPU/NPU governors before running
@@ -35,14 +34,13 @@ POLICY=
 PROMPT=Hello
 N_PREDICT=16
 REPS=3
-LLM_TZ_RUN=/usr/local/bin/llm-tz-run
+LLM_TZ_RUN="$REPO/tools/llm_tz_run.sh"
 LLAMA_CLI=
 BASELINE_MODEL=/home/radxa/file/model/Qwen3-1.7B-Q8_0.gguf
 SKIP_PERF_PROFILE=0
 
 EXTRA_ARGS=()
 BENCH_ARGS=(--single-turn --no-display-prompt --no-perf --skip-chat-parsing --simple-io)
-MODE_ENV=()
 while (($#)); do
   case "$1" in
     --mode)
@@ -181,15 +179,10 @@ case "$MODE" in
       CMD=("$LLM_TZ_RUN" --mode public-only --policy-id "$POLICY_ID")
     fi
     ;;
-  tee|legacy|tnb)
-    CMD=("$LLM_TZ_RUN" --mode tee --policy-id "$POLICY_ID")
-    if [[ "$MODE" == "tnb" ]]; then
-      MODE_ENV=(LLM_TZ_TNB_REAL=1 LLM_TZ_TNB_FUSED_FFN=2)
-    elif [[ "$MODE" == "legacy" ]]; then
-      MODE_ENV=(LLM_TZ_TNB_REAL=0 LLM_TZ_TNB_FUSED_FFN=0)
-    fi
+  protected|tee-tnb)
+    CMD=("$LLM_TZ_RUN" --mode "$MODE" --policy-id "$POLICY_ID")
     ;;
-  current-legacy|current-tnb)
+  current-protected|current-tee-tnb)
     CMD=("$REPO/tools/tnb/test-full-model.sh")
     ;;
   *)
@@ -202,7 +195,7 @@ if [[ "$MODE" == "baseline" ]]; then
   echo "mode=${MODE} baseline_model=${BASELINE_MODEL@Q} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
 elif [[ -n "$POLICY" ]]; then
   echo "mode=${MODE} policy=${POLICY@Q} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
-elif [[ "$MODE" == "current-legacy" || "$MODE" == "current-tnb" ]]; then
+elif [[ "$MODE" == "current-protected" || "$MODE" == "current-tee-tnb" ]]; then
   echo "mode=${MODE} policy_id=qwen3-1.7b-v2.13-eval prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
 else
   echo "mode=${MODE} policy_id=${POLICY_ID} prompt=${PROMPT@Q} n_predict=${N_PREDICT} reps=${REPS}" >&2
@@ -215,8 +208,8 @@ trap 'rm -f "$TMP_OUT"' EXIT
 for i in $(seq 1 "$REPS"); do
   label="${MODE}-${i}"
   run_log="$(mktemp)"
-  if [[ "$MODE" == "current-legacy" || "$MODE" == "current-tnb" ]]; then
-    if [[ "$MODE" == "current-tnb" ]]; then
+  if [[ "$MODE" == "current-protected" || "$MODE" == "current-tee-tnb" ]]; then
+    if [[ "$MODE" == "current-tee-tnb" ]]; then
       tnb_real=1
       fused_ffn=2
     else
@@ -260,8 +253,7 @@ for i in $(seq 1 "$REPS"); do
       exit "$status"
     fi
   else
-    if env "${MODE_ENV[@]}" \
-      LLM_TZ_BENCH=1 \
+    if LLM_TZ_BENCH=1 \
       LLM_TZ_BENCH_LABEL="$label" \
       LLM_TZ_SKIP_PERF_PROFILE=1 \
       "${CMD[@]}" --prompt "$PROMPT" -n "$N_PREDICT" "${BENCH_ARGS[@]}" "${EXTRA_ARGS[@]}" >"$run_log" 2>&1; then

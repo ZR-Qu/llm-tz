@@ -317,4 +317,4 @@ if [[ "$SEAL_PROVISIONING" == "1" ]]; then
 fi
 
 echo "deployed LLM-TZ policy '$POLICY_ID'"
-echo "run: /usr/local/bin/llm-tz-run --mode tee --policy-id $POLICY_ID --prompt 'Hello' -n 64"
+echo "run: /usr/local/bin/llm-tz-run --mode protected --policy-id $POLICY_ID --prompt 'Hello' -n 64"

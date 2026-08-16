@@ -75,7 +75,7 @@ class CommandRunner:
         if mode == "tee":
             return [
                 *self.config.llm_tz_run,
-                "--mode", "tee",
+                "--mode", "protected",
                 "--policy-id", self.config.model.policy_id,
                 "--prompt", prompt,
                 "--",
@@ -84,8 +84,7 @@ class CommandRunner:
         if mode == "tnb":
             return [
                 *self.config.llm_tz_run,
-                "--mode", "tee",
-                "--tnb",
+                "--mode", "tee-tnb",
                 "--policy-id", self.config.model.policy_id,
                 "--prompt", prompt,
                 "--",

@@ -275,4 +275,4 @@ elif grep -F 'LLM-TZ: TNB protected-linear full-model path active' "$log" >/dev/
     exit 1
 fi
 
-echo "TNB FULL-MODEL INFERENCE PASS mode=$([[ "$test_tnb_real" == "1" ]] && echo tnb || echo legacy)"
+echo "TNB FULL-MODEL INFERENCE PASS mode=$([[ "$test_tnb_real" == "1" ]] && echo tee-tnb || echo protected)"

@@ -3,16 +3,16 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: tools/llm_tz_run.sh [--policy-id ID|--policy policy.json] [--mode tee|public-only] [--tnb] [--prompt TEXT] [llama-cli args...]
+Usage: tools/llm_tz_run.sh [--policy-id ID|--policy policy.json] [--mode protected|tee-tnb|public-only] [--prompt TEXT] [llama-cli args...]
 
 Examples:
-  tools/llm_tz_run.sh --policy-id qwen3-1.7b-v2.10 --mode tee --prompt 'Hello' -n 64
+  tools/llm_tz_run.sh --policy-id qwen3-1.7b-v2.10 --mode protected --prompt 'Hello' -n 64
+  tools/llm_tz_run.sh --policy-id qwen3-1.7b-v2.10 --mode tee-tnb --prompt 'Hello' -n 64
   tools/llm_tz_run.sh --policy /home/radxa/file/llm-tz-v2.8-work/policy.json --mode public-only --prompt 'Hello' -n 64
 
 Environment:
   public-only mode may use LLAMA_CLI and TEEC_LIB_DIR for local testing.
-  tee mode only uses root-owned /etc/llm-tz/runner.conf.
-  --tnb enables the TNB direct-core FFN path for tee mode.
+  protected and tee-tnb modes only use root-owned /etc/llm-tz/runner.conf.
 EOF
 }
 
@@ -24,10 +24,9 @@ RUNNER_CONF=/etc/llm-tz/runner.conf
 
 POLICY=
 POLICY_ID=
-MODE=tee
+MODE=protected
 PROMPT=
 EXTRA_ARGS=()
-TNB_MODE=0
 
 while (($#)); do
   case "$1" in
@@ -43,13 +42,8 @@ while (($#)); do
       MODE="${2:?missing --mode value}"
       shift 2
       ;;
-    --tee)
-      MODE=tee
-      shift
-      ;;
-    --tnb)
-      MODE=tee
-      TNB_MODE=1
+    --protected|--tee-tnb)
+      MODE="${1#--}"
       shift
       ;;
     --public-only|--public)
@@ -75,11 +69,6 @@ while (($#)); do
       ;;
   esac
 done
-
-if [[ "$TNB_MODE" == "1" ]]; then
-  LLM_TZ_TNB_REAL=1
-  LLM_TZ_TNB_FUSED_FFN=2
-fi
 
 load_runner_conf() {
   if [[ ! -f "$RUNNER_CONF" ]]; then
@@ -111,9 +100,9 @@ resolve_policy_id() {
 }
 
 case "$MODE" in
-  tee)
+  protected|tee-tnb)
     if [[ -n "$POLICY" ]]; then
-      echo "tee mode does not accept arbitrary --policy paths; use --policy-id" >&2
+      echo "$MODE mode does not accept arbitrary --policy paths; use --policy-id" >&2
       exit 2
     fi
     load_runner_conf
@@ -142,6 +131,14 @@ case "$MODE" in
     exit 2
     ;;
 esac
+
+if [[ "$MODE" == "tee-tnb" ]]; then
+  LLM_TZ_TNB_REAL=1
+  LLM_TZ_TNB_FUSED_FFN=2
+elif [[ "$MODE" == "protected" ]]; then
+  LLM_TZ_TNB_REAL=0
+  LLM_TZ_TNB_FUSED_FFN=0
+fi
 
 validate_runtime_hashes() {
   python3 - "$POLICY" <<'PY'
@@ -242,7 +239,7 @@ ACT_ORTHMIX_BLOCKS="$(policy_orthmix_blocks)"
 
 validate_runtime_hashes
 
-if [[ "$MODE" == "tee" ]]; then
+if [[ "$MODE" == "protected" || "$MODE" == "tee-tnb" ]]; then
   TEEC_LIB_DIR="$TEEC_LIBRARY_PATH"
 fi
 if [[ -d "$TEEC_LIB_DIR" ]]; then
@@ -296,7 +293,7 @@ if [[ "${LLM_TZ_SKIP_PERF_PROFILE:-0}" != "1" ]]; then
 fi
 
 case "$MODE" in
-  tee)
+  protected|tee-tnb)
     :
     ;;
   public-only)
@@ -320,12 +317,12 @@ if [[ -n "$PROMPT" ]]; then
   cmd+=(-p "$PROMPT")
 fi
 cmd+=("${EXTRA_ARGS[@]}")
-if [[ "$MODE" == "tee" && "${LLM_TZ_TNB_REAL:-}" == "1" ]]; then
+if [[ "$MODE" == "tee-tnb" ]]; then
   cmd+=(--fit off --no-kv-offload)
-  echo "LLM-TZ: TNB mode uses CPU-backed KV cache and disables fit probing" >&2
+  echo "LLM-TZ: tee-tnb mode uses CPU-backed KV cache and disables fit probing" >&2
 fi
 
-if [[ "$MODE" == "tee" ]]; then
+if [[ "$MODE" == "protected" || "$MODE" == "tee-tnb" ]]; then
   tee_env=(
     env -i
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
