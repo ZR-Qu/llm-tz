@@ -64,7 +64,6 @@
 #define LLM_TZ_CMD_ACT_FORWARD_ORTHMIX                55
 #define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META 56
 #define LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION        57
-
 #define LLM_TZ_META_VERSION 1
 #define LLM_TZ_FFN_META_VERSION 2
 #define LLM_TZ_ACT_PERM_META_VERSION 1
@@ -210,6 +209,17 @@ struct llm_tz_tnb_scale_segment {
 #define LLM_TZ_TNB_FFN_STAGE_UP 2
 #define LLM_TZ_TNB_FFN_STAGE_DOWN 3
 #define LLM_TZ_TNB_FFN_STAGE_FULL 4
+
+#define LLM_TZ_TNB_PROFILE_TIMING              (1u << 0)
+#define LLM_TZ_TNB_RESIDENCY_TEST              (1u << 31)
+#define LLM_TZ_TNB_RESIDENCY_STAGE_SHIFT       24
+#define LLM_TZ_TNB_RESIDENCY_STAGE_MASK        (7u << LLM_TZ_TNB_RESIDENCY_STAGE_SHIFT)
+#define LLM_TZ_TNB_RESIDENCY_STAGE_GATE        1u
+#define LLM_TZ_TNB_RESIDENCY_STAGE_UP          2u
+#define LLM_TZ_TNB_RESIDENCY_STAGE_HIDDEN      3u
+#define LLM_TZ_TNB_RESIDENCY_STAGE_DOWN        4u
+#define LLM_TZ_TNB_RESIDENCY_CANARY_BYTES      4096u
+#define LLM_TZ_TNB_RESIDENCY_RESULT_MAGIC      0x52530000u
 
 struct llm_tz_tnb_ffn_request {
     uint32_t version;

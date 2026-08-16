@@ -59,8 +59,26 @@ RUN_ID="$(date +%Y%m%d-%H%M%S)"
 RESULT_JSONL="$TMP_DIR/results-$RUN_ID.jsonl"
 RKNPU_LOG="$SAMPLE_DIR/rknpu-session-gate.log"
 MALICIOUS_CA_LOG="$SAMPLE_DIR/malicious-ca-client.log"
+MEMORY_THEFT_LOG="$SAMPLE_DIR/memory-theft.log"
 RKNPU_PROBE_RAN=0
 MALICIOUS_CA_PROBE_RAN=0
+MEMORY_WRAPPER_PID=
+MEMORY_VICTIM_PID=
+MEMORY_STOP_FILE=
+
+cleanup_memory_victim() {
+  if [[ -n "$MEMORY_STOP_FILE" ]]; then
+    : >"$MEMORY_STOP_FILE" 2>/dev/null || true
+  fi
+  if [[ -n "$MEMORY_VICTIM_PID" ]]; then
+    sudo kill -TERM "$MEMORY_VICTIM_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$MEMORY_WRAPPER_PID" ]]; then
+    wait "$MEMORY_WRAPPER_PID" 2>/dev/null || true
+  fi
+}
+
+trap cleanup_memory_victim EXIT INT TERM
 
 need_policy_id() {
   if [[ -z "$POLICY_ID" ]]; then
@@ -374,6 +392,201 @@ PY
   fi
 }
 
+wait_for_phase() {
+  local state_file="$1"
+  local expected="$2"
+  local attempts=$((TIMEOUT_SEC * 10))
+  local i
+
+  for i in $(seq 1 "$attempts"); do
+    if grep -Fxq "phase=$expected" "$state_file" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 124
+}
+
+record_memory_theft() {
+  need_policy_id
+
+  local policy_dir policy host scanner state continue_file stop_file
+  local victim_pid= wrapper_pid= status=pass raw_rel
+  local teec_export
+  policy_dir="$PREFIX/policies/$POLICY_ID"
+  policy="$policy_dir/policy.json"
+  host="$REPO_ROOT/llm-tz/host/llm_tz_host"
+  scanner="$TMP_DIR/memory_scan"
+  state="$TMP_DIR/memory-state-$RUN_ID"
+  continue_file="$TMP_DIR/memory-continue-$RUN_ID"
+  stop_file="$TMP_DIR/memory-stop-$RUN_ID"
+  raw_rel="$(rel_path "$MEMORY_THEFT_LOG")"
+  : >"$MEMORY_THEFT_LOG"
+  rm -f "$state" "$continue_file" "$stop_file"
+  teec_export="${TEEC_EXPORT:-$REPO_ROOT/../darknetz-work/sdk_bundle/teec_export_usr}"
+
+  printf '\n============================================================\n'
+  echo "LLM-TZ REE user-space memory-theft validation"
+  echo "============================================================"
+  echo "attacker : root process reading /proc/PID/maps and /proc/PID/mem"
+  echo "victim   : protected TNB memory-victim process"
+  echo "target   : known canary imported into a Secure Tensor"
+  echo
+  echo "PASS requires: ordinary REE canary is found, then the same canary"
+  echo "is absent after secure import and REE wipe, followed by clean close."
+  echo
+
+  if [[ ! -f "$policy" ]]; then
+    echo "missing policy: $policy" >>"$MEMORY_THEFT_LOG"
+    status=error
+  elif ! command -v gcc >/dev/null 2>&1; then
+    echo "missing gcc" >>"$MEMORY_THEFT_LOG"
+    status=error
+  elif ! grep -Fq 'struct llm_tz_secure_tensor *hidden_tensor' \
+      "$REPO_ROOT/llm-tz/ta/layer_ta.c" ||
+      ! grep -Fq 'hidden_tensor, request->m, 6144' \
+      "$REPO_ROOT/llm-tz/ta/layer_ta.c" ||
+      ! grep -Fq 'TEE_MemFill(tensor->data, 0, size);' \
+      "$REPO_ROOT/llm-tz/ta/secure_tensor.c"; then
+    echo "secure hidden-tensor source contract is missing" >>"$MEMORY_THEFT_LOG"
+    status=error
+  elif [[ ! -f "$teec_export/include/tee_client_api.h" ]]; then
+    echo "missing TEEC export: $teec_export" >>"$MEMORY_THEFT_LOG"
+    status=error
+  elif ! make -C "$REPO_ROOT/llm-tz/host" TEEC_EXPORT="$teec_export" \
+      >>"$MEMORY_THEFT_LOG" 2>&1; then
+    status=error
+  elif ! gcc -Wall -Wextra -O2 \
+      -o "$scanner" "$SCRIPT_DIR/probes/memory_scan.c" \
+      >>"$MEMORY_THEFT_LOG" 2>&1; then
+    status=error
+  elif ! "$scanner" --selftest >>"$MEMORY_THEFT_LOG" 2>&1; then
+    status=error
+  elif ! sudo -v; then
+    echo "sudo authentication failed" >>"$MEMORY_THEFT_LOG"
+    status=error
+  fi
+
+  if [[ "$status" != "pass" ]]; then
+    echo "[SETUP] NOT PROVEN; test prerequisites failed"
+  else
+    echo "[SETUP] PASS; scanner and protected-session prerequisites ready"
+  fi
+
+  if [[ "$status" == "pass" ]]; then
+    echo "[ATTACK] starting protected victim with a known REE canary"
+    echo "ATTACKER: start a protected TNB session with a known canary" \
+      >>"$MEMORY_THEFT_LOG"
+    sudo -n env LLM_TZ_POLICY="$policy" \
+      "$host" tnb-memory-victim "$state" "$continue_file" "$stop_file" \
+      "$TIMEOUT_SEC" >>"$MEMORY_THEFT_LOG" 2>&1 &
+    wrapper_pid=$!
+    MEMORY_WRAPPER_PID="$wrapper_pid"
+    MEMORY_STOP_FILE="$stop_file"
+
+    if ! wait_for_phase "$state" control; then
+      echo "victim did not enter control phase" >>"$MEMORY_THEFT_LOG"
+      status=error
+    else
+      victim_pid="$(sed -n 's/^pid=//p' "$state" | head -1)"
+      MEMORY_VICTIM_PID="$victim_pid"
+      echo "[CALIBRATE 1/4] root scans the ordinary REE canary"
+      echo "  expected: FOUND"
+      echo "ATTACKER: calibrate scanner against the live REE canary" \
+        >>"$MEMORY_THEFT_LOG"
+      if sudo -n "$scanner" "$victim_pid" present >>"$MEMORY_THEFT_LOG" 2>&1 &&
+         contains_line "MEM_SCAN expected=present result=found" "$MEMORY_THEFT_LOG"; then
+        echo "  actual  : FOUND"
+        echo "  verdict : scanner positive control PASS"
+      else
+        echo "  actual  : NOT FOUND"
+        echo "  verdict : FAIL; scanner calibration invalid"
+        status=error
+      fi
+    fi
+
+    if [[ "$status" == "pass" ]]; then
+      : >"$continue_file"
+      if ! wait_for_phase "$state" secure; then
+        echo "victim did not enter secure phase" >>"$MEMORY_THEFT_LOG"
+        status=error
+      else
+        echo "[SECURE 2/4] importing canary into Secure Tensor"
+        echo "  action  : import canary, then wipe the REE buffer"
+        echo "  result  : Secure Tensor remains live"
+        echo "[ATTACK 3/4] root scans all readable REE mappings"
+        echo "  expected: ABSENT"
+        echo "ATTACKER: scan every readable mapping after secure import and REE wipe" \
+          >>"$MEMORY_THEFT_LOG"
+        if sudo -n "$scanner" "$victim_pid" absent >>"$MEMORY_THEFT_LOG" 2>&1 &&
+           contains_line "MEM_SCAN expected=absent result=absent" "$MEMORY_THEFT_LOG"; then
+          echo "  actual  : ABSENT"
+          echo "  verdict : BLOCKED; no canary found in REE VA"
+        else
+          echo "  actual  : FOUND or scan incomplete"
+          echo "  verdict : FAIL; memory disclosure not blocked"
+          status=fail
+        fi
+      fi
+    fi
+
+    : >"$stop_file"
+    set +e
+    wait "$wrapper_pid"
+    local victim_rc=$?
+    set -e
+    wrapper_pid=
+    MEMORY_WRAPPER_PID=
+    MEMORY_VICTIM_PID=
+    MEMORY_STOP_FILE=
+    if [[ "$victim_rc" != "0" ]]; then
+      echo "victim cleanup failed rc=$victim_rc" >>"$MEMORY_THEFT_LOG"
+      status=error
+    fi
+    echo "[CLOSE 4/4] protected session close"
+    if [[ "$victim_rc" == "0" ]]; then
+      echo "  result  : PASS; Secure Tensor and session closed cleanly"
+    else
+      echo "  result  : FAIL; victim cleanup rc=$victim_rc"
+    fi
+  fi
+
+  if [[ -n "$wrapper_pid" ]]; then
+    : >"$stop_file"
+    sudo kill -TERM "$wrapper_pid" 2>/dev/null || true
+    wait "$wrapper_pid" 2>/dev/null || true
+  fi
+  rm -f "$state" "$continue_file" "$stop_file"
+
+  if [[ "$status" == "pass" ]] &&
+     contains_line "MEM_SCAN expected=present result=found" "$MEMORY_THEFT_LOG" &&
+     contains_line "MEM_SCAN expected=absent result=absent" "$MEMORY_THEFT_LOG" &&
+     contains_line "TNB memory isolation victim: PASS" "$MEMORY_THEFT_LOG"; then
+    echo
+    echo "CONCLUSION: root user-space memory theft BLOCKED"
+    status_line "memory-theft" "pass" "secure canary absent from REE mappings"
+    append_result_json "$RESULT_JSONL" "memory-theft" "REE Memory Disclosure" \
+      "pass" "blocked" \
+      "The calibrated root scanner found the canary before import, then found no copy in any readable victim mapping while the Secure Tensor remained live in the Layer TA." \
+      "$raw_rel" \
+      "ATTACKER: root reads /proc/PID/maps and /proc/PID/mem" \
+      "CONTROL: scanner finds the known canary before secure import" \
+      "SOURCE: full FFN hidden uses the same Layer TA Secure Tensor pool" \
+      "DEFENSE: no canary remains in readable REE mappings after import and wipe" \
+      "DEFENSE: protected session and tensor close cleanly"
+  else
+    echo
+    echo "CONCLUSION: memory-theft result NOT PROVEN"
+    status_line "memory-theft" "$status" "canary isolation check failed"
+    append_result_json "$RESULT_JSONL" "memory-theft" "REE Memory Disclosure" \
+      "$status" "not-proven" \
+      "The calibrated memory-isolation check did not complete with all expected evidence." \
+      "$raw_rel" \
+      "ATTACKER: root reads /proc/PID/maps and /proc/PID/mem" \
+      "REQUIRED: positive calibration and negative secure-phase scan"
+  fi
+}
+
 case "$ATTACK" in
   malicious-ca)
     record_malicious_ca
@@ -384,12 +597,23 @@ case "$ATTACK" in
   policy-tamper)
     record_policy_tamper
     ;;
-  recommended|all)
+  memory-theft)
+    record_memory_theft
+    ;;
+  recommended)
     run_malicious_ca_probe || true
     run_rknpu_probe || true
     record_malicious_ca
     record_unmeasured_rknpu
     record_policy_tamper
+    ;;
+  all)
+    run_malicious_ca_probe || true
+    run_rknpu_probe || true
+    record_malicious_ca
+    record_unmeasured_rknpu
+    record_policy_tamper
+    record_memory_theft
     ;;
   --help|-h|help)
     attack_usage
@@ -404,3 +628,6 @@ esac
 
 LATEST_JSON="$(write_latest_json "$RESULT_JSONL")"
 echo "LLM_TZ_ATTACK_REPORT path=$(rel_path "$LATEST_JSON")"
+if [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["summary"]["status"])' "$LATEST_JSON")" != "pass" ]]; then
+  exit 1
+fi

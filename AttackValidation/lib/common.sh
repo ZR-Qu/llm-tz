@@ -15,6 +15,7 @@ Usage:
   AttackValidation/llm_tz_attack_demo.sh malicious-ca [options]
   AttackValidation/llm_tz_attack_demo.sh unmeasured-rknpu [options]
   AttackValidation/llm_tz_attack_demo.sh policy-tamper --policy-id ID [options]
+  AttackValidation/llm_tz_attack_demo.sh memory-theft --policy-id ID [options]
   AttackValidation/llm_tz_attack_demo.sh recommended --policy-id ID [options]
   AttackValidation/llm_tz_attack_demo.sh all --policy-id ID [options]
 
@@ -170,6 +171,7 @@ stages = {
     "malicious-ca": ["Black-box Recon", "Owner Session", "Grey-box Client", "Permission Denied"],
     "unmeasured-rknpu": ["Unmeasured Request", "RKNPU Measurement Gate", "TEE Policy Check", "Refused"],
     "policy-tamper": ["Tampered Policy", "Hash Binding", "Runtime Verification", "Refused"],
+    "memory-theft": ["Scanner Calibration", "Secure Import", "REE Memory Scan", "Session Close"],
 }.get(name, [])
 obj = {
     "name": name,

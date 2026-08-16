@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <tee_client_api.h>
@@ -30,6 +31,37 @@
 #define RKNPU_LLM_TZ_ACTIVATE_SESSION 0x08
 #define RKNPU_LLM_TZ_CLOSE_SESSION 0x09
 #define TNB_VERIFY_DEBUG_MAGIC 0x56455238u
+#define TNB_MEMORY_CANARY_BYTES (16u * 1024u)
+#define TNB_MEMORY_CANARY_SEED UINT64_C(0x6c6c6d747a746e62)
+
+static volatile sig_atomic_t g_memory_test_stop;
+
+static void memory_test_signal(int signo)
+{
+    (void)signo;
+    g_memory_test_stop = 1;
+}
+
+static void fill_memory_canary(uint8_t *buffer, size_t size)
+{
+    uint64_t state = TNB_MEMORY_CANARY_SEED;
+    size_t i;
+
+    for (i = 0; i < size; ++i) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        buffer[i] = (uint8_t)(state >> 56);
+    }
+}
+
+static void wipe_memory_canary(void *buffer, size_t size)
+{
+    volatile uint8_t *p = buffer;
+
+    while (size--)
+        *p++ = 0;
+}
 
 struct rknpu_llm_tz_prepare_session {
     uint32_t version;
@@ -2984,6 +3016,157 @@ out:
     return rc;
 }
 
+static int write_memory_test_state(const char *path, const char *phase)
+{
+    char temporary[1024];
+    FILE *file;
+    int failed = 0;
+
+    if (snprintf(temporary, sizeof(temporary), "%s.%ld", path,
+                 (long)getpid()) >= (int)sizeof(temporary)) {
+        fprintf(stderr, "memory-test state path is too long\n");
+        return -1;
+    }
+    file = fopen(temporary, "w");
+    if (!file) {
+        perror(temporary);
+        return -1;
+    }
+    if (fprintf(file, "pid=%ld\nphase=%s\ncanary_bytes=%u\n",
+                (long)getpid(), phase, TNB_MEMORY_CANARY_BYTES) < 0)
+        failed = 1;
+    if (fclose(file) != 0)
+        failed = 1;
+    if (!failed && rename(temporary, path) != 0)
+        failed = 1;
+    if (failed) {
+        perror(path);
+        unlink(temporary);
+        return -1;
+    }
+    return 0;
+}
+
+static int wait_for_memory_test_file(const char *path, unsigned int seconds)
+{
+    unsigned int elapsed;
+
+    for (elapsed = 0; elapsed < seconds && !g_memory_test_stop; ++elapsed) {
+        if (access(path, F_OK) == 0)
+            return 0;
+        sleep(1);
+    }
+    return g_memory_test_stop ? 1 : -1;
+}
+
+static int command_tnb_memory_victim(const char *state_path,
+                                     const char *continue_path,
+                                     const char *stop_path,
+                                     unsigned int timeout_seconds)
+{
+    struct llm_tz_rknpu_measurement measurement;
+    struct llm_tz_tensor_desc desc;
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
+    uint8_t *canary = NULL;
+    TEEC_Context ctx;
+    TEEC_Session sess;
+    TEEC_Operation op;
+    llm_tz_tensor_handle handle = 0;
+    uint32_t generation = 0;
+    int session_open = 0;
+    int policy_open = 0;
+    int activated = 0;
+    int fd = -1;
+    int rc = -1;
+
+    if (!state_path || !continue_path || !stop_path || !timeout_seconds)
+        return -1;
+    signal(SIGINT, memory_test_signal);
+    signal(SIGTERM, memory_test_signal);
+    unlink(state_path);
+    unlink(continue_path);
+    unlink(stop_path);
+
+    canary = malloc(TNB_MEMORY_CANARY_BYTES);
+    if (!canary)
+        goto out;
+    fill_memory_canary(canary, TNB_MEMORY_CANARY_BYTES);
+    memset(&measurement, 0, sizeof(measurement));
+    memset(&desc, 0, sizeof(desc));
+    desc.version = LLM_TZ_TENSOR_DESC_VERSION;
+    desc.flags = LLM_TZ_TENSOR_FLAG_READ;
+    desc.type = LLM_TZ_TENSOR_TYPE_U8;
+    desc.dims = 1;
+    desc.shape[0] = TNB_MEMORY_CANARY_BYTES;
+    desc.size_bytes = TNB_MEMORY_CANARY_BYTES;
+
+    if (open_session(&ctx, &sess) != 0)
+        goto out;
+    session_open = 1;
+    if (open_policy_session_from_env(&sess) != 0)
+        goto out;
+    policy_open = 1;
+    fd = tnb_driver_prepare(&measurement, session_id);
+    if (fd < 0 || verify_measurement(&sess, &measurement) != 0)
+        goto out;
+    if (tnb_driver_control(fd, session_id,
+                           DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
+                           "ACTIVATE_SESSION") != 0)
+        goto out;
+    activated = 1;
+
+    if (write_memory_test_state(state_path, "control") != 0 ||
+        wait_for_memory_test_file(continue_path, timeout_seconds) != 0)
+        goto out;
+
+    memset(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_MEMREF_TEMP_INPUT,
+                                     TEEC_VALUE_OUTPUT, TEEC_NONE);
+    op.params[0].tmpref.buffer = &desc;
+    op.params[0].tmpref.size = sizeof(desc);
+    op.params[1].tmpref.buffer = canary;
+    op.params[1].tmpref.size = TNB_MEMORY_CANARY_BYTES;
+    if (invoke_simple(&sess, LLM_TZ_CMD_TNB_TENSOR_IMPORT, &op) != 0)
+        goto out;
+    handle = op.params[2].value.a;
+    generation = op.params[2].value.b;
+    if (!handle || !generation)
+        goto out;
+
+    wipe_memory_canary(canary, TNB_MEMORY_CANARY_BYTES);
+    if (write_memory_test_state(state_path, "secure") != 0)
+        goto out;
+    if (wait_for_memory_test_file(stop_path, timeout_seconds) != 0)
+        goto out;
+
+    printf("TNB memory isolation victim: PASS pid=%ld bytes=%u\n",
+           (long)getpid(), TNB_MEMORY_CANARY_BYTES);
+    rc = 0;
+
+out:
+    if (canary)
+        wipe_memory_canary(canary, TNB_MEMORY_CANARY_BYTES);
+    if (handle && session_open)
+        (void)tensor_destroy(&sess, handle, generation);
+    if (policy_open)
+        (void)close_policy_session(&sess);
+    if (activated)
+        (void)tnb_driver_control(fd, session_id,
+                                 DRM_IOCTL_RKNPU_LLM_TZ_CLOSE_SESSION,
+                                 "CLOSE_SESSION");
+    if (fd >= 0)
+        close(fd);
+    if (session_open) {
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+    }
+    memset(&measurement, 0, sizeof(measurement));
+    memset(session_id, 0, sizeof(session_id));
+    free(canary);
+    return rc;
+}
+
 static int read_binary_exact(const char *path, void *buffer, size_t size)
 {
     FILE *file = fopen(path, "rb");
@@ -3427,6 +3610,8 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s tnb-caps\n", argv0);
     fprintf(stderr, "  %s tnb-dmabuf-selftest\n", argv0);
     fprintf(stderr, "  %s tnb-tensor-selftest\n", argv0);
+    fprintf(stderr, "  %s tnb-memory-victim STATE CONTINUE STOP [timeout_seconds]\n",
+            argv0);
     fprintf(stderr, "  %s tnb-linear-selftest [--shape=6144x2048] [--rows=1..%u]\n",
             argv0, LLM_TZ_TNB_MAX_BATCH_ROWS);
     fprintf(stderr, "  %s tnb-single-linear-stress [--iterations=N]\n",
@@ -3599,6 +3784,27 @@ int main(int argc, char **argv)
             return 1;
         }
         return command_tnb_tensor_selftest() == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "tnb-memory-victim") == 0) {
+        unsigned long timeout_seconds = 60;
+        char *end = NULL;
+
+        if (argc < 5 || argc > 6) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (argc == 6) {
+            errno = 0;
+            timeout_seconds = strtoul(argv[5], &end, 10);
+            if (errno || !end || *end || timeout_seconds == 0 ||
+                timeout_seconds > UINT32_MAX) {
+                usage(argv[0]);
+                return 1;
+            }
+        }
+        return command_tnb_memory_victim(argv[2], argv[3], argv[4],
+                                         (unsigned int)timeout_seconds) == 0 ?
+               0 : 1;
     }
     if (strcmp(argv[1], "tnb-linear-selftest") == 0) {
         int reverse = 0;

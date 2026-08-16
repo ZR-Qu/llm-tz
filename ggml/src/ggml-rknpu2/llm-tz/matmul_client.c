@@ -218,6 +218,123 @@ static int llm_tz_tnb_layer_profile_requested(void)
     return llm_tz_profile_enabled() || llm_tz_tnb_layer_profile_enabled();
 }
 
+static uint32_t llm_tz_tnb_residency_profile(uint32_t block_index)
+{
+    const char *stage_env = getenv("LLM_TZ_TNB_RESIDENCY_STAGE");
+    const char *block_env = getenv("LLM_TZ_TNB_RESIDENCY_BLOCK");
+    uint32_t stage = 0;
+    unsigned long target_block = 0;
+    char *end = NULL;
+
+    if (!stage_env || !stage_env[0])
+        return 0;
+    if (strcmp(stage_env, "gate") == 0)
+        stage = LLM_TZ_TNB_RESIDENCY_STAGE_GATE;
+    else if (strcmp(stage_env, "up") == 0)
+        stage = LLM_TZ_TNB_RESIDENCY_STAGE_UP;
+    else if (strcmp(stage_env, "hidden") == 0)
+        stage = LLM_TZ_TNB_RESIDENCY_STAGE_HIDDEN;
+    else if (strcmp(stage_env, "down") == 0)
+        stage = LLM_TZ_TNB_RESIDENCY_STAGE_DOWN;
+    else
+        return 0;
+    if (block_env && block_env[0]) {
+        errno = 0;
+        target_block = strtoul(block_env, &end, 10);
+        if (errno || !end || *end || target_block >= LLM_TZ_MAX_FFN_BLOCKS)
+            return 0;
+    }
+    if (block_index != (uint32_t)target_block)
+        return 0;
+    return LLM_TZ_TNB_RESIDENCY_TEST |
+           (stage << LLM_TZ_TNB_RESIDENCY_STAGE_SHIFT);
+}
+
+static int llm_tz_tnb_residency_notify(uint32_t profile)
+{
+    const char *path;
+    static const char ready[] = "ready\n";
+    int fd;
+    ssize_t written;
+
+    if (!(profile & LLM_TZ_TNB_RESIDENCY_TEST))
+        return 0;
+    path = getenv("LLM_TZ_TNB_RESIDENCY_READY_FILE");
+    if (!path || !path[0])
+        return 0;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    written = write(fd, ready, sizeof(ready) - 1);
+    if (written == (ssize_t)(sizeof(ready) - 1))
+        (void)fsync(fd);
+    close(fd);
+    return written == (ssize_t)(sizeof(ready) - 1) ? 0 : -1;
+}
+
+static int llm_tz_tnb_residency_calibrate(uint32_t profile)
+{
+    const char *control_path;
+    const char *continue_path;
+    uint32_t stage;
+    uint64_t state;
+    volatile uint8_t *canary;
+    struct timespec delay = { 0, 100000000L };
+    size_t i;
+    int fd;
+    int attempt;
+    static int calibrated;
+    static const char control[] = "control\n";
+
+    if (!(profile & LLM_TZ_TNB_RESIDENCY_TEST) || calibrated)
+        return 0;
+    control_path = getenv("LLM_TZ_TNB_RESIDENCY_CONTROL_FILE");
+    continue_path = getenv("LLM_TZ_TNB_RESIDENCY_CONTINUE_FILE");
+    if (!control_path || !control_path[0] ||
+        !continue_path || !continue_path[0])
+        return 0;
+    stage = (profile & LLM_TZ_TNB_RESIDENCY_STAGE_MASK) >>
+            LLM_TZ_TNB_RESIDENCY_STAGE_SHIFT;
+    canary = malloc(LLM_TZ_TNB_RESIDENCY_CANARY_BYTES);
+    if (!canary)
+        return -1;
+    state = UINT64_C(0x746e627265736964) ^
+            ((uint64_t)stage * UINT64_C(0x9e3779b97f4a7c15));
+    for (i = 0; i < LLM_TZ_TNB_RESIDENCY_CANARY_BYTES; ++i) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        canary[i] = (uint8_t)(state >> 56);
+    }
+    fd = open(control_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0 || write(fd, control, sizeof(control) - 1) !=
+                      (ssize_t)(sizeof(control) - 1)) {
+        if (fd >= 0)
+            close(fd);
+        goto fail;
+    }
+    (void)fsync(fd);
+    close(fd);
+    for (attempt = 0; attempt < 600; ++attempt) {
+        if (access(continue_path, F_OK) == 0)
+            break;
+        (void)nanosleep(&delay, NULL);
+    }
+    if (attempt == 600)
+        goto fail;
+    for (i = 0; i < LLM_TZ_TNB_RESIDENCY_CANARY_BYTES; ++i)
+        canary[i] = 0;
+    free((void *)(uintptr_t)canary);
+    calibrated = 1;
+    return 0;
+
+fail:
+    for (i = 0; i < LLM_TZ_TNB_RESIDENCY_CANARY_BYTES; ++i)
+        canary[i] = 0;
+    free((void *)(uintptr_t)canary);
+    return -1;
+}
+
 static uint64_t monotonic_ns(void)
 {
     struct timespec ts;
@@ -2163,7 +2280,9 @@ int llm_tz_client_tnb_ffn(
 
     memset(&request, 0, sizeof(request));
     request.version = 1;
-    request.profile = llm_tz_tnb_layer_profile_requested() ? 1u : 0u;
+    request.profile = llm_tz_tnb_layer_profile_requested() ?
+                      LLM_TZ_TNB_PROFILE_TIMING : 0u;
+    request.profile |= llm_tz_tnb_residency_profile(block_index);
     request.block_index = block_index;
     request.m = rows;
     request.input = input;
@@ -2197,6 +2316,12 @@ int llm_tz_client_tnb_ffn(
                 weight_registered[i];
             op.params[i + 1].memref.size = weight_size[i];
         }
+        if (llm_tz_tnb_residency_calibrate(request.profile) != 0 ||
+            llm_tz_tnb_residency_notify(request.profile) != 0) {
+            fprintf(stderr, "LLM-TZ: residency ready notification failed\n");
+            res = TEEC_ERROR_GENERIC;
+            goto out;
+        }
         start_ns = monotonic_ns();
         res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_TNB_FFN,
                                  &op, &origin);
@@ -2214,6 +2339,13 @@ int llm_tz_client_tnb_ffn(
         }
         result = request.output;
         result_generation = request.output_generation;
+        if ((request.profile & LLM_TZ_TNB_RESIDENCY_TEST) &&
+            (request.reserved[0] & 0xffff0000u) ==
+                LLM_TZ_TNB_RESIDENCY_RESULT_MAGIC) {
+            fprintf(stderr,
+                    "LLM_TZ_RESIDENCY stage=%u block=%u probe=completed\n",
+                    request.reserved[0] & 0xffu, block_index);
+        }
         g_tnb_ffn_weight_seeded[block_index] = 1;
         log_tnb_batch_prompt(rows);
         g_tnb_chain_begin_calls++;
@@ -2348,7 +2480,9 @@ int llm_tz_client_tnb_ffn_io(
     input_size = (size_t)rows * 2048u * sizeof(float);
     request.version = 1;
     request.stage = LLM_TZ_TNB_FFN_STAGE_FULL;
-    request.profile = llm_tz_tnb_layer_profile_requested() ? 1u : 0u;
+    request.profile = llm_tz_tnb_layer_profile_requested() ?
+                      LLM_TZ_TNB_PROFILE_TIMING : 0u;
+    request.profile |= llm_tz_tnb_residency_profile(block_index);
     request.block_index = block_index;
     request.m = rows;
     request.gate_scale_count = gate_scale_count;
@@ -2371,6 +2505,11 @@ int llm_tz_client_tnb_ffn_io(
     op.params[1].tmpref.size = input_size;
     op.params[2].tmpref.buffer = output;
     op.params[2].tmpref.size = input_size;
+    if (llm_tz_tnb_residency_calibrate(request.profile) != 0 ||
+        llm_tz_tnb_residency_notify(request.profile) != 0) {
+        fprintf(stderr, "LLM-TZ: residency ready notification failed\n");
+        return -1;
+    }
     start_ns = monotonic_ns();
     res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_TNB_FFN_IO, &op, &origin);
     g_tnb_ffn_calls++;
@@ -2383,6 +2522,13 @@ int llm_tz_client_tnb_ffn_io(
                 request.reserved[1]);
         (void)llm_tz_client_tnb_abort();
         return -1;
+    }
+    if ((request.profile & LLM_TZ_TNB_RESIDENCY_TEST) &&
+        (request.reserved[0] & 0xffff0000u) ==
+            LLM_TZ_TNB_RESIDENCY_RESULT_MAGIC) {
+        fprintf(stderr,
+                "LLM_TZ_RESIDENCY stage=%u block=%u probe=completed\n",
+                request.reserved[0] & 0xffu, block_index);
     }
     g_tnb_chain_begin_calls++;
     g_tnb_chain_continue_calls++;
