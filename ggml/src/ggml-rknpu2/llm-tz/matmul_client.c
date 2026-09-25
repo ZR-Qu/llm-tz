@@ -22,7 +22,6 @@
 #define DRM_COMMAND_BASE 0x40
 #define RKNPU_ACT_RESET 6
 #define RKNPU_LLM_TZ_PREPARE_SESSION 0x06
-#define RKNPU_LLM_TZ_GET_MEASUREMENT 0x07
 #define RKNPU_LLM_TZ_ACTIVATE_SESSION 0x08
 #define RKNPU_LLM_TZ_CLOSE_SESSION 0x09
 
@@ -43,9 +42,6 @@ struct rknpu_llm_tz_session_control {
 #define DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION \
     _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_PREPARE_SESSION, \
           struct rknpu_llm_tz_prepare_session)
-#define DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT \
-    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_GET_MEASUREMENT, \
-          struct llm_tz_rknpu_measurement)
 #define DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION \
     _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_ACTIVATE_SESSION, \
           struct rknpu_llm_tz_session_control)
@@ -972,7 +968,7 @@ static int control_rknpu_session(unsigned long request, const char *name)
     }
 
     memset(&control, 0, sizeof(control));
-    control.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    control.version = LLM_TZ_RKNPU_UAPI_VERSION;
     memcpy(control.driver_session_id, g_rknpu_session_id,
            sizeof(control.driver_session_id));
     if (ioctl(g_rknpu_fd, request, &control) != 0) {
@@ -994,7 +990,7 @@ static int close_rknpu_session(void)
                                  "CLOSE_SESSION");
 }
 
-static int open_rknpu_measurement_session(struct llm_tz_rknpu_measurement *measurement)
+static int open_rknpu_session(void)
 {
     DIR *dir;
     struct dirent *ent;
@@ -1023,7 +1019,7 @@ static int open_rknpu_measurement_session(struct llm_tz_rknpu_measurement *measu
         }
 
         memset(&prepare, 0, sizeof(prepare));
-        prepare.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+        prepare.version = LLM_TZ_RKNPU_UAPI_VERSION;
         if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION, &prepare) != 0) {
             int saved_errno = errno;
             close(fd);
@@ -1036,34 +1032,16 @@ static int open_rknpu_measurement_session(struct llm_tz_rknpu_measurement *measu
             return -1;
         }
 
-        memset(measurement, 0, sizeof(*measurement));
-        measurement->version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
-        if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT, measurement) != 0) {
-            int saved_errno = errno;
-            close(fd);
-            fprintf(stderr, "LLM-TZ: RKNPU GET_MEASUREMENT failed on %s: %s\n",
-                    path, strerror(saved_errno));
-            closedir(dir);
-            return -1;
-        }
-        if (memcmp(prepare.driver_session_id, measurement->driver_session_id,
-                   sizeof(prepare.driver_session_id)) != 0) {
-            close(fd);
-            fprintf(stderr, "LLM-TZ: RKNPU measurement session id mismatch on %s\n", path);
-            closedir(dir);
-            return -1;
-        }
         memcpy(g_rknpu_session_id, prepare.driver_session_id,
                sizeof(g_rknpu_session_id));
         g_rknpu_fd = fd;
-        fprintf(stderr, "LLM-TZ: RKNPU measurement from %s: text_size=%llu\n",
-                path, (unsigned long long)measurement->text_size);
+        fprintf(stderr, "LLM-TZ: RKNPU session prepared on %s\n", path);
         closedir(dir);
         return 0;
     }
 
     closedir(dir);
-    fprintf(stderr, "LLM-TZ: no RKNPU render node accepted measurement ioctls\n");
+    fprintf(stderr, "LLM-TZ: no RKNPU render node accepted PREPARE_SESSION\n");
     return -1;
 }
 
@@ -1480,7 +1458,6 @@ int llm_tz_client_init(void)
     struct llm_tz_runner_auth_key auth_key;
     struct llm_tz_policy_session_challenge policy_challenge;
     struct llm_tz_policy_session_finish policy_finish;
-    struct llm_tz_rknpu_measurement rknpu_measurement;
     uint64_t version = 0;
     char runtime_mode[32] = { 0 };
     char *json = NULL;
@@ -1641,22 +1618,7 @@ int llm_tz_client_init(void)
             return -1;
         }
 
-        if (open_rknpu_measurement_session(&rknpu_measurement) != 0) {
-            TEEC_CloseSession(&g_sess);
-            TEEC_FinalizeContext(&g_ctx);
-            g_state = -1;
-            return -1;
-        }
-        memset(&op, 0, sizeof(op));
-        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
-                                         TEEC_NONE, TEEC_NONE);
-        op.params[0].tmpref.buffer = &rknpu_measurement;
-        op.params[0].tmpref.size = sizeof(rknpu_measurement);
-        res = TEEC_InvokeCommand(&g_sess, LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT, &op, &origin);
-        memset(&rknpu_measurement, 0, sizeof(rknpu_measurement));
-        if (res != TEEC_SUCCESS) {
-            fprintf(stderr, "LLM-TZ: RKNPU measurement verification failed: 0x%x origin=0x%x\n", res, origin);
-            close_rknpu_fd();
+        if (open_rknpu_session() != 0) {
             TEEC_CloseSession(&g_sess);
             TEEC_FinalizeContext(&g_ctx);
             g_state = -1;
@@ -1669,6 +1631,7 @@ int llm_tz_client_init(void)
             g_state = -1;
             return -1;
         }
+        fprintf(stderr, "LLM-TZ: RKNPU protected session active\n");
     }
 
     if (g_mode == LLM_TZ_MODE_LAYER) {
@@ -1884,7 +1847,7 @@ int llm_tz_client_init(void)
         if (g_mode & (LLM_TZ_MODE_FFN | LLM_TZ_MODE_ACT_PERM |
                       LLM_TZ_MODE_ACT_GROUP_PERM | LLM_TZ_MODE_ACT_ORTHMIX)) {
             fprintf(stderr,
-                    "LLM-TZ: protection active: TA secret restore gate, RKNPU measurement verified, FFN blocks=%u, group-permutation blocks=%u, orthmix blocks=%u\n",
+                    "LLM-TZ: protection active: TA secret restore gate, RKNPU session active, FFN blocks=%u, group-permutation blocks=%u, orthmix blocks=%u\n",
                     g_ffn_n_blocks, g_act_group_n_perms, g_act_orthmix_n_blocks);
         }
     }

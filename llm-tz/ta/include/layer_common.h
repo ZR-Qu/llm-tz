@@ -37,8 +37,7 @@
 #define LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH       28
 #define LLM_TZ_CMD_CLOSE_POLICY_SESSION             29
 #define LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY        30
-#define LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT      31
-#define LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT         32
+/* Command IDs 31 and 32 are reserved. */
 #define LLM_TZ_CMD_GET_FFN_PROFILE                  33
 #define LLM_TZ_CMD_SEAL_PROVISIONING                34
 #define LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES            35
@@ -103,7 +102,7 @@ struct llm_tz_secure_ram_test_check {
 #define LLM_TZ_RUNNER_AUTH_DOMAIN_SIZE 16
 #define LLM_TZ_RUNNER_AUTH_VERSION 1
 #define LLM_TZ_RUNNER_AUTH_KEY_ID 1
-#define LLM_TZ_RKNPU_MEASUREMENT_VERSION 1
+#define LLM_TZ_RKNPU_UAPI_VERSION 1
 #define LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE 32
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 48
@@ -487,28 +486,6 @@ struct llm_tz_policy_auth_message {
     uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
     uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
     uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
-};
-
-struct llm_tz_rknpu_measurement {
-    uint32_t version;
-    uint32_t flags;
-    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
-    uint32_t driver_version_code;
-    uint32_t reserved0;
-    uint64_t text_start;
-    uint64_t text_size;
-    uint8_t text_sha256[LLM_TZ_SHA256_SIZE];
-    uint32_t reserved[8];
-};
-
-struct llm_tz_rknpu_measurement_baseline {
-    uint32_t version;
-    uint32_t flags;
-    uint32_t driver_version_code;
-    uint32_t reserved0;
-    uint64_t text_size;
-    uint8_t text_sha256[LLM_TZ_SHA256_SIZE];
-    uint32_t reserved[8];
 };
 
 #endif

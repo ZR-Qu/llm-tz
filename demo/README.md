@@ -110,10 +110,10 @@ VITE_API_BASE_URL=http://<board-ip>:8000 npm run dev -- --host 0.0.0.0
 ## 演示流程
 
 1. 保持模式为 `Protected`，输入中文问题，点击 `运行`。
-2. 右侧 Trust Rail 应显示 Protected/measurement/restore 状态。
+2. 右侧 Trust Rail 应显示 Protected/session/restore 状态。
 3. 点击 `Public-only vs Protected 对比`。
 4. 前端会先跑 Public-only，限制输出长度；再跑 Protected，展示恢复后的输出。
-5. 点击 `Evidence Log` 查看后端解析到的 RKNPU measurement、TA restore 等日志证据。
+5. 点击 `Evidence Log` 查看后端解析到的 RKNPU session、TA restore 等日志证据。
 
 ## 后端接口
 

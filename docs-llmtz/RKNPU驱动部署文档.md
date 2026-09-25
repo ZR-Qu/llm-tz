@@ -160,13 +160,13 @@ make -C "$RK_LLAMA_DIR/tools/tnb" matmul
 "$RK_LLAMA_DIR"/tools/tnb/matmul
 ```
 
-预期输出以`PASS: INT8`开头。普通NPU计算失败时不要继续provision驱动测量基线
+预期输出以`PASS: INT8`开头。普通NPU计算失败时先修复RKNPU驱动部署。
 
-## 7. Provision驱动测量基线
+## 7. 诊断RKNPU受保护会话
 
-每次重新编译驱动或更换kernel后，都要对实际加载的REE-side RKNPU driver重新测量并写入TA secure storage。同一kernel和同一模块未变化时不需要重复执行
+Layer TA不再保存或比较RKNPU驱动完整性度量基线。部署方案信任当前运行的REE kernel和驱动；受保护推理仍要求host成功完成RKNPU `PREPARE_SESSION`与`ACTIVATE_SESSION`，驱动在会话激活期间阻止其他进程提交NPU任务。
 
-构建session测试程序：
+可构建并运行驱动会话诊断程序：
 
 ```bash
 mkdir -p "$KERNEL_DIR/build-tools"
@@ -175,26 +175,19 @@ gcc -Wall -Wextra -O2 \
   "$KERNEL_DIR/tools/rknpu_llmtz_prepare_test.c"
 ```
 
-完成LLM-TZ runtime部署并确认没有其他NPU任务后执行：
+完成编译后执行：
 
 ```bash
-TESTER="$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test" \
-HOST="/opt/llm-tz/bin/llm_tz_host" \
-TEEC_LIB_DIR="/opt/llm-tz/lib" \
-bash "$KERNEL_DIR/tools/llmtz-provision-rknpu.sh"
+"$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test"
 ```
 
-该脚本验证`PREPARE_SESSION→GET_MEASUREMENT→ACTIVATE_SESSION→CLOSE_SESSION`状态机、非owner提交拦截和重复测量一致性，然后将本次模块的代码段SHA-256写入TA secure storage
+诊断程序检查`PREPARE_SESSION→GET_MEASUREMENT→ACTIVATE_SESSION→CLOSE_SESSION`状态机、非owner提交拦截和当前启动内重复读取的一致性。
 
 成功输出应包含：
 
 ```text
 PREPARE_SESSION test passed
-provisioning RKNPU measurement baseline:
-provisioned RKNPU measurement baseline
 ```
-
-不能复制其他kernel或其他模块的measurement值
 
 ## 8. 验证TNB推理
 
@@ -210,7 +203,7 @@ provisioned RKNPU measurement baseline
   -n 16
 ```
 
-日志应包含RKNPU measurement验证成功、LLM-TZ protection active和TNB direct registered-weight path
+日志应包含`RKNPU protected session active`、LLM-TZ protection active和TNB direct registered-weight path
 
 ## 9. 回退模块
 
@@ -238,9 +231,9 @@ sudo reboot
 
 目标kernel未包含平台前置补丁，需要重新构建并安装kernel，不能通过强制加载模块解决
 
-### RKNPU measurement验证失败
+### RKNPU受保护会话建立失败
 
-确认实际加载的新模块路径，然后重新执行第7节的measurement provisioning
+确认运行中的RKNPU驱动支持`PREPARE_SESSION`和`ACTIVATE_SESSION`，并查看host报告的ioctl错误。不再使用驱动哈希基线provisioning。
 
 ### 驱动正在使用
 

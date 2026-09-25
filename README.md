@@ -45,7 +45,7 @@ Layer TA负责策略绑定、保护秘密、因子复用(FM)、低秩可信校�
 
 TNB PTA是TNB的核心OP-TEE实现和可信NPU微驱动，负责校验命令模板，管理安全输入输出区域、公开扰动权重映射槽位和NPU IOMMU，并向RK3588 NPU提交任务
 
-REE侧RKNPU驱动负责受保护推理会话、完整性度量和REE任务提交约束
+REE侧RKNPU驱动负责受保护推理会话、诊断性代码度量和REE任务提交约束
 
 运行时主要产物包括:
 
@@ -68,7 +68,7 @@ Layer TA安全存储            保护秘密
 
 部署阶段将保护秘密导入Layer TA安全存储
 
-运行时通过runner身份认证、策略哈希校验和RKNPU完整性度量，确认推理任务与已部署策略一致
+运行时通过runner身份认证和策略哈希校验，确认推理任务与已部署策略一致；
 
 ### 2.关键计算可信校正与激活保护
 
@@ -110,7 +110,7 @@ TNB PTA校验命令模板，将安全命令、安全输入、公开扰动权重�
 
 `platform/patches/rknpu/`提供REE侧RKNPU驱动补丁，引入`PREPARE_SESSION`、`GET_MEASUREMENT`、`ACTIVATE_SESSION`和`CLOSE_SESSION`等ioctl流程
 
-驱动提供模块代码段完整性度量，并在Layer TA验证后进入ACTIVE状态，对非会话所有者进程的任务提交进行拦截
+驱动提供模块代码段诊断度量和受保护会话状态机；host成功激活会话后，驱动对非会话所有者进程的任务提交进行拦截
 
 REE侧RKNPU驱动负责RKNPU保护会话和REE任务提交约束，TNB负责可信NPU数据路径，两者职责不同
 
@@ -131,7 +131,7 @@ TNB PTA和REE侧RKNPU驱动通过`platform/patches/`中的补丁集交付
 ├── llm-tz/
 │   ├── ta/                     # Layer TA、可信校正、激活保护和TNB客户端
 │   │   └── tnb_core_client.*   # Layer TA到TNB PTA的调用
-│   ├── host/                   # 策略导入、完整性度量和自检工具
+│   ├── host/                   # 策略导入、驱动会话和自检工具
 │   └── tnb/                    # TNB兼容与诊断User TA
 ├── ggml/src/ggml-rknpu2/
 │   └── llm-tz/                 # RKNPU2后端到Layer TA的客户端桥接
@@ -302,9 +302,9 @@ tools/llm_tz_deploy.sh \
 
 该脚本安装运行时、公开扰动模型和公开元数据，并将保护秘密导入Layer TA安全存储
 
-### 7.导入RKNPU完整性度量基线
+### 7.验证RKNPU驱动会话门控
 
-部署runtime并重启到目标kernel后，构建session测试程序:
+runtime部署并启动目标kernel后，可运行驱动会话诊断程序：
 
 ```bash
 KERNEL_DIR="<radxa-kernel-dir>"
@@ -314,13 +314,10 @@ gcc -Wall -Wextra -O2 \
   -o "$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test" \
   "$KERNEL_DIR/tools/rknpu_llmtz_prepare_test.c"
 
-TESTER="$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test" \
-HOST="/opt/llm-tz/bin/llm_tz_host" \
-TEEC_LIB_DIR="/opt/llm-tz/lib" \
-bash "$KERNEL_DIR/tools/llmtz-provision-rknpu.sh"
+"$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test"
 ```
 
-每次重新编译REE侧RKNPU驱动或更换kernel后都要重新执行，不能复制其他kernel或模块的完整性度量值
+检查`PREPARE_SESSION→GET_MEASUREMENT→ACTIVATE_SESSION→CLOSE_SESSION`状态转换及非owner任务提交限制。
 
 ### 8.推理验证
 
@@ -345,8 +342,6 @@ tools/llm_tz_run.sh \
   -n 64 \
   --log-disable
 ```
-
-Protected路径日志应包含`RKNPU measurement verified`和`protection active`，TEE-TNB路径还应包含`TNB direct registered-weight path active`
 
 ### 9.PPL评估
 

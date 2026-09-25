@@ -81,7 +81,7 @@ class TeeServerRunner:
             for line in lines
             if line.startswith("LLM-TZ:")
             and (
-                "RKNPU measurement" in line
+                "RKNPU protected session" in line
                 or "enabled protected-linear" in line
                 or "enabled activation group" in line
                 or "protection active" in line

@@ -35,7 +35,7 @@ const attacks: AttackMeta[] = [
   {
     name: "malicious-ca",
     title: "恶意客户端访问保护",
-    description: "验证未授权 CA（Client Application）无法提交任务、读取可信指纹或抢占受保护 NPU 会话",
+      description: "验证未授权 CA（Client Application）无法提交任务、读取驱动诊断度量或抢占受保护 NPU 会话",
   },
   {
     name: "unmeasured-rknpu",
@@ -62,14 +62,14 @@ const attemptMap: Record<AttackName, AttackAttempt[]> = {
       detail: "未授权 CA 尝试向 active protected session 提交任务，被 RKNPU session gate 拦截",
     },
     {
-      action: "恶意 CA 读取可信指纹",
+      action: "恶意 CA 读取驱动诊断度量",
       source: "恶意 CA",
       engine: "RKNPU Driver",
-      engineSub: "Measurement Path",
+      engineSub: "Diagnostic Measurement",
       gate: "Owner Check",
-      target: "可信指纹",
+      target: "驱动诊断度量",
       blocked: "Permission denied",
-      detail: "未授权 CA 尝试读取 RKNPU 可信指纹，被 owner 绑定检查拒绝",
+      detail: "未授权 CA 尝试读取 RKNPU 驱动诊断度量，被 owner 绑定检查拒绝",
     },
     {
       action: "恶意 CA 抢占会话",
@@ -87,9 +87,9 @@ const attemptMap: Record<AttackName, AttackAttempt[]> = {
       action: "外部进程探测 NPU",
       source: "外部进程",
       engine: "RKNPU Driver",
-      engineSub: "Measurement Path",
-      gate: "Measurement Gate",
-      target: "RKNPU Measurement",
+      engineSub: "Session State",
+      gate: "Session Gate",
+      target: "RKNPU Session",
       blocked: "Operation not permitted",
       detail: "受保护推理运行期间，外部进程尝试探测受保护 NPU 状态，被会话授权检查拒绝",
     },
@@ -163,7 +163,7 @@ export function AttackLab({ report, running, runningName, activeName, onActiveNa
             </div>
             <h1 className="text-2xl font-semibold tracking-normal text-zinc-950">攻击验证</h1>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-600">
-              运行本地攻击脚本，检查 protected session、measurement gate 和 policy hash binding 的拒绝效果
+              运行本地攻击脚本，检查 protected session、任务提交门控和 policy hash binding
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -593,7 +593,7 @@ function resultEvidence(name: AttackName) {
     return "external CA denied";
   }
   if (name === "unmeasured-rknpu") {
-    return "measurement gate denied";
+    return "session state gate denied";
   }
   return "policy hash mismatch";
 }

@@ -153,7 +153,7 @@ import sys
 result_jsonl, name, title, status, verdict, summary, raw_log_path, *evidence = sys.argv[1:]
 stages = {
     "malicious-ca": ["Black-box Recon", "Owner Session", "Grey-box Client", "Permission Denied"],
-    "unmeasured-rknpu": ["Unmeasured Request", "RKNPU Measurement Gate", "TEE Policy Check", "Refused"],
+    "unmeasured-rknpu": ["Unmeasured Request", "RKNPU Session Gate", "TEE Policy Check", "Refused"],
     "policy-tamper": ["Tampered Policy", "Hash Binding", "Runtime Verification", "Refused"],
     "memory-theft": ["Scanner Calibration", "Secure Import", "REE Memory Scan", "Session Close"],
 }.get(name, [])

@@ -27,7 +27,6 @@
 #define LLM_TZ_RUNNER_AUTH_KEY_PATH "/etc/llm-tz/credentials/runner_auth.key"
 #define DRM_COMMAND_BASE 0x40
 #define RKNPU_LLM_TZ_PREPARE_SESSION 0x06
-#define RKNPU_LLM_TZ_GET_MEASUREMENT 0x07
 #define RKNPU_LLM_TZ_ACTIVATE_SESSION 0x08
 #define RKNPU_LLM_TZ_CLOSE_SESSION 0x09
 #define TNB_VERIFY_DEBUG_MAGIC 0x56455238u
@@ -80,9 +79,6 @@ struct rknpu_llm_tz_session_control {
 #define DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION \
     _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_PREPARE_SESSION, \
           struct rknpu_llm_tz_prepare_session)
-#define DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT \
-    _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_GET_MEASUREMENT, \
-          struct llm_tz_rknpu_measurement)
 #define DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION \
     _IOWR('d', DRM_COMMAND_BASE + RKNPU_LLM_TZ_ACTIVATE_SESSION, \
           struct rknpu_llm_tz_session_control)
@@ -1259,29 +1255,6 @@ static int provision_runner_auth_key(const struct llm_tz_runner_auth_key *auth_k
     return rc;
 }
 
-static int provision_rknpu_measurement(
-    const struct llm_tz_rknpu_measurement_baseline *baseline)
-{
-    TEEC_Context ctx;
-    TEEC_Session sess;
-    TEEC_Operation op;
-    int rc = -1;
-
-    if (open_session(&ctx, &sess) != 0) {
-        return -1;
-    }
-    memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
-    op.params[0].tmpref.buffer = (void *)baseline;
-    op.params[0].tmpref.size = sizeof(*baseline);
-    if (invoke_simple(&sess, LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT, &op) == 0) {
-        rc = 0;
-    }
-    TEEC_CloseSession(&sess);
-    TEEC_FinalizeContext(&ctx);
-    return rc;
-}
-
 static int command_seal_provisioning(void)
 {
     TEEC_Context ctx;
@@ -1303,31 +1276,6 @@ static int command_seal_provisioning(void)
         printf("sealed LLM-TZ provisioning state\n");
     }
     return rc;
-}
-
-static int command_provision_rknpu_measurement(const char *driver_version_code,
-                                               const char *text_size,
-                                               const char *text_sha256)
-{
-    struct llm_tz_rknpu_measurement_baseline baseline;
-
-    memset(&baseline, 0, sizeof(baseline));
-    baseline.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
-    baseline.driver_version_code = (uint32_t)strtoul(driver_version_code, NULL, 0);
-    baseline.text_size = strtoull(text_size, NULL, 0);
-    if (parse_sha256_hex(text_sha256, baseline.text_sha256) != 0 ||
-        baseline.driver_version_code == 0 ||
-        baseline.text_size == 0) {
-        fprintf(stderr, "bad RKNPU measurement baseline\n");
-        return -1;
-    }
-    if (provision_rknpu_measurement(&baseline) != 0) {
-        return -1;
-    }
-    printf("provisioned RKNPU measurement baseline: driver_version_code=%u text_size=%llu\n",
-           baseline.driver_version_code,
-           (unsigned long long)baseline.text_size);
-    return 0;
 }
 
 static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size,
@@ -2511,8 +2459,8 @@ out:
     return rc;
 }
 
-static int tnb_driver_prepare(struct llm_tz_rknpu_measurement *measurement,
-                              uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE])
+static int tnb_driver_prepare(
+    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE])
 {
     struct rknpu_llm_tz_prepare_session prepare;
     int fd = open("/dev/dri/renderD130", O_RDWR | O_CLOEXEC);
@@ -2522,22 +2470,9 @@ static int tnb_driver_prepare(struct llm_tz_rknpu_measurement *measurement,
         return -1;
     }
     memset(&prepare, 0, sizeof(prepare));
-    prepare.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    prepare.version = LLM_TZ_RKNPU_UAPI_VERSION;
     if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_PREPARE_SESSION, &prepare) != 0) {
         perror("RKNPU PREPARE_SESSION");
-        close(fd);
-        return -1;
-    }
-    memset(measurement, 0, sizeof(*measurement));
-    measurement->version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
-    if (ioctl(fd, DRM_IOCTL_RKNPU_LLM_TZ_GET_MEASUREMENT, measurement) != 0) {
-        perror("RKNPU GET_MEASUREMENT");
-        close(fd);
-        return -1;
-    }
-    if (memcmp(prepare.driver_session_id, measurement->driver_session_id,
-               sizeof(prepare.driver_session_id)) != 0) {
-        fprintf(stderr, "RKNPU measurement session id mismatch\n");
         close(fd);
         return -1;
     }
@@ -2553,7 +2488,7 @@ static int tnb_driver_control(int fd,
     struct rknpu_llm_tz_session_control control;
 
     memset(&control, 0, sizeof(control));
-    control.version = LLM_TZ_RKNPU_MEASUREMENT_VERSION;
+    control.version = LLM_TZ_RKNPU_UAPI_VERSION;
     memcpy(control.driver_session_id, session_id,
            sizeof(control.driver_session_id));
     if (ioctl(fd, request, &control) != 0) {
@@ -2566,7 +2501,6 @@ static int tnb_driver_control(int fd,
 static int command_tnb_selftest(uint32_t flags, int tamper_weight,
                                 uint32_t iterations)
 {
-	struct llm_tz_rknpu_measurement measurement;
 	struct tnb_ta_selftest_request request = { .flags = flags };
 	struct tnb_ta_selftest value;
     TEEC_SharedMemory weight = { 0 };
@@ -2617,19 +2551,10 @@ static int command_tnb_selftest(uint32_t flags, int tamper_weight,
         if (tamper_weight)
             ((uint8_t *)weight.buffer)[0] ^= 1;
     }
-    fd = tnb_driver_prepare(&measurement, session_id);
+    fd = tnb_driver_prepare(session_id);
     if (fd < 0) {
         goto out_policy;
     }
-    memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
-                                     TEEC_NONE, TEEC_NONE);
-    op.params[0].tmpref.buffer = &measurement;
-    op.params[0].tmpref.size = sizeof(measurement);
-    if (invoke_simple(&sess, LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT, &op) != 0) {
-        goto out_driver;
-    }
-    memset(&measurement, 0, sizeof(measurement));
     if (tnb_driver_control(fd, session_id,
                            DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
                            "ACTIVATE_SESSION") != 0) {
@@ -2768,22 +2693,8 @@ static TEEC_Result tensor_destroy(TEEC_Session *sess,
                               &op, &origin);
 }
 
-static int verify_measurement(TEEC_Session *sess,
-                              const struct llm_tz_rknpu_measurement *measurement)
-{
-    TEEC_Operation op;
-
-    memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE,
-                                     TEEC_NONE, TEEC_NONE);
-    op.params[0].tmpref.buffer = (void *)measurement;
-    op.params[0].tmpref.size = sizeof(*measurement);
-    return invoke_simple(sess, LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT, &op);
-}
-
 static int command_tnb_tensor_selftest(void)
 {
-    struct llm_tz_rknpu_measurement measurement;
     struct llm_tz_tensor_desc desc;
     struct llm_tz_tensor_info info;
     uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
@@ -2826,8 +2737,8 @@ static int command_tnb_tensor_selftest(void)
         goto out;
     }
     policy_open = 1;
-    fd = tnb_driver_prepare(&measurement, session_id);
-    if (fd < 0 || verify_measurement(&sess, &measurement) != 0) {
+    fd = tnb_driver_prepare(session_id);
+    if (fd < 0) {
         goto out;
     }
     if (tnb_driver_control(fd, session_id,
@@ -2922,8 +2833,7 @@ static int command_tnb_tensor_selftest(void)
         }
         foreign_open = 1;
     }
-    if (open_policy_session_from_env(&foreign_sess) != 0 ||
-        verify_measurement(&foreign_sess, &measurement) != 0) {
+    if (open_policy_session_from_env(&foreign_sess) != 0) {
         goto out;
     }
     foreign_policy_open = 1;
@@ -2973,8 +2883,7 @@ static int command_tnb_tensor_selftest(void)
         goto out;
     }
     policy_open = 0;
-    if (open_policy_session_from_env(&sess) != 0 ||
-        verify_measurement(&sess, &measurement) != 0) {
+    if (open_policy_session_from_env(&sess) != 0) {
         goto out;
     }
     policy_open = 1;
@@ -3009,7 +2918,6 @@ out:
     }
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
-    memset(&measurement, 0, sizeof(measurement));
     memset(session_id, 0, sizeof(session_id));
     memset(input, 0, sizeof(input));
     memset(output, 0, sizeof(output));
@@ -3116,17 +3024,14 @@ static int command_tnb_secure_ram_victim(const char *state_path,
                                           const char *stop_path,
                                           unsigned int timeout_seconds)
 {
-    struct llm_tz_rknpu_measurement measurement;
     struct llm_tz_secure_ram_test_info info;
     struct llm_tz_secure_ram_test_check check;
-    uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
     TEEC_Context ctx;
     TEEC_Session sess;
     TEEC_Operation op;
     int session_open = 0;
     int policy_open = 0;
     int canary_active = 0;
-    int fd = -1;
     int rc = -1;
 
     if (!state_path || !stop_path || !timeout_seconds)
@@ -3135,7 +3040,6 @@ static int command_tnb_secure_ram_victim(const char *state_path,
     signal(SIGTERM, memory_test_signal);
     unlink(state_path);
     unlink(stop_path);
-    memset(&measurement, 0, sizeof(measurement));
     memset(&info, 0, sizeof(info));
     memset(&check, 0, sizeof(check));
 
@@ -3145,10 +3049,6 @@ static int command_tnb_secure_ram_victim(const char *state_path,
     if (open_policy_session_from_env(&sess) != 0)
         goto out;
     policy_open = 1;
-    fd = tnb_driver_prepare(&measurement, session_id);
-    if (fd < 0 || verify_measurement(&sess, &measurement) != 0)
-        goto out;
-
     memset(&op, 0, sizeof(op));
     op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT,
                                      TEEC_NONE, TEEC_NONE, TEEC_NONE);
@@ -3203,16 +3103,12 @@ out:
     }
     if (policy_open)
         (void)close_policy_session(&sess);
-    if (fd >= 0)
-        close(fd);
     if (session_open) {
         TEEC_CloseSession(&sess);
         TEEC_FinalizeContext(&ctx);
     }
-    memset(&measurement, 0, sizeof(measurement));
     memset(&info, 0, sizeof(info));
     memset(&check, 0, sizeof(check));
-    memset(session_id, 0, sizeof(session_id));
     return rc;
 }
 #endif
@@ -3222,7 +3118,6 @@ static int command_tnb_memory_victim(const char *state_path,
                                      const char *stop_path,
                                      unsigned int timeout_seconds)
 {
-    struct llm_tz_rknpu_measurement measurement;
     struct llm_tz_tensor_desc desc;
     uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
     uint8_t *canary = NULL;
@@ -3249,7 +3144,6 @@ static int command_tnb_memory_victim(const char *state_path,
     if (!canary)
         goto out;
     fill_memory_canary(canary, TNB_MEMORY_CANARY_BYTES);
-    memset(&measurement, 0, sizeof(measurement));
     memset(&desc, 0, sizeof(desc));
     desc.version = LLM_TZ_TENSOR_DESC_VERSION;
     desc.flags = LLM_TZ_TENSOR_FLAG_READ;
@@ -3264,8 +3158,8 @@ static int command_tnb_memory_victim(const char *state_path,
     if (open_policy_session_from_env(&sess) != 0)
         goto out;
     policy_open = 1;
-    fd = tnb_driver_prepare(&measurement, session_id);
-    if (fd < 0 || verify_measurement(&sess, &measurement) != 0)
+    fd = tnb_driver_prepare(session_id);
+    if (fd < 0)
         goto out;
     if (tnb_driver_control(fd, session_id,
                            DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
@@ -3319,7 +3213,6 @@ out:
         TEEC_CloseSession(&sess);
         TEEC_FinalizeContext(&ctx);
     }
-    memset(&measurement, 0, sizeof(measurement));
     memset(session_id, 0, sizeof(session_id));
     free(canary);
     return rc;
@@ -3376,7 +3269,6 @@ static int command_tnb_single_linear_stress(uint32_t iterations)
     uint8_t *weight = NULL;
     uint8_t *expected_output = NULL;
     uint8_t *actual_output = NULL;
-    struct llm_tz_rknpu_measurement measurement;
     struct llm_tz_teec_dma_buffer weight_dma = { .fd = -1 };
     struct tnb_ta_failure failure;
     uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
@@ -3430,8 +3322,8 @@ static int command_tnb_single_linear_stress(uint32_t iterations)
         perror("TNB single-linear weight write");
         goto out_session;
     }
-    fd = tnb_driver_prepare(&measurement, session_id);
-    if (fd < 0 || verify_measurement(&sess, &measurement) != 0 ||
+    fd = tnb_driver_prepare(session_id);
+    if (fd < 0 ||
         tnb_driver_control(fd, session_id,
                            DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
                            "ACTIVATE_SESSION") != 0)
@@ -3519,7 +3411,6 @@ out_session:
         TEEC_CloseSession(&sess);
         TEEC_FinalizeContext(&ctx);
     }
-    memset(&measurement, 0, sizeof(measurement));
     memset(session_id, 0, sizeof(session_id));
 out_memory:
     free(input);
@@ -3546,7 +3437,6 @@ static int command_tnb_linear_selftest(int reverse, uint32_t rows)
     struct llm_tz_tensor_desc desc;
     struct llm_tz_tnb_matmul_request request;
     struct llm_tz_tnb_failure failure;
-    struct llm_tz_rknpu_measurement measurement;
     struct llm_tz_teec_dma_buffer weight_dma = { .fd = -1 };
     uint8_t session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE] = { 0 };
     TEEC_Context ctx;
@@ -3623,8 +3513,8 @@ static int command_tnb_linear_selftest(int reverse, uint32_t rows)
         perror("TNB linear shared weight write");
         goto out_session;
     }
-    fd = tnb_driver_prepare(&measurement, session_id);
-    if (fd < 0 || verify_measurement(&sess, &measurement) != 0 ||
+    fd = tnb_driver_prepare(session_id);
+    if (fd < 0 ||
         tnb_driver_control(fd, session_id,
                            DRM_IOCTL_RKNPU_LLM_TZ_ACTIVATE_SESSION,
                            "ACTIVATE_SESSION") != 0) {
@@ -3759,7 +3649,6 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s provision-act-group-perm-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-policy policy.json [chunk_size]\n", argv0);
     fprintf(stderr, "  %s seal-provisioning\n", argv0);
-    fprintf(stderr, "  %s provision-rknpu-measurement driver_version_code text_size text_sha256\n", argv0);
     fprintf(stderr, "  %s policy-session-selftest policy.json\n", argv0);
     fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens [channels]\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
@@ -3886,13 +3775,6 @@ int main(int argc, char **argv)
             chunk_size = (size_t)strtoul(argv[3], NULL, 10);
         }
         return command_provision_policy(argv[2], chunk_size) == 0 ? 0 : 1;
-    }
-    if (strcmp(argv[1], "provision-rknpu-measurement") == 0) {
-        if (argc != 5) {
-            usage(argv[0]);
-            return 1;
-        }
-        return command_provision_rknpu_measurement(argv[2], argv[3], argv[4]) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "seal-provisioning") == 0) {
         if (argc != 2) {

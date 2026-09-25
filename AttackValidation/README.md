@@ -1,6 +1,6 @@
 # LLM-TZ安全性验证
 
-用于检查受保护会话、完整性度量、策略绑定、REE内存残留、FFN中间数据驻留和Secure RAM访问隔离
+用于检查受保护会话、驱动会话接口、策略绑定、REE内存残留、FFN中间数据驻留和Secure RAM访问隔离
 
 完整测试环境、实测结果和安全边界见[安全性验证文档](../docs-llmtz/安全性验证文档.md)
 
@@ -8,7 +8,7 @@
 
 - 完成LLM-TZ、TNB和REE-side RKNPU driver部署
 - 准备已导入的`<policy-id>`
-- 重启后先按[RKNPU驱动部署文档](../docs-llmtz/RKNPU驱动部署文档.md)完成measurement provisioning
+- 不需要进行RKNPU驱动measurement provisioning；`GET_MEASUREMENT`仅由驱动诊断程序读取
 - 从`rk-llama.cpp`仓库根目录运行命令
 
 默认驱动目录为相邻的`../driver-npu`，使用其他目录时执行：
@@ -29,7 +29,7 @@ AttackValidation/llm_tz_attack_demo.sh recommended \
   --policy-id <policy-id>
 ```
 
-`recommended`依次验证未授权CA、未度量RKNPU会话和策略篡改，不运行内存扫描或破坏性内核测试
+`recommended`依次验证未授权CA、RKNPU会话接口状态和策略篡改，不运行内存扫描或破坏性内核测试
 
 单独运行：
 
@@ -94,4 +94,3 @@ AttackValidation/test-kernel-memory-theft.sh \
 - `AttackValidation/reports/`：测试报告
 - `AttackValidation/tmp/`：临时文件
 - `AttackValidation/probes/`：内核模块构建产物
-

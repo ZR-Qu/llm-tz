@@ -76,7 +76,7 @@ export function SystemOverview({ mode, status, trust, metrics, sessionActive }: 
               <h3 className="text-sm font-semibold text-zinc-900">运行状态</h3>
             </div>
             <div className="grid grid-cols-2 gap-3 text-sm">
-              <StateRow label="RKNPU Measurement" value={trust?.rknpu_measurement || status?.rknpu_measurement || "Configured"} />
+              <StateRow label="RKNPU Session" value={trust?.rknpu_measurement || status?.rknpu_measurement || "Configured"} />
               <StateRow label="TA Restore" value={trust?.ta_secret_restore || status?.ta_secret_restore || "Configured"} />
               <StateRow label="Protected Inference" value={trust?.protected_inference || status?.protected_inference || "Configured"} />
               <StateRow label="Status Source" value={status?.source || "frontend"} />

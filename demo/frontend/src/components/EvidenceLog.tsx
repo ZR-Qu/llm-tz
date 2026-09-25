@@ -14,7 +14,7 @@ export function EvidenceLog({ evidence, logs = [] }: Props) {
           </pre>
         ))
       ) : (
-        <div className="text-sm text-zinc-500">运行 Protected 后会显示 RKNPU measurement 和 TA restore 证据。</div>
+        <div className="text-sm text-zinc-500">运行 Protected 后会显示 RKNPU session 和 TA restore 证据。</div>
       )}
     </div>
   );

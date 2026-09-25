@@ -278,13 +278,13 @@ record_unmeasured_rknpu() {
   evidence+=("DEFENSE: PREPARE_SESSION state-machine test passed")
 
   if [[ "$status" == "pass" ]]; then
-    status_line "unmeasured-rknpu" "pass" "measurement gate denied"
-    append_result_json "$RESULT_JSONL" "unmeasured-rknpu" "Unmeasured RKNPU Path" "pass" "blocked" \
-      "Attacker-style unprepared and duplicate activation attempts are rejected by the RKNPU measurement/session gate." "$raw_rel" "${evidence[@]}"
+    status_line "unmeasured-rknpu" "pass" "session state gate denied"
+    append_result_json "$RESULT_JSONL" "unmeasured-rknpu" "RKNPU Session State" "pass" "blocked" \
+      "Unprepared measurement requests and duplicate activation attempts are rejected by the RKNPU session state gate." "$raw_rel" "${evidence[@]}"
   else
-    status_line "unmeasured-rknpu" "$status" "expected measurement evidence missing"
-    append_result_json "$RESULT_JSONL" "unmeasured-rknpu" "Unmeasured RKNPU Path" "$status" "not-blocked" \
-      "Expected RKNPU measurement gate evidence was not found." "$raw_rel" "${evidence[@]}"
+    status_line "unmeasured-rknpu" "$status" "expected session evidence missing"
+    append_result_json "$RESULT_JSONL" "unmeasured-rknpu" "RKNPU Session State" "$status" "not-blocked" \
+      "Expected RKNPU session state evidence was not found." "$raw_rel" "${evidence[@]}"
   fi
 }
 

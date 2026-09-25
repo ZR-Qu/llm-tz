@@ -7,7 +7,7 @@ type Props = {
 
 export function LogsView({ evidence, logs }: Props) {
   const runtimeRows = logs.length ? logs : ["暂无运行日志，执行一次 Protected 推理后会在这里显示最近日志"];
-  const evidenceRows = evidence.length ? evidence : ["暂无可信证据，执行 Protected 推理后会显示 RKNPU measurement 和 TA restore 相关信息"];
+  const evidenceRows = evidence.length ? evidence : ["暂无运行证据，执行 Protected 推理后会显示 RKNPU session 和 TA restore 信息"];
 
   return (
     <main className="min-w-0 flex-1 overflow-y-auto bg-[#f7f7f8] px-7 py-5 thin-scrollbar">
@@ -48,7 +48,7 @@ export function LogsView({ evidence, logs }: Props) {
             <h3 className="text-sm font-semibold text-zinc-900">日志说明</h3>
           </div>
           <div className="grid grid-cols-3 gap-3 text-sm text-zinc-600">
-            <InfoTile title="RKNPU measurement" text="驱动侧度量结果，用于确认当前 RKNPU 路径与部署策略一致" />
+            <InfoTile title="RKNPU session" text="本次推理已成功激活驱动会话；不表示驱动代码经过基线校验" />
             <InfoTile title="TA restore" text="安全世界完成关键恢复信息校验与可信校正" />
             <InfoTile title="Runtime metrics" text="推理脚本解析出的 token、延迟和吞吐量统计" />
           </div>
