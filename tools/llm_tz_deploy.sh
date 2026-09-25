@@ -1,210 +1,51 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() {
-  cat <<'EOF'
-Usage: tools/llm_tz_deploy.sh --policy-id ID --work-dir DIR --llama-cli PATH --host PATH --teec-lib-dir DIR [--seal]
+if [[ $# != 1 ]]; then
+  echo "Usage: sudo tools/llm_tz_deploy.sh OFFLINE_PACKAGE_DIR" >&2
+  exit 2
+fi
 
-Installs the LLM-TZ runtime package and provisions the matching TA policy.
-
-Installed runtime files:
-  /opt/llm-tz/bin/
-  /opt/llm-tz/lib/
-  /opt/llm-tz/policies/<policy-id>/
-  /usr/local/bin/llm-tz-run
-
-Device credential:
-  /etc/llm-tz/credentials/runner_auth.key
-EOF
-}
-
-POLICY_ID=
-WORK_DIR=
-LLAMA_CLI=
-LLAMA_PERPLEXITY=
-LLM_TZ_HOST=
-TEEC_LIB_DIR=
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+PKG=$(CDPATH= cd -- "$1" && pwd)
 PREFIX=/opt/llm-tz
-SEAL_PROVISIONING=0
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+BIN_DIR=$PREFIX/bin
+LIB_DIR=$PREFIX/lib
+POLICY_SRC=$PKG/policy.json
 
-while (($#)); do
-  case "$1" in
-    --policy-id)
-      POLICY_ID="${2:?missing --policy-id value}"
-      shift 2
-      ;;
-    --work-dir)
-      WORK_DIR="${2:?missing --work-dir value}"
-      shift 2
-      ;;
-    --llama-cli)
-      LLAMA_CLI="${2:?missing --llama-cli value}"
-      shift 2
-      ;;
-    --llama-perplexity)
-      LLAMA_PERPLEXITY="${2:?missing --llama-perplexity value}"
-      shift 2
-      ;;
-    --host|--llm-tz-host)
-      LLM_TZ_HOST="${2:?missing --host value}"
-      shift 2
-      ;;
-    --teec-lib-dir)
-      TEEC_LIB_DIR="${2:?missing --teec-lib-dir value}"
-      shift 2
-      ;;
-    --prefix)
-      PREFIX="${2:?missing --prefix value}"
-      shift 2
-      ;;
-    --seal)
-      SEAL_PROVISIONING=1
-      shift
-      ;;
-    --reuse-installed-artifacts)
-      echo "--reuse-installed-artifacts is no longer supported; provide a complete work-dir" >&2
-      exit 2
-      ;;
-    --help|-h)
-      usage
-      exit 0
-      ;;
-    *)
-      usage >&2
-      exit 2
-      ;;
-  esac
-done
-
-if [[ -z "$POLICY_ID" || -z "$WORK_DIR" || -z "$LLAMA_CLI" || -z "$LLM_TZ_HOST" || -z "$TEEC_LIB_DIR" ]]; then
-  usage >&2
-  exit 2
-fi
-if [[ -z "$LLAMA_PERPLEXITY" ]]; then
-  LLAMA_PERPLEXITY="$(dirname "$LLAMA_CLI")/llama-perplexity"
-fi
-if [[ ! "$POLICY_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "invalid policy id: $POLICY_ID" >&2
-  exit 2
-fi
-if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-  sudo_args=(
-    "$0"
-    --policy-id "$POLICY_ID"
-    --work-dir "$WORK_DIR"
-    --llama-cli "$LLAMA_CLI"
-    --llama-perplexity "$LLAMA_PERPLEXITY"
-    --host "$LLM_TZ_HOST"
-    --teec-lib-dir "$TEEC_LIB_DIR"
-    --prefix "$PREFIX"
-  )
-  if [[ "$SEAL_PROVISIONING" == "1" ]]; then
-    sudo_args+=(--seal)
-  fi
-  exec sudo -- "${sudo_args[@]}"
-fi
-
-POLICY_SRC="$WORK_DIR/policy.json"
-BIN_DIR="$PREFIX/bin"
-LIB_DIR="$PREFIX/lib"
-POLICY_DIR="$PREFIX/policies/$POLICY_ID"
-
-for path in "$POLICY_SRC" "$LLAMA_CLI" "$LLAMA_PERPLEXITY" "$LLM_TZ_HOST"; do
-  if [[ ! -e "$path" ]]; then
-    echo "missing required file: $path" >&2
-    exit 1
-  fi
-done
-for path in "$LLAMA_CLI" "$LLAMA_PERPLEXITY" "$LLM_TZ_HOST"; do
-  if [[ ! -x "$path" ]]; then
-    echo "missing executable permission: $path" >&2
-    exit 1
-  fi
-done
-
-shopt -s nullglob
-TEEC_LIBS=("$TEEC_LIB_DIR"/libteec.so*)
-LLAMA_LIBS=("$(dirname "$LLAMA_CLI")"/*.so*)
-shopt -u nullglob
-if [[ ${#TEEC_LIBS[@]} -eq 0 ]]; then
-  echo "missing libteec.so* in: $TEEC_LIB_DIR" >&2
-  exit 1
-fi
-
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-PROVISION_POLICY="$TMP_DIR/policy.json"
-
-python3 - "$POLICY_SRC" "$PROVISION_POLICY" "$POLICY_ID" <<'PY'
+POLICY_VALUES=$(python3 - "$POLICY_SRC" <<'PY'
 import json
 import os
 import sys
 
-src, dst, policy_id = sys.argv[1:4]
-src = os.path.abspath(src)
-base = os.path.dirname(src)
-with open(src, "r", encoding="utf-8") as f:
-    obj = json.load(f)
+path = os.path.abspath(sys.argv[1])
+base = os.path.dirname(path)
+with open(path, encoding="utf-8") as f:
+    policy = json.load(f)
 
-def resolve(ref):
-    return ref if os.path.isabs(ref) else os.path.abspath(os.path.join(base, ref))
-
-obj["policy_id"] = policy_id
-for key in ("model", "runtime_meta", "secret_dir", "secret_manifest", "act_group_perm_manifest",
-            "orthmix_manifest"):
-    if key in obj:
-        obj[key] = resolve(obj[key])
-
-with open(dst, "w", encoding="utf-8") as f:
-    json.dump(obj, f, indent=2)
-    f.write("\n")
-PY
-
-mapfile -t POLICY_PATHS < <(python3 - "$PROVISION_POLICY" <<'PY'
-import json
-import os
-import sys
-
-policy = os.path.abspath(sys.argv[1])
-base = os.path.dirname(policy)
-with open(policy, "r", encoding="utf-8") as f:
-    obj = json.load(f)
-
-def resolve(ref):
-    return ref if os.path.isabs(ref) else os.path.abspath(os.path.join(base, ref))
-
-print(resolve(obj["model"]))
-print(resolve(obj["runtime_meta"]))
+print(policy["policy_id"])
+for key in ("model", "runtime_meta"):
+    value = policy[key]
+    print(value if os.path.isabs(value) else os.path.abspath(os.path.join(base, value)))
 PY
 )
-MODEL_SRC="${POLICY_PATHS[0]}"
-META_SRC="${POLICY_PATHS[1]}"
-MODEL_NAME="$(basename "$MODEL_SRC")"
-META_NAME="$(basename "$META_SRC")"
-if [[ ! -f "$MODEL_SRC" || ! -f "$META_SRC" ]]; then
-  [[ -f "$MODEL_SRC" ]] || echo "missing policy artifact: $MODEL_SRC" >&2
-  [[ -f "$META_SRC" ]] || echo "missing policy artifact: $META_SRC" >&2
-  echo "provide a complete work-dir with policy artifacts" >&2
-  exit 1
-fi
+mapfile -t POLICY_VALUES <<< "$POLICY_VALUES"
+POLICY_ID=${POLICY_VALUES[0]}
+MODEL_SRC=${POLICY_VALUES[1]}
+META_SRC=${POLICY_VALUES[2]}
+[[ "$POLICY_ID" =~ ^[A-Za-z0-9._-]+$ && "$POLICY_ID" != . && "$POLICY_ID" != .. ]]
+MODEL_NAME=$(basename "$MODEL_SRC")
+META_NAME=$(basename "$META_SRC")
+POLICY_DIR=$PREFIX/policies/$POLICY_ID
 
-if ! getent group llmtz-runner >/dev/null; then
-  groupadd --system llmtz-runner
-fi
-if ! id -u llmtz-runner >/dev/null 2>&1; then
-  useradd --system --gid llmtz-runner --home-dir /nonexistent \
-    --shell /usr/sbin/nologin llmtz-runner
-fi
-for group in video render; do
-  if getent group "$group" >/dev/null; then
-    usermod -a -G "$group" llmtz-runner
-  fi
-done
+getent group llmtz-runner >/dev/null || groupadd --system llmtz-runner
+id -u llmtz-runner >/dev/null 2>&1 || \
+  useradd --system --gid llmtz-runner --home-dir /nonexistent --shell /usr/sbin/nologin llmtz-runner
+usermod -a -G video,render llmtz-runner
 
 install -d -o root -g root -m 0755 /etc/llm-tz /usr/local/bin
 install -d -o root -g llmtz-runner -m 0750 /etc/llm-tz/credentials
-
 if [[ ! -f /etc/llm-tz/credentials/runner_auth.key ]]; then
   umask 027
   dd if=/dev/urandom of=/etc/llm-tz/credentials/runner_auth.key bs=32 count=1 status=none
@@ -213,108 +54,50 @@ chown root:llmtz-runner /etc/llm-tz/credentials/runner_auth.key
 chmod 0640 /etc/llm-tz/credentials/runner_auth.key
 
 install -d -o root -g root -m 0755 "$BIN_DIR" "$LIB_DIR" "$PREFIX/policies" "$POLICY_DIR"
-install -o root -g root -m 0755 "$LLAMA_CLI" "$BIN_DIR/llama-cli"
-install -o root -g root -m 0755 "$LLAMA_PERPLEXITY" "$BIN_DIR/llama-perplexity"
-install -o root -g root -m 0755 "$LLM_TZ_HOST" "$BIN_DIR/llm_tz_host"
-install -o root -g root -m 0755 "$SCRIPT_DIR/llm_tz_run.sh" "$BIN_DIR/llm_tz_run.sh"
+install -m 0755 "$REPO_ROOT/build-llmtz/bin/llama-cli" "$BIN_DIR/llama-cli"
+install -m 0755 "$REPO_ROOT/llm-tz/host/llm_tz_host" "$BIN_DIR/llm_tz_host"
+install -m 0755 "$SCRIPT_DIR/llm_tz_run.sh" "$BIN_DIR/llm_tz_run.sh"
 ln -sfn "$BIN_DIR/llm_tz_run.sh" /usr/local/bin/llm-tz-run
 
-cp -a "${TEEC_LIBS[@]}" "$LIB_DIR"/
-if [[ ${#LLAMA_LIBS[@]} -gt 0 ]]; then
-  cp -a "${LLAMA_LIBS[@]}" "$LIB_DIR"/
-fi
-while IFS= read -r lib; do
-  [[ -n "$lib" ]] || continue
-  case "$lib" in
-    /lib/*|/usr/lib/*)
-      continue
-      ;;
-  esac
-  cp -a "$lib" "$LIB_DIR"/
-done < <(ldd "$LLAMA_CLI" | awk '/=> \// { print $3 }')
-chown -h root:root "$LIB_DIR"/*.so*
-find "$LIB_DIR" -type f -name '*.so*' -exec chmod 0644 {} \;
+cp -a "$REPO_ROOT"/build-llmtz/bin/lib*.so* "$LIB_DIR/"
+cp -a "$REPO_ROOT/ggml/src/ggml-rknpu2/libs/librknnrt.so" "$LIB_DIR/"
+cp -a "$REPO_ROOT/../sdk_bundle/teec_export_usr/lib"/libteec.so* "$LIB_DIR/"
+chown -h root:root "$LIB_DIR"/*
+chmod 0644 "$LIB_DIR"/*.so*
 
-install -o root -g root -m 0644 "$MODEL_SRC" "$POLICY_DIR/$MODEL_NAME"
-install -o root -g root -m 0644 "$META_SRC" "$POLICY_DIR/$META_NAME"
-
-python3 - "$PROVISION_POLICY" "$POLICY_DIR/policy.json" "$MODEL_NAME" "$META_NAME" <<'PY'
+install -m 0644 "$MODEL_SRC" "$POLICY_DIR/$MODEL_NAME"
+install -m 0644 "$META_SRC" "$POLICY_DIR/$META_NAME"
+python3 - "$POLICY_SRC" "$POLICY_DIR/policy.json" "$MODEL_NAME" "$META_NAME" <<'PY'
 import json
 import sys
 
-src, dst, model_name, meta_name = sys.argv[1:5]
-with open(src, "r", encoding="utf-8") as f:
-    obj = json.load(f)
-obj["model"] = model_name
-obj["runtime_meta"] = meta_name
+src, dst, model, meta = sys.argv[1:]
+with open(src, encoding="utf-8") as f:
+    policy = json.load(f)
+policy["model"] = model
+policy["runtime_meta"] = meta
 for key in (
-    "secret_dir",
-    "secret_dir_usage",
-    "runtime_requires_secret_dir",
-    "secret_manifest",
-    "secret_manifest_sha256",
-    "act_group_perm_manifest",
-    "act_group_perm_manifest_sha256",
-    "orthmix_manifest",
-    "orthmix_manifest_sha256",
+    "secret_dir", "secret_dir_usage", "runtime_requires_secret_dir",
+    "secret_manifest", "secret_manifest_sha256",
+    "act_group_perm_manifest", "act_group_perm_manifest_sha256",
+    "orthmix_manifest", "orthmix_manifest_sha256",
 ):
-    obj.pop(key, None)
+    policy.pop(key, None)
 with open(dst, "w", encoding="utf-8") as f:
-    json.dump(obj, f, indent=2)
+    json.dump(policy, f, indent=2)
     f.write("\n")
 PY
-chown root:root "$POLICY_DIR/policy.json"
-chmod 0644 "$POLICY_DIR/policy.json"
+chown root:root "$POLICY_DIR"/*
+chmod 0644 "$POLICY_DIR"/*
 
 cat >/etc/llm-tz/runner.conf <<EOF
 LLAMA_CLI=$BIN_DIR/llama-cli
 TEEC_LIBRARY_PATH=$LIB_DIR
 POLICY_DIR=$PREFIX/policies
-DEFAULT_POLICY_ID=$POLICY_ID
 EOF
 chown root:root /etc/llm-tz/runner.conf
 chmod 0644 /etc/llm-tz/runner.conf
 
-python3 - "$POLICY_DIR/policy.json" <<'PY'
-import hashlib
-import json
-import os
-import sys
-
-policy = os.path.abspath(sys.argv[1])
-base = os.path.dirname(policy)
-with open(policy, "r", encoding="utf-8") as f:
-    obj = json.load(f)
-
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-for path_key, hash_key in (
-    ("model", "public_model_sha256"),
-    ("runtime_meta", "runtime_meta_sha256"),
-):
-    path = os.path.join(base, obj[path_key])
-    actual = sha256_file(path)
-    expected = obj[hash_key]
-    if actual != expected:
-        raise SystemExit(f"hash mismatch for {path_key}")
-PY
-
-env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" provision-policy "$PROVISION_POLICY"
-
-runuser -u llmtz-runner -- env -i \
-  HOME=/nonexistent \
-  PATH=/usr/bin:/bin \
-  LD_LIBRARY_PATH="$LIB_DIR" \
-  "$BIN_DIR/llm_tz_host" policy-session-selftest "$POLICY_DIR/policy.json"
-
-if [[ "$SEAL_PROVISIONING" == "1" ]]; then
-  env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" seal-provisioning
-fi
-
-echo "deployed LLM-TZ policy '$POLICY_ID'"
-echo "run: /usr/local/bin/llm-tz-run --mode protected --policy-id $POLICY_ID --prompt 'Hello' -n 64"
+env LD_LIBRARY_PATH="$LIB_DIR" "$BIN_DIR/llm_tz_host" provision-policy "$POLICY_SRC"
+echo "deployed policy $POLICY_ID"
+echo "run: sudo llm-tz-run --policy-id $POLICY_ID --mode protected -p Hello -n 16"

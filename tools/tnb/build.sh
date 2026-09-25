@@ -2,8 +2,8 @@
 set -euo pipefail
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-optee=${OPTEE_ROOT:-/home/radxa/file/tnb-host-optee}
-out=${OPTEE_OUT:-$optee/out/arm-plat-rockchip-v22-pgt40-dynshm}
+optee=$repo/../optee_os
+out=$optee/out/arm-plat-rockchip-v22-pgt40-dynshm
 
 make -C "$optee" \
     O="$out" \

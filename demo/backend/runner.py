@@ -65,29 +65,26 @@ class CommandRunner:
         if mode == "public-only":
             return [
                 *self.config.llm_tz_run,
-                "--mode", "public-only",
                 "--policy-id", self.config.model.policy_id,
+                "--mode", "public-only",
                 "--prompt", prompt,
                 "-n", str(n_predict),
-                "--",
                 *continuous,
             ]
         if mode == "tee":
             return [
                 *self.config.llm_tz_run,
-                "--mode", "protected",
                 "--policy-id", self.config.model.policy_id,
+                "--mode", "protected",
                 "--prompt", prompt,
-                "--",
                 *continuous,
             ]
         if mode == "tnb":
             return [
                 *self.config.llm_tz_run,
-                "--mode", "tee-tnb",
                 "--policy-id", self.config.model.policy_id,
+                "--mode", "tee-tnb",
                 "--prompt", prompt,
-                "--",
                 *continuous,
             ]
         raise ValueError(f"unsupported mode: {mode}")

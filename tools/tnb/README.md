@@ -154,7 +154,5 @@ tools/llm_tz_run.sh \
   --policy-id "<policy-id>" \
   --mode tee-tnb \
   --prompt hello \
-  --fit off \
-  --no-kv-offload \
   -n 16
 ```

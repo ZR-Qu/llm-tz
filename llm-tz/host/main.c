@@ -1255,29 +1255,6 @@ static int provision_runner_auth_key(const struct llm_tz_runner_auth_key *auth_k
     return rc;
 }
 
-static int command_seal_provisioning(void)
-{
-    TEEC_Context ctx;
-    TEEC_Session sess;
-    TEEC_Operation op;
-    int rc = -1;
-
-    if (open_session(&ctx, &sess) != 0) {
-        return -1;
-    }
-    memset(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE);
-    if (invoke_simple(&sess, LLM_TZ_CMD_SEAL_PROVISIONING, &op) == 0) {
-        rc = 0;
-    }
-    TEEC_CloseSession(&sess);
-    TEEC_FinalizeContext(&ctx);
-    if (rc == 0) {
-        printf("sealed LLM-TZ provisioning state\n");
-    }
-    return rc;
-}
-
 static int command_provision_act_group_perm_bundle(const char *bundle_dir, size_t chunk_size,
                                                    int allow_empty);
 static int command_provision_act_orthmix_bundle(const char *manifest_path, size_t chunk_size);
@@ -3648,7 +3625,6 @@ static void usage(const char *argv0)
     fprintf(stderr, "  %s act-perm-selftest block_index n_tokens [channels]\n", argv0);
     fprintf(stderr, "  %s provision-act-group-perm-bundle secrets_dir [chunk_size]\n", argv0);
     fprintf(stderr, "  %s provision-policy policy.json [chunk_size]\n", argv0);
-    fprintf(stderr, "  %s seal-provisioning\n", argv0);
     fprintf(stderr, "  %s policy-session-selftest policy.json\n", argv0);
     fprintf(stderr, "  %s act-group-perm-selftest block_index n_tokens [channels]\n", argv0);
     fprintf(stderr, "  %s info\n", argv0);
@@ -3775,13 +3751,6 @@ int main(int argc, char **argv)
             chunk_size = (size_t)strtoul(argv[3], NULL, 10);
         }
         return command_provision_policy(argv[2], chunk_size) == 0 ? 0 : 1;
-    }
-    if (strcmp(argv[1], "seal-provisioning") == 0) {
-        if (argc != 2) {
-            usage(argv[0]);
-            return 1;
-        }
-        return command_seal_provisioning() == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "policy-session-selftest") == 0) {
         if (argc != 3) {

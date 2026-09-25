@@ -39,7 +39,7 @@
 #define LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY        30
 /* Command IDs 31 and 32 are reserved. */
 #define LLM_TZ_CMD_GET_FFN_PROFILE                  33
-#define LLM_TZ_CMD_SEAL_PROVISIONING                34
+/* Command ID 34 is reserved. */
 #define LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES            35
 #define LLM_TZ_CMD_TNB_GET_CAPS                      36
 #define LLM_TZ_CMD_TNB_SELFTEST                      37

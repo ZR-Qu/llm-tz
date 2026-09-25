@@ -195,7 +195,7 @@ Run public-only degradation:
 
 ```sh
 tools/llm_tz_run.sh \
-  --policy "$LLM_TZ_WORK/policy.json" \
+  --policy-id "<policy-id>" \
   --mode public-only \
   --prompt "Hello" \
   -n 64
