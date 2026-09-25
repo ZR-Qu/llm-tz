@@ -326,6 +326,7 @@ if [[ "$MODE" == "protected" || "$MODE" == "tee-tnb" ]]; then
   tee_env=(
     env -i
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    LC_ALL=C.UTF-8
     LD_LIBRARY_PATH="$TEEC_LIB_DIR"
     LLM_TZ_POLICY="$POLICY"
     LLM_TZ_META="$RUNTIME_META"
