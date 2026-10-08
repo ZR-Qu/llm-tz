@@ -38,6 +38,26 @@
 #ifdef GGML_RKNPU2_LLM_TZ
 static constexpr uint32_t LLM_TZ_TNB_MAX_FULL_MODEL_ROWS = 64;
 
+// SDK-reported buffer addresses; correlation metadata, not MMIO observations.
+struct tnb_ree_sample {
+    uint64_t sequence = 0, a = 0, b = 0, c = 0;
+    uint32_t a_size = 0, b_size = 0, c_size = 0;
+    int m = 0, k = 0, n = 0;
+    char node[96] = {};
+};
+static std::mutex tnb_ree_mutex;
+static tnb_ree_sample tnb_ree_last;
+
+static void tnb_ree_dump() {
+    std::lock_guard<std::mutex> lock(tnb_ree_mutex);
+    const auto &s = tnb_ree_last;
+    fprintf(stderr, "LLM-TZ: last successful REE core0: sequence=%llu node=%s M=%d K=%d N=%d SDK_A/B/C=0x%llx/0x%llx/0x%llx sizes=%u/%u/%u (SDK metadata, not execution proof)\n",
+            (unsigned long long)s.sequence, s.node, s.m, s.k, s.n,
+            (unsigned long long)s.a, (unsigned long long)s.b,
+            (unsigned long long)s.c, s.a_size, s.b_size, s.c_size);
+}
+
+
 static uint64_t llm_tz_backend_profile_get_x_ns;
 static uint64_t llm_tz_backend_profile_get_gate_ns;
 static uint64_t llm_tz_backend_profile_get_up_ns;
@@ -668,8 +688,8 @@ static int llm_tz_tnb_run_chunk(
         const void * down_weight, size_t down_weight_size,
         const std::vector<llm_tz_tnb_scale_segment> & down_scales,
         float * output) {
-    return llm_tz_client_tnb_ffn(
-        block_index, rows, input,
+    return llm_tz_client_tnb_ffn_io(
+        1, block_index, rows, input,
         gate_weight, gate_weight_size,
         gate_scales.data(), (uint32_t) gate_scales.size(),
         up_weight, up_weight_size,
@@ -1055,6 +1075,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                         llm_tz_ffn.up_scales,
                         weight, weight_size, scales,
                         output + (size_t) row * 2048) != 0) {
+                    tnb_ree_dump();
                     llm_tz_tnb_reset(backend_ctx);
                     return GGML_STATUS_FAILED;
                 }
@@ -1333,13 +1354,36 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             // ========== 4. Running operation ==========
             // ==========================================
             {
+                std::vector<int> results(num_active_segments, RKNN_SUCC);
                 #pragma omp parallel for num_threads(num_active_segments)
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    int ret = rknn_matmul_run(matmul_ctxs[idx]->ctx);
-                    if (ret != RKNN_SUCC) {
-                        // Handle error
+                    results[idx] = rknn_matmul_run(matmul_ctxs[idx]->ctx);
+                }
+                // The implicit barrier joins every call before checking errors.
+                for (size_t idx = 0; idx < num_active_segments; idx++) {
+                    if (results[idx] != RKNN_SUCC) {
+                        fprintf(stderr, "RKNPU: matmul failed: node=%s core=%d M=%d K=%d N=%d ret=%d\n",
+                                node->name, active_n_segments[idx].core_id,
+                                M_op, K_seg_op, active_n_segments[idx].size_n, results[idx]);
+                        return GGML_STATUS_FAILED;
                     }
                 }
+#ifdef GGML_RKNPU2_LLM_TZ
+                // All rknn_matmul_run calls have joined and succeeded.
+                for (size_t idx = 0; idx < num_active_segments; idx++) {
+                    if (active_n_segments[idx].core_id != 0) continue;
+                    std::lock_guard<std::mutex> lock(tnb_ree_mutex);
+                    auto &s = tnb_ree_last;
+                    ++s.sequence;
+                    snprintf(s.node, sizeof(s.node), "%s", node->name);
+                    s.m = M_op; s.k = K_seg_op; s.n = active_n_segments[idx].size_n;
+                    s.a = mem_A_shared->phys_addr; s.a_size = mem_A_shared->size;
+                    s.b = matmul_ctxs[idx]->mem_B->phys_addr;
+                    s.b_size = matmul_ctxs[idx]->mem_B->size;
+                    s.c = mem_C_segments[idx]->phys_addr;
+                    s.c_size = mem_C_segments[idx]->size;
+                }
+#endif
             }
 
             // ===========================================

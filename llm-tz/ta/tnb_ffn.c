@@ -1,507 +1,431 @@
-#include <stdint.h>
+#include <float.h>
 #include <string.h>
-
 #include <tee_internal_api.h>
-#include <trace.h>
-#include <pta_tnb.h>
-
+#include <tee_internal_api_extensions.h>
 #include "ffn_store.h"
 #include "include/layer_common.h"
-#include "tnb_client.h"
 #include "tnb_ffn.h"
-#include "tnb_ta.h"
+#include <pta_tnb.h>
 
-#define FFN_K 2048
-#define FFN_N 6144
-#define FFN_DOWN_K 6144
-#define FFN_DOWN_N FFN_K
+static struct llm_tz_ffn_profile generic_profile;
+static uint64_t now_us(void)
+{
+    TEE_Time t;
+    TEE_GetSystemTime(&t);
+    return (uint64_t)t.seconds * 1000000 + (uint64_t)t.millis * 1000;
+}
+void llm_tz_generic_profile(struct llm_tz_ffn_profile *out)
+{
+    out->generic_calls = generic_profile.generic_calls;
+    out->generic_total_us = generic_profile.generic_total_us;
+    out->generic_meta_us = generic_profile.generic_meta_us;
+    out->generic_begin_us = generic_profile.generic_begin_us;
+    out->generic_step_us = generic_profile.generic_step_us;
+    out->generic_quant_us = generic_profile.generic_quant_us;
+    out->generic_swiglu_us = generic_profile.generic_swiglu_us;
+    out->generic_down_us = generic_profile.generic_down_us;
+    out->generic_end_us = generic_profile.generic_end_us;
+    out->generic_xy_alloc_us = generic_profile.generic_xy_alloc_us;
+    out->generic_chunk_alloc_us = generic_profile.generic_chunk_alloc_us;
+    out->generic_xy_wipe_us = generic_profile.generic_xy_wipe_us;
+    out->generic_chunk_wipe_us = generic_profile.generic_chunk_wipe_us;
+    out->generic_dequant_us = generic_profile.generic_dequant_us;
+    out->generic_chunk_calls = generic_profile.generic_chunk_calls;
+    out->generic_xy_bytes = generic_profile.generic_xy_bytes;
+    out->generic_chunk_bytes = generic_profile.generic_chunk_bytes;
+}
+
+/* Model dimensions belong to Layer TA, not to the generic backend. */
+#define FFN_K 2048u
+#define FFN_N 6144u
+
+static bool finite_float(float x)
+{
+    return x >= -FLT_MAX && x <= FLT_MAX;
+}
 
 static TEE_Result plan(uint32_t n, uint32_t k,
-		       const struct tnb_ta_caps *caps,
-		       uint32_t *count, uint32_t *base, uint32_t *extra)
+                       uint32_t *count, uint32_t *base, uint32_t *extra)
 {
-	uint32_t limit = caps->b_max / k;
-
-	if (limit > caps->n_max)
-		limit = caps->n_max;
-	limit -= limit % caps->n_align;
-	if (limit < caps->n_min || n % caps->n_align)
-		return LLM_TZ_ERR_BAD_SHAPE;
-	*count = (n + limit - 1) / limit;
-	*base = n / *count / caps->n_align * caps->n_align;
-	*extra = (n - *base * *count) / caps->n_align;
-	return *base >= caps->n_min ? TEE_SUCCESS : LLM_TZ_ERR_BAD_SHAPE;
+    uint32_t limit = PTA_TNB_GEMM_B_MAX / k;
+    if (limit > PTA_TNB_GEMM_N_MAX)
+        limit = PTA_TNB_GEMM_N_MAX;
+    limit -= limit % PTA_TNB_GEMM_N_ALIGN;
+    if (limit < PTA_TNB_GEMM_N_MIN || n % PTA_TNB_GEMM_N_ALIGN)
+        return LLM_TZ_ERR_BAD_SHAPE;
+    *count = (n + limit - 1) / limit;
+    *base = n / *count / PTA_TNB_GEMM_N_ALIGN * PTA_TNB_GEMM_N_ALIGN;
+    *extra = (n - *base * *count) / PTA_TNB_GEMM_N_ALIGN;
+    return *base >= PTA_TNB_GEMM_N_MIN ? TEE_SUCCESS : LLM_TZ_ERR_BAD_SHAPE;
 }
 
-static TEE_Result prepare_batch(const struct tnb_ta_caps *caps, uint32_t m,
-				struct tnb_ta_batch *batch)
+static TEE_Result prepare_batch(uint32_t m, struct pta_tnb_gemm_batch *batch)
 {
-	uint32_t count, base, extra, offset, i, input;
-	TEE_Result res;
-
-	batch->b_count = 3;
-	for (input = 0; input < 3; input += 2) {
-		uint32_t k = input == 2 ? FFN_DOWN_K : FFN_K;
-		uint32_t total = input == 2 ? FFN_DOWN_N : FFN_N;
-		uint32_t copies = input == 2 ? 1 : 2;
-
-		res = plan(total, k, caps, &count, &base, &extra);
-		if (res)
-			return res;
-		if (batch->job_count + count * copies > TNB_TA_MAX_JOBS)
-			return LLM_TZ_ERR_BAD_SHAPE;
-		for (i = 0, offset = 0; i < count; i++) {
-			uint32_t n = base + (i < extra ? caps->n_align : 0);
-
-			for (uint32_t b = input; b < input + copies; b++) {
-				struct tnb_ta_job *job = &batch->job[batch->job_count++];
-
-				job->gemm = (struct tnb_ta_gemm) {
-					.abi_version = TNB_TA_ABI_VERSION,
-					.mode = TNB_TA_GEMM_W8A8_SINGLE,
-					.m = m, .k = k, .n = n,
-				};
-				job->b_index = b;
-				job->b_offset = offset * k;
-			}
-			offset += n;
-		}
-	}
-	return TEE_SUCCESS;
+    uint32_t count, base, extra, offset, i, input;
+    TEE_Result res;
+    for (input = 0; input < 3; input += 2) {
+        uint32_t k = input == 2 ? FFN_N : FFN_K;
+        uint32_t total = input == 2 ? FFN_K : FFN_N;
+        uint32_t copies = input == 2 ? 1 : 2;
+        res = plan(total, k, &count, &base, &extra);
+        if (res)
+            return res;
+        if (batch->count + count * copies > PTA_TNB_GEMM_MAX_JOBS)
+            return LLM_TZ_ERR_BAD_SHAPE;
+        for (i = 0, offset = 0; i < count; i++) {
+            uint32_t n = base + (i < extra ? PTA_TNB_GEMM_N_ALIGN : 0);
+            for (uint32_t b = input; b < input + copies; b++) {
+                struct pta_tnb_gemm_job *job = &batch->job[batch->count++];
+                job->gemm = (struct pta_tnb_gemm) {
+                    .abi_version = PTA_TNB_ABI_VERSION, .mode = PTA_TNB_GEMM_MODE_W8A8,
+                    .m = m, .k = k, .n = n,
+                };
+                job->b_index = b;
+                job->b_offset = offset * k;
+            }
+            offset += n;
+        }
+    }
+    return TEE_SUCCESS;
 }
 
-static bool scales_ok(const struct llm_tz_tnb_scale_segment *scales,
-		      uint32_t count, uint32_t n)
+static bool scales_ok(const struct llm_tz_tnb_scale_segment *s,
+                      uint32_t count, uint32_t n)
 {
-	uint64_t total = 0;
-	uint32_t i;
-
-	if (!count || count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS)
-		return false;
-	for (i = 0; i < count; ++i) {
-		if (!scales[i].n || !(scales[i].scale > 0.0f))
-			return false;
-		total += scales[i].n;
-	}
-	return total == n;
+    uint64_t total = 0;
+    if (!count || count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS)
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!s[i].n || !(s[i].scale > 0) || !finite_float(s[i].scale))
+            return false;
+        total += s[i].n;
+    }
+    return total == n;
 }
 
-static float scale_at(const struct llm_tz_tnb_scale_segment *scales,
-		      uint32_t count, uint32_t column)
+/* Scales were validated for the full projection before BEGIN. */
+static void dequantize(const int32_t *c, uint32_t rows, uint32_t n,
+                       uint32_t total, uint32_t offset, const float scales[4],
+                       const struct llm_tz_tnb_scale_segment *s,
+                       uint32_t count, float *output)
 {
-	uint32_t i;
-
-	for (i = 0; i < count; ++i) {
-		if (column < scales[i].n)
-			return scales[i].scale;
-		column -= scales[i].n;
-	}
-	return 0.0f;
+    uint32_t begin = 0;
+    for (uint32_t i = 0; i < count && begin < offset + n; i++) {
+        uint32_t end = begin + s[i].n;
+        uint32_t first = begin > offset ? begin : offset;
+        uint32_t last = end < offset + n ? end : offset + n;
+        for (uint32_t row = 0; first < last && row < rows; row++)
+            for (uint32_t col = first; col < last; col++)
+                output[(size_t)row * total + col] =
+                    (float)c[(size_t)row * n + col - offset] * scales[row] *
+                    s[i].scale;
+        begin = end;
+    }
 }
 
-static TEE_Result make_a(struct llm_tz_secure_tensor_pool *pool,
-			 const float *src, uint32_t rows, uint32_t k,
-			 struct llm_tz_secure_tensor **out)
+static TEE_Result quantize(const float *src, uint32_t rows, uint32_t k,
+                           int8_t *dst, float scales[4])
 {
-	struct llm_tz_tensor_desc desc = {
-		.version = LLM_TZ_TENSOR_DESC_VERSION,
-		.flags = LLM_TZ_TENSOR_FLAG_READ,
-		.type = LLM_TZ_TENSOR_TYPE_I8,
-		.dims = 2,
-		.shape = { rows, k },
-		.size_bytes = (uint64_t)rows * k,
-	};
-	struct llm_tz_secure_tensor *a = NULL;
-	int8_t *dst;
-	uint32_t row;
-	TEE_Result res;
-
-	res = llm_tz_secure_tensor_create_internal(pool, &desc, &a);
-	if (res)
-		return res;
-	a->use = LLM_TZ_TENSOR_USE_GEMM_A;
-	a->row_scale_count = rows;
-	dst = a->data;
-	for (row = 0; row < rows; ++row) {
-		const float *x = src + (size_t)row * k;
-		float amax = 0.0f;
-		float scale;
-		uint32_t i;
-
-		for (i = 0; i < k; ++i) {
-			float value = x[i] < 0.0f ? -x[i] : x[i];
-			if (value > amax)
-				amax = value;
-		}
-		scale = amax / 127.0f;
-		a->row_scales[row] = scale;
-		for (i = 0; i < k; ++i) {
-			float value = scale > 0.0f ? x[i] / scale : 0.0f;
-			int32_t q = (int32_t)(value >= 0.0f ? value + 0.5f : value - 0.5f);
-			dst[(size_t)row * k + i] = (int8_t)q;
-		}
-	}
-	*out = a;
-	return TEE_SUCCESS;
+    for (uint32_t row = 0; row < rows; row++) {
+        const float *x = src + (size_t)row * k;
+        float amax = 0;
+        for (uint32_t i = 0; i < k; i++) {
+            float v;
+            if (!finite_float(x[i]))
+                return TEE_ERROR_BAD_PARAMETERS;
+            v = x[i] < 0 ? -x[i] : x[i];
+            if (v > amax)
+                amax = v;
+        }
+        scales[row] = amax / 127.0f;
+        if (amax > 0 && !(scales[row] > 0))
+            return TEE_ERROR_BAD_PARAMETERS;
+        for (uint32_t i = 0; i < k; i++) {
+            float v = scales[row] > 0 ? x[i] / scales[row] : 0;
+            int32_t q = (int32_t)(v >= 0 ? v + 0.5f : v - 0.5f);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            dst[(size_t)row * k + i] = q;
+        }
+    }
+    return TEE_SUCCESS;
 }
 
-static TEE_Result run_tile(struct llm_tz_secure_tensor_pool *pool,
-			   struct llm_tz_tnb_client *tnb,
-			   struct llm_tz_secure_tensor *a,
-			   uint32_t exec_m, const int8_t *exec_a,
-			   uint32_t k, uint32_t n, uint32_t n_total,
-			   uint32_t n_offset, uint32_t job,
-			   const struct llm_tz_tnb_scale_segment *scales,
-			   uint32_t scale_count, float *out,
-			   bool split_rows, uint32_t chunk, uint32_t *step)
+static void wipe_free(void *p, size_t size)
 {
-	struct llm_tz_tensor_desc c_desc = {
-		.version = LLM_TZ_TENSOR_DESC_VERSION,
-		.flags = LLM_TZ_TENSOR_FLAG_WRITE,
-		.type = LLM_TZ_TENSOR_TYPE_I32,
-		.dims = 2,
-		.shape = { a->desc.shape[0], n },
-		.size_bytes = (uint64_t)a->desc.shape[0] * n * sizeof(int32_t),
-	};
-	struct llm_tz_secure_tensor *c = NULL;
-	int32_t *exec_c = NULL;
-	int32_t *ci;
-	size_t exec_c_size = (size_t)exec_m * n * sizeof(int32_t);
-	uint32_t rows = a->desc.shape[0];
-	uint32_t row;
-	uint32_t col;
-	TEE_Result res;
-	uint32_t phase = *step;
+    if (p) {
+        TEE_MemFill(p, 0, size);
+        TEE_Free(p);
+    }
+}
 
-	if (a->use != LLM_TZ_TENSOR_USE_GEMM_A ||
-	    a->desc.type != LLM_TZ_TENSOR_TYPE_I8 || a->desc.dims != 2 ||
-	    a->desc.shape[1] != k || exec_m != (rows == 1 ? 2 : rows))
-		return LLM_TZ_ERR_BAD_SHAPE;
+static TEE_Result run_rows(struct llm_tz_tnb_client *client,
+                          const struct pta_tnb_gemm_batch *batch,
+                          const struct llm_tz_ffn_meta *meta,
+                          const struct llm_tz_tnb_ffn_call *call,
+                          const float *x, uint32_t rows, float *y, uint32_t *step,
+                          struct llm_tz_tnb_ffn_call *result)
+{
+    size_t hidden_size = (size_t)rows * FFN_N * sizeof(float);
+    size_t a_size = (size_t)rows * FFN_N;
+    size_t c_size = 2 * hidden_size;
+    float *gate = NULL, *up = NULL, *hidden = NULL;
+    int8_t *a = NULL;
+    int32_t *c = NULL;
+    float scales[4] = { 0 };
+    uint32_t group_end = 0;
+    size_t c_offset = 0;
+    TEE_Result res;
+    uint64_t tick;
 
-	*step = phase * 10 + 1;
-	res = llm_tz_secure_tensor_create_internal(pool, &c_desc, &c);
-	if (res)
-		return res;
-	c->use = LLM_TZ_TENSOR_USE_GEMM_C;
-	*step = phase * 10 + 2;
-	exec_c = TEE_Malloc(exec_c_size, TEE_MALLOC_FILL_ZERO);
-	if (!exec_c) {
-		res = TEE_ERROR_OUT_OF_MEMORY;
-		goto out;
-	}
-	*step = phase * 10 + 3;
-	/* Experimental rows=2 path: reuse this job and its mappings for both rows. */
-	if (split_rows) {
-		if (rows != 2 || exec_m != 2) {
-			res = LLM_TZ_ERR_BAD_SHAPE;
-			goto out;
-		}
-		for (row = 0; row < rows; row++) {
-			res = llm_tz_tnb_step(tnb, job, 1,
-				(void *)(exec_a + (size_t)row * k), k,
-				exec_c + (size_t)row * n, (size_t)n * sizeof(int32_t));
-			if (res)
-				break;
-		}
-	} else {
-		res = llm_tz_tnb_step(tnb, job, exec_m, (void *)exec_a,
-				      (size_t)exec_m * k, exec_c, exec_c_size);
-	}
-	if (res && tnb->diag.valid)
-		tnb->diag.offset = n_offset;
-	if (res == TEE_ERROR_OUT_OF_MEMORY)
-		EMSG("OOM_CTX chunk=%u logical_m=%u exec_m=%u K=%u N=%u A=%zu B=%zu C=%zu",
-		     chunk, rows, exec_m, k, n, (size_t)exec_m * k,
-		     (size_t)k * n, exec_c_size);
-	if (res)
-		goto out;
-	memcpy(c->data, exec_c, (size_t)rows * n * sizeof(int32_t));
-	ci = c->data;
-	for (row = 0; row < rows; ++row) {
-		for (col = 0; col < n; ++col) {
-			uint32_t column = n_offset + col;
-			out[(size_t)row * n_total + column] =
-				(float)ci[(size_t)row * n + col] *
-				a->row_scales[row] *
-				scale_at(scales, scale_count, column);
-		}
-	}
-	res = TEE_SUCCESS;
+    *step = 1;
+    tick = now_us();
+    generic_profile.generic_chunk_calls++;
+    generic_profile.generic_chunk_bytes += 3 * hidden_size + a_size + c_size;
+    gate = TEE_Malloc(hidden_size, TEE_USER_MEM_HINT_NO_FILL_ZERO);
+    up = TEE_Malloc(hidden_size, TEE_USER_MEM_HINT_NO_FILL_ZERO);
+    hidden = TEE_Malloc(hidden_size, TEE_USER_MEM_HINT_NO_FILL_ZERO);
+    a = TEE_Malloc(a_size, TEE_USER_MEM_HINT_NO_FILL_ZERO);
+    c = TEE_Malloc(c_size, TEE_USER_MEM_HINT_NO_FILL_ZERO);
+    generic_profile.generic_chunk_alloc_us += now_us() - tick;
+    if (!gate || !up || !hidden || !a || !c) {
+        res = TEE_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
+    *step = 2;
+    tick = now_us();
+    res = quantize(x, rows, FFN_K, a, scales);
+    generic_profile.generic_quant_us += now_us() - tick;
+    if (res)
+        goto out;
+    for (uint32_t i = 0; i < batch->count; i++) {
+        const struct pta_tnb_gemm_job *job = &batch->job[i];
+        uint32_t k = job->gemm.k, n = job->gemm.n;
+        uint32_t total = job->b_index == 2 ? FFN_K : FFN_N;
+        uint32_t offset = job->b_offset / k;
+        const struct llm_tz_tnb_scale_segment *s = job->b_index == 0 ?
+            call->gate : job->b_index == 1 ? call->up : call->down;
+        uint32_t count = job->b_index == 0 ? call->gate_count :
+            job->b_index == 1 ? call->up_count : call->down_count;
+        float *output = job->b_index == 1 ? up : gate;
+        if (job->b_index == 2 && (!i || batch->job[i-1].b_index != 2)) {
+            *step = 6;
+            tick = now_us();
+            res = llm_tz_ffn_restore_swiglu(meta, x,
+                (size_t)rows * FFN_K * sizeof(float),
+                gate, hidden_size, up, hidden_size, hidden, hidden_size, 1);
+            generic_profile.generic_swiglu_us += now_us() - tick;
+            if (res)
+                goto out;
+            *step = 7;
+            tick = now_us();
+            res = quantize(hidden, rows, FFN_N, a, scales);
+            generic_profile.generic_quant_us += now_us() - tick;
+            if (res)
+                goto out;
+        }
+        *step = job->b_index == 0 ? 43 : job->b_index == 1 ? 53 : 93;
+        result->fail_job = i;
+        result->fail_m = rows; result->fail_k = k; result->fail_n = n;
+        result->fail_b = job->b_index; result->fail_offset = job->b_offset;
+        if (i == group_end) {
+            size_t group_size = 0;
+            uint32_t failed_job = i;
+            group_end = i;
+            while (group_end < batch->count && batch->job[group_end].gemm.k == k) {
+                size_t bytes = (size_t)rows * batch->job[group_end].gemm.n * sizeof(int32_t);
+                if (bytes > c_size - group_size) {
+                    res = TEE_ERROR_BAD_PARAMETERS;
+                    goto out;
+                }
+                group_size += bytes;
+                group_end++;
+            }
+            c_offset = 0;
+            tick = now_us();
+            res = llm_tz_tnb_group(client, i, group_end - i, rows, a, (size_t)rows * k,
+                                  c, group_size, &result->fault, &failed_job);
+            generic_profile.generic_step_us += now_us() - tick;
+            if (res) {
+                if (failed_job >= i && failed_job < group_end) {
+                    const struct pta_tnb_gemm_job *failed = &batch->job[failed_job];
+                    result->fail_job = failed_job;
+                    result->fail_k = failed->gemm.k; result->fail_n = failed->gemm.n;
+                    result->fail_b = failed->b_index; result->fail_offset = failed->b_offset;
+                    *step = failed->b_index == 0 ? 43 : failed->b_index == 1 ? 53 : 93;
+                }
+                goto out;
+            }
+        }
+        tick = now_us();
+        dequantize(c + c_offset, rows, n, total, offset, scales,
+                   s, count, output);
+        generic_profile.generic_dequant_us += now_us() - tick;
+        c_offset += (size_t)rows * n;
+    }
+    *step = 10;
+    tick = now_us();
+    res = llm_tz_ffn_restore_down(meta, hidden, hidden_size,
+        gate, (size_t)rows * FFN_K * sizeof(float),
+        y, (size_t)rows * FFN_K * sizeof(float), 1);
+    generic_profile.generic_down_us += now_us() - tick;
 out:
-	if (exec_c) {
-		TEE_MemFill(exec_c, 0, exec_c_size);
-		TEE_Free(exec_c);
-	}
-	llm_tz_secure_tensor_destroy_internal(pool, c);
-	return res;
+    tick = now_us();
+    wipe_free(gate, hidden_size); wipe_free(up, hidden_size);
+    wipe_free(hidden, hidden_size); wipe_free(a, a_size); wipe_free(c, c_size);
+    generic_profile.generic_chunk_wipe_us += now_us() - tick;
+    return res;
 }
 
-static TEE_Result run_rows(struct llm_tz_secure_tensor_pool *pool,
-			   struct llm_tz_tnb_client *tnb,
-			   const struct tnb_ta_caps *caps,
-			   const struct llm_tz_ffn_meta *meta,
-			   const struct llm_tz_tnb_ffn_call *call,
-			   const float *x, uint32_t rows,
-			   float *y,
-			   uint32_t chunk, uint32_t *step)
+TEE_Result llm_tz_generic_register(struct llm_tz_tnb_client *client,
+                                 struct llm_tz_generic_weights *weights,
+                                 uint32_t types, TEE_Param params[4])
 {
-	struct llm_tz_secure_tensor *a = NULL;
-	int8_t *exec_a = NULL;
-	float *gate = NULL;
-	float *up = NULL;
-	float *hidden = NULL;
-	uint32_t exec_m = rows == 1 ? 2 : rows;
-	uint32_t job = 0;
-	uint32_t n0;
-	uint32_t count;
-	uint32_t base;
-	uint32_t extra;
-	uint32_t i;
-	size_t exec_a_size;
-	TEE_Result res;
-
-	*step = 1;
-	gate = TEE_Malloc((size_t)rows * FFN_N * sizeof(float), 0);
-	up = TEE_Malloc((size_t)rows * FFN_N * sizeof(float), 0);
-	hidden = TEE_Malloc((size_t)rows * FFN_N * sizeof(float), 0);
-	if (!gate || !up || !hidden) {
-		res = TEE_ERROR_OUT_OF_MEMORY;
-		goto out;
-	}
-	*step = 2;
-	res = make_a(pool, x, rows, FFN_K, &a);
-	if (res)
-		goto out;
-	exec_a_size = (size_t)exec_m * FFN_K;
-	*step = 3;
-	exec_a = TEE_Malloc(exec_a_size, TEE_MALLOC_FILL_ZERO);
-	if (!exec_a) {
-		res = TEE_ERROR_OUT_OF_MEMORY;
-		goto out;
-	}
-	memcpy(exec_a, a->data, (size_t)rows * FFN_K);
-	res = plan(FFN_N, FFN_K, caps, &count, &base, &extra);
-	if (res)
-		goto out;
-	for (i = 0, n0 = 0; i < count; ++i) {
-		uint32_t n = base + (i < extra ? caps->n_align : 0);
-		*step = 4;
-		res = run_tile(pool, tnb, a, exec_m, exec_a, FFN_K, n,
-			       FFN_N, n0, job++,
-			       call->gate, call->gate_count, gate,
-			       call->rows == 2, chunk, step);
-		if (res)
-			goto out;
-		*step = 5;
-		res = run_tile(pool, tnb, a, exec_m, exec_a, FFN_K, n,
-			       FFN_N, n0, job++,
-			       call->up, call->up_count, up,
-			       call->rows == 2, chunk, step);
-		if (res)
-			goto out;
-		n0 += n;
-	}
-	*step = 6;
-	res = llm_tz_ffn_restore_swiglu(meta, x,
-			(size_t)rows * FFN_K * sizeof(float),
-			gate, (size_t)rows * FFN_N * sizeof(float),
-			up, (size_t)rows * FFN_N * sizeof(float),
-			hidden, (size_t)rows * FFN_N * sizeof(float), 0);
-	if (res)
-		goto out;
-	llm_tz_secure_tensor_destroy_internal(pool, a);
-	a = NULL;
-	TEE_MemFill(exec_a, 0, exec_a_size);
-	TEE_Free(exec_a);
-	exec_a = NULL;
-	*step = 7;
-	res = make_a(pool, hidden, rows, FFN_DOWN_K, &a);
-	if (res)
-		goto out;
-	exec_m = rows == 1 ? 2 : rows;
-	exec_a_size = (size_t)exec_m * FFN_DOWN_K;
-	*step = 8;
-	exec_a = TEE_Malloc(exec_a_size, TEE_MALLOC_FILL_ZERO);
-	if (!exec_a) {
-		res = TEE_ERROR_OUT_OF_MEMORY;
-		goto out;
-	}
-	memcpy(exec_a, a->data, (size_t)rows * FFN_DOWN_K);
-	res = plan(FFN_DOWN_N, FFN_DOWN_K, caps, &count, &base, &extra);
-	if (res)
-		goto out;
-	for (i = 0, n0 = 0; i < count; ++i) {
-		uint32_t n = base + (i < extra ? caps->n_align : 0);
-
-		*step = 9;
-		res = run_tile(pool, tnb, a, exec_m, exec_a, FFN_DOWN_K, n,
-			       FFN_DOWN_N, n0, job++,
-			       call->down, call->down_count, gate,
-			       call->rows == 2, chunk, step);
-		if (res)
-			goto out;
-		n0 += n;
-	}
-	*step = 10;
-	res = llm_tz_ffn_restore_down(meta, hidden,
-			(size_t)rows * FFN_N * sizeof(float),
-			gate, (size_t)rows * FFN_DOWN_N * sizeof(float),
-			y, (size_t)rows * FFN_DOWN_N * sizeof(float), 0);
-out:
-	llm_tz_secure_tensor_destroy_internal(pool, a);
-	if (exec_a) {
-		TEE_MemFill(exec_a, 0, exec_a_size);
-		TEE_Free(exec_a);
-	}
-	if (gate) {
-		TEE_MemFill(gate, 0, (size_t)rows * FFN_N * sizeof(float));
-		TEE_Free(gate);
-	}
-	if (up) {
-		TEE_MemFill(up, 0, (size_t)rows * FFN_N * sizeof(float));
-		TEE_Free(up);
-	}
-	if (hidden) {
-		TEE_MemFill(hidden, 0, (size_t)rows * FFN_N * sizeof(float));
-		TEE_Free(hidden);
-	}
-	return res;
+    uint32_t block = params[0].value.a;
+    struct llm_tz_ffn_meta meta;
+    TEE_Result res;
+    if (types != TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
+            TEE_PARAM_TYPE_MEMREF_INPUT,TEE_PARAM_TYPE_MEMREF_INPUT,
+            TEE_PARAM_TYPE_MEMREF_INPUT) || params[0].value.b ||
+        block >= LLM_TZ_MAX_FFN_BLOCKS)
+        return TEE_ERROR_BAD_PARAMETERS;
+    if (weights->ready[block])
+        return TEE_ERROR_BAD_STATE;
+    res = llm_tz_ffn_store_read_meta(block, &meta);
+    if (res)
+        return res;
+    for (uint32_t i = 0; i < 3; i++)
+        if (meta.block_index != block ||
+            meta.tensors[i].k != (i == 2 ? FFN_N : FFN_K) ||
+            meta.tensors[i].n != (i == 2 ? FFN_K : FFN_N) ||
+            !params[i + 1].memref.buffer ||
+            params[i + 1].memref.size != (size_t)FFN_K * FFN_N)
+            return LLM_TZ_ERR_BAD_SHAPE;
+    for (uint32_t i = 0; i < 3; i++) {
+        res = llm_tz_tnb_register_weight(client, params[i + 1], &weights->handles[block][i]);
+        if (res)
+            return res;
+    }
+    weights->ready[block] = true;
+    return TEE_SUCCESS;
 }
 
-TEE_Result llm_tz_tnb_ffn(struct llm_tz_secure_tensor_pool *pool,
-			  struct llm_tz_tnb_client *tnb,
-			  uint32_t param_types, TEE_Param params[4])
+TEE_Result llm_tz_generic_ffn(struct llm_tz_tnb_client *client,
+                            struct llm_tz_generic_weights *weights,
+                            uint32_t types, TEE_Param params[4])
 {
-	const uint32_t expected = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INOUT,
-						  TEE_PARAM_TYPE_MEMREF_INPUT,
-						  TEE_PARAM_TYPE_MEMREF_INPUT,
-						  TEE_PARAM_TYPE_MEMREF_INPUT);
-	struct llm_tz_tnb_ffn_call *call = params[0].memref.buffer;
-	struct llm_tz_tnb_ffn_call trusted_call;
-	struct llm_tz_ffn_meta meta;
-	struct tnb_ta_caps caps = { 0 };
-	struct tnb_ta_batch batch = { 0 };
-	TEE_Param b[3] = { params[1], params[2], params[3] };
-	bool active = false;
-	TEE_Param cap_param[4] = { 0 };
-	float *x = NULL;
-	uint8_t *payload;
-	uint64_t payload_bytes;
-	float *y = NULL;
-	uint32_t row;
-	uint32_t chunk = 0;
-	uint32_t step = 0;
-	TEE_Result res;
+    struct llm_tz_tnb_ffn_call trusted = { 0 };
+    struct llm_tz_tnb_ffn_call *result = params[0].memref.buffer;
+    struct llm_tz_ffn_meta meta;
+    struct pta_tnb_gemm_batch batch = { 0 };
+    const uint32_t b_type = TEE_PARAM_TYPE_NONE;
+    float *x = NULL, *y = NULL;
+    uint8_t *payload;
+    size_t size = 0;
+    uint32_t step = 0, chunk = 0;
+    bool active = false;
+    uint64_t tick, total_start = now_us();
+    TEE_Result res;
 
-	if (param_types != expected || !call ||
-	    params[0].memref.size < sizeof(trusted_call) ||
-	    !params[1].memref.buffer ||
-	    !params[2].memref.buffer || !params[3].memref.buffer)
-		return TEE_ERROR_BAD_PARAMETERS;
-	memcpy(&trusted_call, call, sizeof(trusted_call));
-	call->fail_step = 0;
-	call->fail_chunk = 0;
-	call->oom_stage = 0;
-	call->oom_size = 0;
-	call->tnb_state = 0;
-	call->tnb_stage = 0;
-	call->tnb_fault = 0;
-	TEE_MemFill(&call->diag, 0, sizeof(call->diag));
-	TEE_MemFill(&tnb->diag, 0, sizeof(tnb->diag));
-	call = &trusted_call;
-	if (!call->rows || call->rows > LLM_TZ_TNB_MAX_BATCH_ROWS ||
-	    call->block_index >= LLM_TZ_MAX_FFN_BLOCKS)
-		return TEE_ERROR_BAD_PARAMETERS;
-	payload_bytes = (uint64_t)call->rows * FFN_K * sizeof(float);
-	if (params[0].memref.size != sizeof(*call) + payload_bytes ||
-	    params[1].memref.size != (uint64_t)FFN_K * FFN_N ||
-	    params[2].memref.size != (uint64_t)FFN_K * FFN_N ||
-	    params[3].memref.size != (uint64_t)FFN_DOWN_K * FFN_DOWN_N)
-		return LLM_TZ_ERR_BAD_SHAPE;
-	if (!scales_ok(call->gate, call->gate_count, FFN_N) ||
-	    !scales_ok(call->up, call->up_count, FFN_N) ||
-	    !scales_ok(call->down, call->down_count, FFN_DOWN_N))
-		return LLM_TZ_ERR_BAD_SHAPE;
-	step = 11;
-	res = llm_tz_ffn_store_read_meta(call->block_index, &meta);
-	if (res)
-		goto out;
-	if (meta.block_index != call->block_index ||
-	    meta.tensors[0].k != FFN_K || meta.tensors[0].n != FFN_N ||
-	    meta.tensors[1].k != FFN_K || meta.tensors[1].n != FFN_N ||
-	    meta.tensors[2].k != FFN_DOWN_K || meta.tensors[2].n != FFN_DOWN_N)
-		return LLM_TZ_ERR_BAD_SHAPE;
-	cap_param[0].memref.buffer = &caps;
-	cap_param[0].memref.size = sizeof(caps);
-	res = llm_tz_tnb_get_caps(tnb,
-		TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
-				TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE,
-				TEE_PARAM_TYPE_NONE), cap_param);
-	if (res)
-		goto out;
-	if (caps.abi_version != TNB_TA_ABI_VERSION ||
-	    caps.mode != TNB_TA_GEMM_W8A8_SINGLE || !caps.n_align)
-		return TEE_ERROR_SECURITY;
-
-	payload = (uint8_t *)params[0].memref.buffer + sizeof(*call);
-	step = 12;
-	x = TEE_Malloc((size_t)payload_bytes, 0);
-	y = TEE_Malloc((size_t)payload_bytes, 0);
-	if (!x || !y) {
-		res = TEE_ERROR_OUT_OF_MEMORY;
-		goto out;
-	}
-	memcpy(x, payload, (size_t)payload_bytes);
-	step = 13;
-	res = prepare_batch(&caps, call->rows == 1 ? 2 :
-			    (call->rows < 4 ? call->rows : 4), &batch);
-	if (res)
-		goto out;
-	res = llm_tz_tnb_begin(tnb, &batch, b);
-	if (res)
-		goto out;
-	active = true;
-	for (row = 0; row < call->rows; row += 4) {
-		uint32_t rows = call->rows - row < 4 ? call->rows - row : 4;
-		chunk = row / 4;
-		res = run_rows(pool, tnb, &caps, &meta, call,
-			       x + (size_t)row * FFN_K, rows,
-			       y + (size_t)row * FFN_K, chunk, &step);
-		if (res)
-			goto out;
-	}
-	step = 14;
-	active = false;
-	res = llm_tz_tnb_end(tnb);
-	if (res)
-		goto out;
-	memcpy(payload, y, (size_t)payload_bytes);
+    if (types != TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INOUT,
+            b_type,b_type,
+            b_type) || !result ||
+        params[0].memref.size < sizeof(trusted))
+        return TEE_ERROR_BAD_PARAMETERS;
+    TEE_MemMove(&trusted, result, sizeof(trusted));
+    result->fail_step = result->fail_chunk = 0;
+    result->fail_job = UINT32_MAX;
+    result->cleanup_result = 0;
+    TEE_MemFill(&result->fault, 0, sizeof(result->fault));
+    if (!trusted.rows || trusted.rows > LLM_TZ_TNB_MAX_BATCH_ROWS ||
+        trusted.block_index >= LLM_TZ_MAX_FFN_BLOCKS)
+        return TEE_ERROR_BAD_PARAMETERS;
+    size = (size_t)trusted.rows * FFN_K * sizeof(float);
+    if (params[0].memref.size != sizeof(trusted) + size ||
+        !scales_ok(trusted.gate, trusted.gate_count, FFN_N) ||
+        !scales_ok(trusted.up, trusted.up_count, FFN_N) ||
+        !scales_ok(trusted.down, trusted.down_count, FFN_K))
+        return LLM_TZ_ERR_BAD_SHAPE;
+    if (!weights->ready[trusted.block_index])
+        return TEE_ERROR_BAD_STATE;
+    generic_profile.generic_calls++;
+    step = 11;
+    tick = now_us();
+    res = llm_tz_ffn_store_read_meta(trusted.block_index, &meta);
+    generic_profile.generic_meta_us += now_us() - tick;
+    if (res)
+        goto out;
+    for (uint32_t i = 0; i < 3; i++)
+        if (meta.block_index != trusted.block_index ||
+            meta.tensors[i].k != (i == 2 ? FFN_N : FFN_K) ||
+            meta.tensors[i].n != (i == 2 ? FFN_K : FFN_N)) {
+            res = LLM_TZ_ERR_BAD_SHAPE;
+            goto out;
+        }
+    step = 12;
+    tick = now_us();
+    generic_profile.generic_xy_bytes += 2 * size;
+    x = TEE_Malloc(size, TEE_USER_MEM_HINT_NO_FILL_ZERO); y = TEE_Malloc(size, TEE_USER_MEM_HINT_NO_FILL_ZERO);
+    generic_profile.generic_xy_alloc_us += now_us() - tick;
+    if (!x || !y) {
+        res = TEE_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
+    payload = (uint8_t *)result + sizeof(trusted);
+    TEE_MemMove(x, payload, size);
+    step = 13;
+    tick = now_us();
+    res = prepare_batch(trusted.rows < 4 ? trusted.rows : 4, &batch);
+    if (res)
+        goto out;
+    res = llm_tz_tnb_begin_registered(client, &batch, weights->handles[trusted.block_index]);
+    generic_profile.generic_begin_us += now_us() - tick;
+    if (res) {
+        active = res == TEE_ERROR_SECURITY;
+        goto out;
+    }
+    active = true;
+    for (uint32_t row = 0; row < trusted.rows; row += 4) {
+        uint32_t rows = trusted.rows - row < 4 ? trusted.rows - row : 4;
+        chunk = row / 4;
+        res = run_rows(client, &batch, &meta, &trusted,
+                       x + (size_t)row * FFN_K, rows,
+                       y + (size_t)row * FFN_K, &step, result);
+        if (res)
+            goto out;
+    }
+    step = 14;
+    active = false;
+    tick = now_us();
+    res = llm_tz_tnb_end(client);
+    generic_profile.generic_end_us += now_us() - tick;
+    if (res == 0x4e585237u) {
+        result->cleanup_result = res;
+        res = TEE_ERROR_GENERIC;
+    }
+    if (!res)
+        TEE_MemMove(payload, y, size);
 out:
-	if (active && tnb->state != PTA_TNB_STATE_LOCKED) {
-		TEE_Result close_res = llm_tz_tnb_end(tnb);
-
-		if (close_res)
-			res = close_res;
-	}
-	if (res) {
-		struct llm_tz_tnb_ffn_call *result = params[0].memref.buffer;
-
-		result->fail_step = step;
-		result->fail_chunk = chunk;
-		result->oom_stage = res == TEE_ERROR_OUT_OF_MEMORY && step == 13 ? batch.oom_stage : 0;
-		result->oom_size = res == TEE_ERROR_OUT_OF_MEMORY && step == 13 ? batch.oom_size : 0;
-		result->tnb_state = tnb->state;
-		result->tnb_stage = tnb->stage;
-		result->tnb_fault = tnb->fault;
-		result->diag = tnb->diag;
-	}
-	if (x) {
-		TEE_MemFill(x, 0, (size_t)payload_bytes);
-		TEE_Free(x);
-	}
-	if (y) {
-		TEE_MemFill(y, 0, (size_t)payload_bytes);
-		TEE_Free(y);
-	}
-	return res;
+    if (active) {
+        /* END checks LOCKED before attempting CLOSE. */
+        TEE_Result close_res = llm_tz_tnb_end(client);
+        result->cleanup_result = close_res;
+        if (close_res == 0x4e585237u) {
+            /* Checked restoration succeeded; the failed operation stays failed. */
+            result->cleanup_result = close_res;
+            res = TEE_ERROR_GENERIC;
+        }
+        /* Preserve the first operation failure; cleanup is reported separately. */
+        if (!res)
+            res = close_res;
+    }
+    if (res) {
+        result->fail_step = step;
+        result->fail_chunk = chunk;
+    }
+    tick = now_us();
+    wipe_free(x, size); wipe_free(y, size);
+    generic_profile.generic_xy_wipe_us += now_us() - tick;
+    generic_profile.generic_total_us += now_us() - total_start;
+    return res;
 }
