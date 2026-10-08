@@ -4,7 +4,6 @@
 #include <stdint.h>
 
 #include "ta_uuid.h"
-#include "../../common/tnb_trace.h"
 
 #define LLM_TZ_CMD_PROVISION_BEGIN  0
 #define LLM_TZ_CMD_PROVISION_WRITE  1
@@ -39,23 +38,12 @@
 #define LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY        30
 /* Command IDs 31 and 32 are reserved. */
 #define LLM_TZ_CMD_GET_FFN_PROFILE                  33
-/* Command ID 34 is reserved. */
+#define LLM_TZ_CMD_TNB_SAMPLE_A                      34
 #define LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES            35
 #define LLM_TZ_CMD_TNB_GET_CAPS                      36
 #define LLM_TZ_CMD_TNB_SELFTEST                      37
-#define LLM_TZ_CMD_TNB_TENSOR_CREATE                 38
-#define LLM_TZ_CMD_TNB_TENSOR_IMPORT                 39
-#define LLM_TZ_CMD_TNB_TENSOR_EXPORT                 40
-#define LLM_TZ_CMD_TNB_TENSOR_DESTROY                41
-#define LLM_TZ_CMD_TNB_TENSOR_GET_INFO               42
-#define LLM_TZ_CMD_TNB_MATMUL                        43
-#define LLM_TZ_CMD_TNB_RECOVER_SWIGLU                44
-#define LLM_TZ_CMD_TNB_RECOVER_DOWN                   45
-#define LLM_TZ_CMD_TNB_ABORT                          46
-#define LLM_TZ_CMD_TNB_DIAG_SINGLE_LINEAR             47
-#define LLM_TZ_CMD_TNB_GET_PROFILE                    48
-#define LLM_TZ_CMD_TNB_FFN                            49
-#define LLM_TZ_CMD_TNB_FFN_IO                         50
+#define LLM_TZ_CMD_TNB_GEMM                           47
+#define LLM_TZ_CMD_TNB_FFN                         50
 #define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_BEGIN        51
 #define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_WRITE        52
 #define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_COMMIT       53
@@ -66,6 +54,24 @@
 #define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_BEGIN          60
 #define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_CHECK         61
 #define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_END           62
+#define LLM_TZ_CMD_TNB_REPEAT                         63
+#define LLM_TZ_CMD_TNB_REPEAT_RUN                     64
+#define LLM_TZ_CMD_TNB_REPEAT_MAPPED                  65
+#define LLM_TZ_CMD_TNB_REPEAT_PREPARE                 66
+#define LLM_TZ_CMD_TNB_REPEAT_CHECK                   67
+#define LLM_TZ_CMD_TNB_REPEAT_COMMAND                 68
+#define LLM_TZ_CMD_TNB_REPEAT_HANDOFF                 69
+#define LLM_TZ_CMD_TNB_REPEAT_IRQ                     70
+#define LLM_TZ_CMD_TNB_REPEAT_IOMMU                   71
+#define LLM_TZ_CMD_TNB_REPEAT_CLEAR                   72
+#define LLM_TZ_CMD_TNB_REPEAT_PAGING                  73
+#define LLM_TZ_CMD_TNB_REPEAT_ZAP                     74
+#define LLM_TZ_CMD_TNB_REPEAT_ZAP_ON                  75
+#define LLM_TZ_CMD_TNB_REPEAT_ZAP0                    76
+#define LLM_TZ_CMD_TNB_REPEAT_ZAP1                    77
+#define LLM_TZ_CMD_TNB_REPEAT_ZAP_CMD                 78
+#define LLM_TZ_CMD_TNB_PAIR                           79
+#define LLM_TZ_TNB_STATE_LOCKED                       4
 
 #define LLM_TZ_SECURE_RAM_TEST_VERSION 1
 #define LLM_TZ_SECURE_RAM_TEST_PAGE_SIZE 4096u
@@ -187,40 +193,6 @@ struct llm_tz_tensor_info {
     uint32_t generation;
 };
 
-struct llm_tz_tnb_matmul_request {
-    uint32_t version;
-    uint32_t template_id;
-    uint32_t flags;
-	llm_tz_tensor_handle input;
-	uint32_t input_generation;
-	uint32_t profile;
-	uint32_t weight_slot;
-	uint32_t weight_cookie;
-	uint32_t reserved;
-};
-
-#define LLM_TZ_TNB_FAILURE_VERSION 2
-#define LLM_TZ_TNB_FAILURE_CORE_COUNT 3
-
-struct llm_tz_tnb_failure {
-    uint32_t version;
-    uint32_t row;
-    uint32_t phase;
-    uint32_t result;
-    uint32_t state;
-    uint32_t stage;
-    uint32_t fault;
-    uint32_t npu_status;
-    uint32_t npu_raw_status;
-    uint32_t iommu_status[4];
-    uint32_t core_int_status[LLM_TZ_TNB_FAILURE_CORE_COUNT];
-    uint32_t core_int_raw_status[LLM_TZ_TNB_FAILURE_CORE_COUNT];
-    uint32_t core_task_status[LLM_TZ_TNB_FAILURE_CORE_COUNT];
-    uint32_t core_data_addr[LLM_TZ_TNB_FAILURE_CORE_COUNT];
-    struct tnb_trace last_success;
-    struct tnb_trace failure;
-};
-
 #define LLM_TZ_TNB_MAX_SCALE_SEGMENTS 8
 #define LLM_TZ_TNB_MAX_BATCH_ROWS 10
 struct llm_tz_tnb_scale_segment {
@@ -228,64 +200,65 @@ struct llm_tz_tnb_scale_segment {
     float scale;
 };
 
-#define LLM_TZ_TNB_FFN_STAGE_GATE 1
-#define LLM_TZ_TNB_FFN_STAGE_UP 2
-#define LLM_TZ_TNB_FFN_STAGE_DOWN 3
-#define LLM_TZ_TNB_FFN_STAGE_FULL 4
-
-#define LLM_TZ_TNB_PROFILE_TIMING              (1u << 0)
-#define LLM_TZ_TNB_RESIDENCY_TEST              (1u << 31)
-#define LLM_TZ_TNB_RESIDENCY_STAGE_SHIFT       24
-#define LLM_TZ_TNB_RESIDENCY_STAGE_MASK        (7u << LLM_TZ_TNB_RESIDENCY_STAGE_SHIFT)
-#define LLM_TZ_TNB_RESIDENCY_STAGE_GATE        1u
-#define LLM_TZ_TNB_RESIDENCY_STAGE_UP          2u
-#define LLM_TZ_TNB_RESIDENCY_STAGE_HIDDEN      3u
-#define LLM_TZ_TNB_RESIDENCY_STAGE_DOWN        4u
-#define LLM_TZ_TNB_RESIDENCY_CANARY_BYTES      4096u
-#define LLM_TZ_TNB_RESIDENCY_RESULT_MAGIC      0x52530000u
-
-struct llm_tz_tnb_ffn_request {
-    uint32_t version;
-    uint32_t stage;
-    uint32_t profile;
-    uint32_t block_index;
-    uint32_t m;
-    llm_tz_tensor_handle input;
-    uint32_t input_generation;
-    llm_tz_tensor_handle intermediate;
-    uint32_t intermediate_generation;
-    uint32_t gate_scale_count;
-    uint32_t up_scale_count;
-    uint32_t down_scale_count;
-	llm_tz_tensor_handle output;
-	uint32_t output_generation;
-	uint32_t weight_slot;
-	uint32_t weight_cookie;
-	struct llm_tz_tnb_scale_segment gate_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-    struct llm_tz_tnb_scale_segment up_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-    struct llm_tz_tnb_scale_segment down_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-	uint32_t reserved[2];
-};
-
-struct llm_tz_tnb_recover_request {
-    uint32_t version;
-    uint32_t flags;
-    uint32_t block_index;
+struct llm_tz_tnb_diag {
+    uint32_t valid;
     uint32_t m;
     uint32_t k;
     uint32_t n;
-    uint32_t first_scale_count;
-    uint32_t second_scale_count;
-    llm_tz_tensor_handle first;
-    uint32_t first_generation;
-    llm_tz_tensor_handle second;
-    uint32_t second_generation;
-    llm_tz_tensor_handle third;
-    uint32_t third_generation;
-    struct llm_tz_tnb_scale_segment first_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-    struct llm_tz_tnb_scale_segment second_scales[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-    uint32_t reserved[4];
+    uint32_t offset;
+    uint32_t irq;
+    uint32_t raw;
+    uint32_t task;
+    uint32_t start_task;
+    uint32_t amount;
+    uint32_t prev_seq;
+    uint32_t prev_irq;
+    uint32_t prev_raw;
+    uint32_t prev_task;
+    uint32_t iommu[4];
 };
+
+struct llm_tz_tnb_repeat {
+    uint32_t completed;
+    uint32_t state;
+    uint32_t stage;
+    uint32_t fault;
+    struct llm_tz_tnb_diag diag;
+    uint32_t pre_run_checked;
+    uint32_t difference;
+    uint32_t cycle;
+    uint32_t boundary;
+    uint32_t reg;
+    uint32_t expected;
+    uint32_t actual;
+    uint32_t memory_area;
+    uint32_t memory_index;
+    uint32_t work_checked;
+    uint32_t backing_changes;
+    uint32_t last_backing_change;
+    uint32_t bank1[4]; /* status, raw, irq, fault IOVA */
+};
+
+struct llm_tz_tnb_ffn_call {
+    uint32_t block_index;
+    uint32_t rows;
+    uint32_t gate_count;
+    uint32_t up_count;
+    uint32_t down_count;
+    uint32_t fail_step;
+    uint32_t fail_chunk;
+    uint32_t oom_stage;
+    uint32_t oom_size;
+    uint32_t tnb_state;
+    uint32_t tnb_stage;
+    uint32_t tnb_fault;
+    struct llm_tz_tnb_diag diag;
+    struct llm_tz_tnb_scale_segment gate[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    struct llm_tz_tnb_scale_segment up[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    struct llm_tz_tnb_scale_segment down[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+};
+
+
 
 struct llm_tz_layer_meta {
     uint32_t version;

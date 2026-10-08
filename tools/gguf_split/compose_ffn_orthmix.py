@@ -70,7 +70,7 @@ def resolve_ref(root: Path, value: object, field: str) -> Path:
     return path
 
 
-def load_ffn_package(package: Path, expected_model_sha256: str) -> tuple[Path, Path, dict[str, object], dict[str, object], dict[str, object]]:
+def load_ffn_package(package: Path) -> tuple[Path, Path, dict[str, object], dict[str, object], dict[str, object]]:
     policy_path = package / "policy.json"
     runtime_path = package / "runtime_public.meta.json"
     policy = load_json(policy_path)
@@ -81,10 +81,7 @@ def load_ffn_package(package: Path, expected_model_sha256: str) -> tuple[Path, P
 
     if not model.is_file() or not secret_dir.is_dir() or not manifest.is_file():
         raise ComposeError("FFN package must contain model, secret_dir, and manifest.json")
-    if sha256_file(model) != expected_model_sha256:
-        raise ComposeError("FFN source model hash does not match --expected-ffn-model-sha256")
-    if require_sha256(policy.get("public_model_sha256"), "public_model_sha256") != expected_model_sha256:
-        raise ComposeError("FFN policy model hash does not match its public model")
+    require_sha256(policy.get("public_model_sha256"), "public_model_sha256")
     if not isinstance(policy.get("protected_linear"), dict) or \
             policy["protected_linear"].get("enabled") is not True:
         raise ComposeError("source package does not enable protected_linear")
@@ -217,16 +214,18 @@ def atomic_publish(output_dir: Path, build) -> None:
 
 
 def build(args: argparse.Namespace, staging: Path) -> None:
-    model, secret_dir, ffn_policy, ffn_runtime, ffn_manifest = load_ffn_package(
-        args.ffn_package, args.expected_ffn_model_sha256)
+    model, secret_dir, ffn_policy, ffn_runtime, ffn_manifest = load_ffn_package(args.ffn_package)
     orthmix_stage = staging / ".orthmix-stage"
-    subprocess.run([
+    orthmix_cmd = [
         sys.executable, str(ORTHMIX_TOOL), str(model), "--output-dir", str(orthmix_stage),
         "--blocks", "0,13,27", "--mode", "group_orthogonal_mix",
-        "--expected-input-sha256", args.expected_ffn_model_sha256,
+        "--expected-input-sha256", ffn_policy["public_model_sha256"],
         "--policy-id", args.policy_id,
         "--policy-binding-source", args.policy_binding_source,
-    ], check=True)
+    ]
+    if args.seed is not None:
+        orthmix_cmd.extend(["--seed", str(args.seed)])
+    subprocess.run(orthmix_cmd, check=True)
 
     stage_runtime = load_json(orthmix_stage / "runtime_public.meta.json")
     orthmix_channels, orthmix_group_size, orthmix_n_groups = orthmix_profile(stage_runtime)
@@ -277,17 +276,15 @@ def main() -> None:
     parser.add_argument("ffn_package", type=Path, help="existing read-only protected-linear package")
     parser.add_argument("--output-dir", type=Path, required=True,
                         help="new package directory, published atomically")
-    parser.add_argument("--expected-ffn-model-sha256", required=True,
-                        help="SHA-256 of ffn_package's public model")
     parser.add_argument("--policy-id", required=True)
-    parser.add_argument("--policy-binding-source", required=True)
+    parser.add_argument("--policy-binding-source", default="policy.json:policy_id")
+    parser.add_argument("--seed", type=int)
     args = parser.parse_args()
     args.ffn_package = args.ffn_package.resolve()
     args.output_dir = args.output_dir.resolve()
     if not args.ffn_package.is_dir() or not args.policy_binding_source.strip():
         raise SystemExit("invalid --ffn-package or --policy-binding-source")
     try:
-        require_sha256(args.expected_ffn_model_sha256, "--expected-ffn-model-sha256")
         atomic_publish(args.output_dir, lambda staging: build(args, staging))
     except (ComposeError, OSError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"FFN + orthmix composition failed: {exc}") from exc

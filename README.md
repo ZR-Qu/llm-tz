@@ -84,27 +84,11 @@ Layer TA在Gate/Up校正后执行SwiGLU，在Down计算后再次执行可信校�
 
 普通节点继续由RKNPU2后端执行，受保护节点通过`matmul_client.c`进入Layer TA
 
-### 4.Trusted NPU Backend(TNB)
+### 4. Trusted NPU Backend (TNB)
 
-TEE-TNB路径的主要调用链为:
+当前分支正在把 TNB 从按 shape 固定命令改为 PTA 内参数化 GEMM 命令生成。Layer TA 诊断入口提交 M/K/N 和 A/B 缓冲区；REE 不提交 NPU command。PTA 根据当前单核 W8A8 骨架生成命令，重绑定 A/B/C IOVA，并按本次张量长度建立映射。
 
-```text
-GGML计算图
-→RKNPU2后端
-→matmul_client
-→Layer TA
-→tnb_core_client
-→TNB PTA
-→RK3588 NPU
-```
-
-Layer TA负责模型保护语义和Gate/Up/Down连续受保护执行，`tnb_core_client`负责Layer TA到TNB PTA的调用
-
-TNB PTA校验命令模板，将安全命令、安全输入、公开扰动权重和安全输出映射到TNB管理的NPU IOMMU地址空间，再将命令中的访问地址替换为受控的NPU虚拟地址后提交任务
-
-公开扰动权重仍是公开数据，通过权重映射槽位进入NPU IOMMU地址空间，不将完整原始权重或保护秘密交给TNB
-
-注：当前TEE-TNB推理只适配Qwen3-1.7B，其他已支持模型使用Protected LLM-TZ路径
+当前 P0 范围为 `M=2`、`K∈{6144,6176}`、`N∈{704,736}`。两个交叉 K/N 组合已通过板上普通 NPU 的 CPU 对照，尚未由新 PTA 执行。该诊断入口不做模型 policy 授权，旧的 Qwen TEE-TNB 推理路径在此分支暂不可用；这不改变板上已安装版本。
 
 ### 5.REE侧RKNPU驱动可信接入
 
@@ -122,15 +106,13 @@ REE侧RKNPU驱动负责RKNPU保护会话和REE任务提交约束，TNB负责可�
 
 ## 目录结构
 
-以下目录只展示当前`rk-llama.cpp`仓库。
-
-TNB PTA和REE侧RKNPU驱动通过`platform/patches/`中的补丁集交付
+以下目录只展示当前`rk-llama.cpp`仓库。当前 TNB P0 源码分别位于相邻的 OP-TEE 仓库和本仓库的诊断 TA；平台补丁目录仍记录旧部署基线。
 
 ```text
 .
 ├── llm-tz/
 │   ├── ta/                     # Layer TA、可信校正、激活保护和TNB客户端
-│   │   └── tnb_core_client.*   # Layer TA到TNB PTA的调用
+│   │   └── tnb_client.*        # Layer TA到TNB TA的调用
 │   ├── host/                   # 策略导入、驱动会话和自检工具
 │   └── tnb/                    # TNB兼容与诊断User TA
 ├── ggml/src/ggml-rknpu2/
@@ -165,7 +147,9 @@ platform/patches/optee-os/                   TNB PTA补丁
 platform/tnb-firmware/pack.sh                TNB OP-TEE FIT打包
 platform/README.md                           平台源码与补丁基线
 llm-tz/ta/layer_ta.c                        Layer TA命令分发和受保护线性层编排
-llm-tz/ta/tnb_core_client.c                  Layer TA到TNB PTA的调用
+llm-tz/ta/tnb_client.c                        Layer TA到TNB TA的调用
+llm-tz/tnb/ta/tnb_ta.c                        P0 GEMM诊断TA
+../optee_os/core/pta/tnb_gemm.c               PTA内参数化命令生成
 llm-tz/ta/ffn_store.c                        受保护线性层的保护秘密和可信校正
 llm-tz/ta/secure_tensor.c                    secure tensor管理
 llm-tz/ta/act_group_perm_store.c             分组置换激活保护

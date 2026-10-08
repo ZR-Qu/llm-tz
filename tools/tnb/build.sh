@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 optee=$repo/../optee_os
-out=$optee/out/arm-plat-rockchip-v22-pgt40-dynshm
+out=$optee/out/p3
 
 make -C "$optee" \
     O="$out" \

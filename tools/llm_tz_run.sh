@@ -75,10 +75,10 @@ if [[ "$MODE" != "public-only" ]]; then
 fi
 
 if [[ "$MODE" == "tee-tnb" ]]; then
-  runner_env+=(LLM_TZ_TNB_REAL=1 LLM_TZ_TNB_FUSED_FFN=2
+  runner_env+=(LLM_TZ_TNB_REAL=1
     LLM_TZ_TNB_LAYER_PROFILE="${LLM_TZ_TNB_LAYER_PROFILE:-}")
 elif [[ "$MODE" == "protected" ]]; then
-  runner_env+=(LLM_TZ_TNB_REAL=0 LLM_TZ_TNB_FUSED_FFN=0)
+  runner_env+=(LLM_TZ_TNB_REAL=0)
 fi
 
 exec sudo -u llmtz-runner bash -c 'ulimit -n 65536 && exec "$@"' bash \

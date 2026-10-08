@@ -275,7 +275,8 @@ def build_output(args, staging: Path) -> None:
     originals: dict[int, np.ndarray] = {}
     targets: dict[int, np.ndarray] = {}
     parameters: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    root_entropy = os.urandom(32)
+    root_entropy = (hashlib.sha256(str(args.seed).encode()).digest()
+                    if args.seed is not None else os.urandom(32))
 
     for block, tensor in input_targets.items():
         original = q8_0_dequant(read_tensor_bytes(args.model, tensor), weight_rows, channels)
@@ -434,6 +435,7 @@ def main() -> None:
                         help="existing authenticated llm_tz_policy_binding.policy_id")
     parser.add_argument("--policy-binding-source", required=True,
                         help="recorded source, e.g. policy.json:policy_id")
+    parser.add_argument("--seed", type=int)
     args = parser.parse_args()
     args.blocks = parse_blocks(args.blocks)
     args.model = args.model.resolve()

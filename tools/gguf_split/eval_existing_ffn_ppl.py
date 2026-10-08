@@ -86,14 +86,18 @@ def main():
     set_nofile(args.nofile)
 
     base_env = os.environ.copy()
+    base_env.pop("LLM_TZ_POLICY", None)
     base_env.pop("LLM_TZ_META", None)
     base_env.pop("LLM_TZ_ACT_PERMUTE_BLOCK", None)
     base_env.pop("LLM_TZ_ACT_GROUP_PERMUTE_BLOCK", None)
+    base_env.pop("LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS", None)
     base_env.pop("LLM_TZ_DISABLE_ACT_INVERSE", None)
 
     public_env = os.environ.copy()
+    public_env.pop("LLM_TZ_POLICY", None)
     public_env.pop("LLM_TZ_META", None)
     public_env.pop("LLM_TZ_ACT_GROUP_PERMUTE_BLOCK", None)
+    public_env.pop("LLM_TZ_ACT_GROUP_PERMUTE_BLOCKS", None)
     if "LLM_TZ_ACT_PERMUTE_BLOCK" in public_env:
         public_env["LLM_TZ_META"] = str(args.runtime_meta)
         public_env["LLM_TZ_DISABLE_ACT_INVERSE"] = "1"

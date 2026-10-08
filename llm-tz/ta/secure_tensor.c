@@ -158,6 +158,13 @@ TEE_Result llm_tz_secure_tensor_create_internal(
     return allocate_tensor(pool, desc, out);
 }
 
+void llm_tz_secure_tensor_destroy_internal(
+    struct llm_tz_secure_tensor_pool *pool,
+    struct llm_tz_secure_tensor *tensor)
+{
+    release_tensor(pool, tensor);
+}
+
 TEE_Result llm_tz_secure_tensor_lookup(
     struct llm_tz_secure_tensor_pool *pool,
     llm_tz_tensor_handle handle, uint32_t generation,

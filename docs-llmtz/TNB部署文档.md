@@ -1,6 +1,8 @@
 # TNB部署文档
 
-本文说明如何为RK3588 Rock 5B Plus 16GB部署Trusted NPU Backend(TNB)
+> **当前开发状态（2026-09-27）**：本分支的 TNB 已切换到 P0 参数化 GEMM 实验：命令由 OP-TEE Core 的 TNB PTA 生成，旧的模板推理 ABI 已删除。本文后续安装步骤仍描述旧模板式部署，不能用于构建、安装或刷写当前 P0 源码；平台补丁也尚未更新。当前只完成源码和组件构建，没有在板上安装或运行新路径。完成板上交叉组合验证、更新补丁和部署步骤前，不要按本文后续命令部署当前分支。
+
+本文其余步骤保留旧模板式 TNB 在 RK3588 Rock 5B Plus 16GB 上的部署记录，仅用于理解旧版流程。
 
 当前固件输入和内存布局只在该配置上完成验证，非通用RK3588固件
 
@@ -12,7 +14,7 @@ TNB的部署产物关系如下：
 TNB PTA源码 → tee.bin → FIT镜像 → 8MiB固件区域 → 目标板eMMC
 ```
 
-当前推理路径为`Layer TA→tnb_core_client→TNB PTA`
+旧版推理路径为`Layer TA→tnb_core_client→TNB PTA`
 
 TNB PTA随OP-TEE固件部署，作为TEE侧微驱动，Layer TA需单独安装
 

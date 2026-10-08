@@ -6,10 +6,10 @@
 
 注意：热替换驱动将导致板端崩溃
 
-TNB还要求目标kernel和DTB包含平台前置修改：
+TNB要求目标kernel和DTB包含平台前置修改：
 1. 导出`iommu_get_dma_cookie()`
 
-2. 在`0x30000000`预留32MiB OP-TEE内存
+2. 在`0x30000000`预留64MiB OP-TEE内存
 
 只替换`rknpu.ko`不足以补齐这两项修改
 

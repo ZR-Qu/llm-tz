@@ -659,17 +659,6 @@ static void llm_tz_tnb_reset(ggml_backend_rknpu_context * backend_ctx) {
     state.have_up = false;
 }
 
-static int llm_tz_tnb_fused_ffn_mode() {
-    const char * value = getenv("LLM_TZ_TNB_FUSED_FFN");
-    if (value && strcmp(value, "0") == 0) {
-        return 0;
-    }
-    if (value && strcmp(value, "2") == 0) {
-        return 2;
-    }
-    return 1;
-}
-
 static int llm_tz_tnb_run_chunk(
         uint32_t block_index, uint32_t rows, const float * input,
         const void * gate_weight, size_t gate_weight_size,
@@ -679,89 +668,15 @@ static int llm_tz_tnb_run_chunk(
         const void * down_weight, size_t down_weight_size,
         const std::vector<llm_tz_tnb_scale_segment> & down_scales,
         float * output) {
-    llm_tz_tensor_handle x = 0;
-    llm_tz_tensor_handle gate = 0;
-    llm_tz_tensor_handle up = 0;
-    llm_tz_tensor_handle hidden = 0;
-    llm_tz_tensor_handle down = 0;
-    uint32_t x_generation = 0;
-    uint32_t gate_generation = 0;
-    uint32_t up_generation = 0;
-    uint32_t hidden_generation = 0;
-    uint32_t down_generation = 0;
-    const int fused_ffn_mode = llm_tz_tnb_fused_ffn_mode();
-    int rc = -1;
-
-    if (fused_ffn_mode) {
-        if (llm_tz_client_tnb_ffn_io(
-                (uint32_t) fused_ffn_mode, block_index, rows,
-                input,
-                gate_weight, gate_weight_size,
-                gate_scales.data(), (uint32_t) gate_scales.size(),
-                up_weight, up_weight_size,
-                up_scales.data(), (uint32_t) up_scales.size(),
-                down_weight, down_weight_size,
-                down_scales.data(), (uint32_t) down_scales.size(),
-                output, sizeof(float) * (size_t) rows * 2048) != 0) {
-            goto out;
-        }
-        rc = 0;
-        goto out;
-    }
-    if (llm_tz_client_tnb_import_f32(input, rows * 2048,
-                                     &x, &x_generation) != 0) {
-        goto out;
-    }
-    if (
-        llm_tz_client_tnb_matmul(x, x_generation,
-                                 gate_weight, gate_weight_size,
-                                 TNB_TA_TEMPLATE_LINEAR_2048X6144,
-                                 TNB_TA_MATMUL_FLAG_CHAIN_BEGIN,
-                                 &gate, &gate_generation) != 0 ||
-        llm_tz_client_tnb_matmul(x, x_generation,
-                                 up_weight, up_weight_size,
-                                 TNB_TA_TEMPLATE_LINEAR_2048X6144,
-                                 TNB_TA_MATMUL_FLAG_CHAIN_CONTINUE,
-                                 &up, &up_generation) != 0 ||
-        llm_tz_client_tnb_recover_swiglu(
-            block_index, rows, 2048, 6144,
-            x, x_generation, gate, gate_generation, up, up_generation,
-            gate_scales.data(), (uint32_t) gate_scales.size(),
-            up_scales.data(), (uint32_t) up_scales.size(),
-            &hidden, &hidden_generation) != 0 ||
-        llm_tz_client_tnb_matmul(hidden, hidden_generation,
-                                 down_weight, down_weight_size,
-                                 TNB_TA_TEMPLATE_LINEAR_6144X2048,
-                                 TNB_TA_MATMUL_FLAG_CHAIN_END,
-                                 &down, &down_generation) != 0 ||
-        llm_tz_client_tnb_recover_down(
-            block_index, rows, 6144, 2048,
-            hidden, hidden_generation, down, down_generation,
-            down_scales.data(), (uint32_t) down_scales.size(), 1,
-            output, sizeof(float) * (size_t) rows * 2048) != 0) {
-        goto out;
-    }
-    rc = 0;
-out:
-    if (rc != 0) {
-        (void) llm_tz_client_tnb_abort();
-    }
-    if (down && down_generation) {
-        (void) llm_tz_client_tnb_destroy(down, down_generation);
-    }
-    if (hidden && hidden_generation) {
-        (void) llm_tz_client_tnb_destroy(hidden, hidden_generation);
-    }
-    if (up && up_generation) {
-        (void) llm_tz_client_tnb_destroy(up, up_generation);
-    }
-    if (gate && gate_generation) {
-        (void) llm_tz_client_tnb_destroy(gate, gate_generation);
-    }
-    if (x && x_generation) {
-        (void) llm_tz_client_tnb_destroy(x, x_generation);
-    }
-    return rc;
+    return llm_tz_client_tnb_ffn(
+        block_index, rows, input,
+        gate_weight, gate_weight_size,
+        gate_scales.data(), (uint32_t) gate_scales.size(),
+        up_weight, up_weight_size,
+        up_scales.data(), (uint32_t) up_scales.size(),
+        down_weight, down_weight_size,
+        down_scales.data(), (uint32_t) down_scales.size(),
+        output, sizeof(float) * (size_t) rows * 2048);
 }
 #endif
 
