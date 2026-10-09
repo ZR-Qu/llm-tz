@@ -228,6 +228,19 @@ struct llm_tz_tnb_failure {
 
 #define LLM_TZ_TNB_MAX_SCALE_SEGMENTS 8
 #define LLM_TZ_TNB_MAX_BATCH_ROWS 10
+/* K-major native weights. Segment starts align B to a page for N % 32 == 0. */
+#define LLM_TZ_TNB_K_TILE_MAX 6144u
+static inline uint32_t llm_tz_tnb_k_count(uint32_t k)
+{
+    return (k + LLM_TZ_TNB_K_TILE_MAX - 1) / LLM_TZ_TNB_K_TILE_MAX;
+}
+static inline uint32_t llm_tz_tnb_k_size(uint32_t k, uint32_t index)
+{
+    uint32_t count = llm_tz_tnb_k_count(k);
+    uint32_t base = k / count / 128 * 128;
+    uint32_t extra = k / 128 - base / 128 * count;
+    return base + (index < extra ? 128 : 0) + (index + 1 == count ? k % 128 : 0);
+}
 struct llm_tz_tnb_scale_segment {
     uint32_t n;
     float scale;

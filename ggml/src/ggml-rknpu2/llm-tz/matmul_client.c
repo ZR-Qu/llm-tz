@@ -63,6 +63,7 @@ static TEEC_Session g_sess;
 static struct llm_tz_layer_meta g_meta;
 static struct llm_tz_ffn_meta g_ffn_blocks[LLM_TZ_MAX_FFN_BLOCKS];
 static uint32_t g_ffn_n_blocks;
+static const struct llm_tz_ffn_meta *ffn_meta_for_block(uint32_t block_index);
 static struct llm_tz_act_perm_meta g_act_perms[LLM_TZ_MAX_ACT_PERM_BLOCKS];
 static uint32_t g_act_n_perms;
 static struct llm_tz_act_group_perm_meta g_act_group_perms[LLM_TZ_MAX_ACT_GROUP_PERM_BLOCKS];
@@ -2301,23 +2302,24 @@ int llm_tz_client_tnb_ffn_io(
     int trace_fd = -1;
     const char *trace_path = getenv("LLM_TZ_TNB_TRACE_MARKER");
     size_t input_size;
+    const struct llm_tz_ffn_meta *meta = ffn_meta_for_block(block_index);
     int rc = -1;
-    if (g_state != 1 || (mode != 1 && mode != 2) ||
+    if (!meta || g_state != 1 || (mode != 1 && mode != 2) ||
         block_index >= LLM_TZ_MAX_FFN_BLOCKS || !rows ||
         rows > LLM_TZ_TNB_MAX_BATCH_ROWS || !input || !gate_weight ||
-        gate_weight_size != 12582912 || !gate_scales || !gate_scale_count ||
+        gate_weight_size != (size_t)meta->tensors[0].k * meta->tensors[0].n || !gate_scales || !gate_scale_count ||
         gate_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS || !up_weight ||
-        up_weight_size != 12582912 || !up_scales || !up_scale_count ||
+        up_weight_size != (size_t)meta->tensors[1].k * meta->tensors[1].n || !up_scales || !up_scale_count ||
         up_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS || !down_weight ||
-        down_weight_size != 12582912 || !down_scales || !down_scale_count ||
+        down_weight_size != (size_t)meta->tensors[2].k * meta->tensors[2].n || !down_scales || !down_scale_count ||
         down_scale_count > LLM_TZ_TNB_MAX_SCALE_SEGMENTS || !output ||
-        output_size < (size_t)rows * 2048u * sizeof(float))
+        output_size < (size_t)rows * meta->tensors[0].k * sizeof(float))
         return -1;
 
     /* Both historical fused mode selectors now use the same generic route;
      * there is no template dispatch or failure fallback here.
      */
-    input_size = (size_t)rows * 2048u * sizeof(float);
+    input_size = (size_t)rows * meta->tensors[0].k * sizeof(float);
     request = calloc(1, sizeof(*request) + input_size);
     if (!request)
         return -1;
