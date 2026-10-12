@@ -14,7 +14,11 @@ srcs-y += secure_tensor.c
 
 
 
-cflags-remove-ffn_store.c-y += -Os
+# RK3588 disables SCTLR alignment checks. These kernels access Normal memory;
+# allow native SIMD loads instead of scalar assembly of each vector.
+cflags-remove-ffn_store.c-y += -Os -mstrict-align
 cflags-ffn_store.c-y += -O3
 
 srcs-y += tnb_ffn.c
+cflags-remove-tnb_ffn.c-y += -Os -mstrict-align
+cflags-tnb_ffn.c-y += -O3

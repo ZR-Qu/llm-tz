@@ -123,6 +123,10 @@ struct llm_tz_secure_ram_test_check {
 #define LLM_TZ_ACT_ORTHMIX_GROUP_SIZE 32u
 #define LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B 2048u
 #define LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B 4096u
+static inline int llm_tz_orthmix_channels(uint64_t channels)
+{
+    return channels && channels <= 4096u && channels % 32u == 0;
+}
 
 struct llm_tz_act_orthmix_runtime_meta {
     uint32_t version;
@@ -145,6 +149,7 @@ _Static_assert(sizeof(struct llm_tz_act_orthmix_runtime_meta) == 220,
 
 #define LLM_TZ_FFN_FACTOR_MODE_LOW_RANK 0
 #define LLM_TZ_FFN_FACTOR_MODE_FM       1
+#define LLM_TZ_FFN_FACTOR_MODE_ORIGINAL 2
 #define LLM_TZ_FFN_FM_MAX_SHAPES        4
 #define LLM_TZ_FFN_FM_MAX_TERMS         4
 
@@ -227,7 +232,7 @@ struct llm_tz_tnb_failure {
 };
 
 #define LLM_TZ_TNB_MAX_SCALE_SEGMENTS 8
-#define LLM_TZ_TNB_MAX_BATCH_ROWS 10
+#define LLM_TZ_TNB_MAX_BATCH_ROWS 32
 /* K-major native weights. Segment starts align B to a page for N % 32 == 0. */
 #define LLM_TZ_TNB_K_TILE_MAX 6144u
 static inline uint32_t llm_tz_tnb_k_count(uint32_t k)
@@ -240,6 +245,19 @@ static inline uint32_t llm_tz_tnb_k_size(uint32_t k, uint32_t index)
     uint32_t base = k / count / 128 * 128;
     uint32_t extra = k / 128 - base / 128 * count;
     return base + (index < extra ? 128 : 0) + (index + 1 == count ? k % 128 : 0);
+}
+/* Common row bound for Gate/Up and all packed Down K partitions. */
+static inline uint32_t llm_tz_tnb_row_limit(uint32_t input_k, uint32_t hidden_n,
+                                          uint32_t max_rows, uint32_t input_capacity)
+{
+    uint32_t dims[2] = { input_k, hidden_n };
+    for (uint32_t i = 0; i < 2; i++)
+        for (uint32_t part = 0; part < llm_tz_tnb_k_count(dims[i]); part++) {
+            uint32_t limit = input_capacity / llm_tz_tnb_k_size(dims[i], part);
+            if (max_rows > limit)
+                max_rows = limit;
+        }
+    return max_rows;
 }
 struct llm_tz_tnb_scale_segment {
     uint32_t n;
@@ -257,9 +275,7 @@ struct llm_tz_tnb_ffn_call {
     uint32_t fail_job, cleanup_result;
     uint32_t fail_m, fail_k, fail_n, fail_b, fail_offset;
     struct llm_tz_tnb_failure fault;
-    struct llm_tz_tnb_scale_segment gate[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-    struct llm_tz_tnb_scale_segment up[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
-    struct llm_tz_tnb_scale_segment down[LLM_TZ_TNB_MAX_SCALE_SEGMENTS];
+    /* This header is followed by Gate, Up, Down scales and the F32 payload. */
 };
 
 #define LLM_TZ_TNB_FFN_STAGE_GATE 1

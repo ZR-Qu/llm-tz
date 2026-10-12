@@ -13,6 +13,7 @@ extern "C" {
 
 int llm_tz_client_configured(void);
 int llm_tz_client_init(void);
+uint32_t llm_tz_client_tnb_batch_rows(uint32_t block_index, uint32_t total_rows);
 int llm_tz_client_matches(const char *tensor_name, int64_t k, int64_t n);
 int llm_tz_client_matmul(const float *input, float *output, uint32_t m, uint32_t k, uint32_t n);
 int llm_tz_client_ffn_gate_block(const char *tensor_name, int64_t k, int64_t n);

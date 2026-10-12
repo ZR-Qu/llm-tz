@@ -76,8 +76,7 @@ static uint64_t expected_bundle_size(uint32_t groups, uint32_t group_size) {
 
 static int supported_profile(uint32_t channels, uint32_t group_size, uint32_t n_groups) {
     return group_size == LLM_TZ_ACT_ORTHMIX_GROUP_SIZE &&
-           (channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B ||
-            channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B) &&
+           llm_tz_orthmix_channels(channels) &&
            n_groups == channels / group_size;
 }
 

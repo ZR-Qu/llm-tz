@@ -1,3 +1,4 @@
+#include <arm_neon.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -189,6 +190,12 @@ static TEE_Result validate_tensor_meta(const struct llm_tz_ffn_tensor_meta *t, u
     if (!t || t->k == 0 || t->n == 0 || t->rank != rank) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
+    if (t->factor_mode == LLM_TZ_FFN_FACTOR_MODE_ORIGINAL) {
+        return !rank && !t->a_bytes && !t->b_bytes && !t->fm_terms ?
+            TEE_SUCCESS : LLM_TZ_ERR_BAD_FORMAT;
+    }
+    if (!rank)
+        return LLM_TZ_ERR_BAD_FORMAT;
     if (t->factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM) {
         if (t->fm_shape_class >= LLM_TZ_FFN_FM_MAX_SHAPES ||
             t->fm_terms == 0 || t->fm_terms > LLM_TZ_FFN_FM_MAX_TERMS) {
@@ -214,7 +221,7 @@ static TEE_Result validate_ffn_meta(const struct llm_tz_ffn_meta *meta)
     uint32_t low_rank_tensors = 0;
 
     if (!meta || meta->version != LLM_TZ_FFN_META_VERSION ||
-        meta->block_index >= LLM_TZ_MAX_FFN_BLOCKS || meta->rank == 0) {
+        meta->block_index >= LLM_TZ_MAX_FFN_BLOCKS) {
         return LLM_TZ_ERR_BAD_FORMAT;
     }
     for (uint32_t i = 0; i < LLM_TZ_FFN_TENSOR_COUNT; ++i) {
@@ -222,7 +229,8 @@ static TEE_Result validate_ffn_meta(const struct llm_tz_ffn_meta *meta)
         if (res != TEE_SUCCESS) {
             return res;
         }
-        if (meta->tensors[i].factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM) {
+        if (meta->tensors[i].factor_mode == LLM_TZ_FFN_FACTOR_MODE_FM ||
+            meta->tensors[i].factor_mode == LLM_TZ_FFN_FACTOR_MODE_ORIGINAL) {
             continue;
         }
         low_rank_tensors++;
@@ -819,77 +827,51 @@ TEE_Result llm_tz_ffn_fm_preload_shapes(void)
     return TEE_SUCCESS;
 }
 
+/* Vectorize independent rank lanes; each lane retains the K reduction order. */
 static void fm_xa_rank8_decode(const float *input, const float *a, float *tmp, uint32_t k)
 {
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float acc2 = 0.0f;
-    float acc3 = 0.0f;
-    float acc4 = 0.0f;
-    float acc5 = 0.0f;
-    float acc6 = 0.0f;
-    float acc7 = 0.0f;
-
+    float32x4_t lo = vdupq_n_f32(0), hi = vdupq_n_f32(0);
     for (uint32_t ki = 0; ki < k; ++ki) {
-        const float xv = input[ki];
         const float *ar = a + (size_t)ki * 8u;
-
-        acc0 += xv * ar[0];
-        acc1 += xv * ar[1];
-        acc2 += xv * ar[2];
-        acc3 += xv * ar[3];
-        acc4 += xv * ar[4];
-        acc5 += xv * ar[5];
-        acc6 += xv * ar[6];
-        acc7 += xv * ar[7];
+        lo = vfmaq_n_f32(lo, vld1q_f32(ar), input[ki]);
+        hi = vfmaq_n_f32(hi, vld1q_f32(ar + 4), input[ki]);
     }
-
-    tmp[0] = acc0;
-    tmp[1] = acc1;
-    tmp[2] = acc2;
-    tmp[3] = acc3;
-    tmp[4] = acc4;
-    tmp[5] = acc5;
-    tmp[6] = acc6;
-    tmp[7] = acc7;
+    vst1q_f32(tmp, lo);
+    vst1q_f32(tmp + 4, hi);
 }
 
-static void __attribute__((optimize("O1")))
+/* The former O1 prefill used separate multiply/add rounding. */
+static void __attribute__((optimize("fp-contract=off")))
 fm_xa_rank8_prefill(const float *input, const float *a, float *tmp, uint32_t m, uint32_t k)
 {
-    for (uint32_t mi = 0; mi < m; ++mi) {
-        const float *x = input + (size_t)mi * k;
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        float acc2 = 0.0f;
-        float acc3 = 0.0f;
-        float acc4 = 0.0f;
-        float acc5 = 0.0f;
-        float acc6 = 0.0f;
-        float acc7 = 0.0f;
-
+    uint32_t mi = 0;
+    for (; mi + 1 < m; mi += 2) {
+        const float *x0 = input + (size_t)mi * k, *x1 = x0 + k;
+        float32x4_t lo0 = vdupq_n_f32(0), hi0 = vdupq_n_f32(0);
+        float32x4_t lo1 = vdupq_n_f32(0), hi1 = vdupq_n_f32(0);
         for (uint32_t ki = 0; ki < k; ++ki) {
-            const float xv = x[ki];
             const float *ar = a + (size_t)ki * 8u;
-
-            acc0 += xv * ar[0];
-            acc1 += xv * ar[1];
-            acc2 += xv * ar[2];
-            acc3 += xv * ar[3];
-            acc4 += xv * ar[4];
-            acc5 += xv * ar[5];
-            acc6 += xv * ar[6];
-            acc7 += xv * ar[7];
+            float32x4_t lo = vld1q_f32(ar), hi = vld1q_f32(ar + 4);
+            lo0 = vaddq_f32(lo0, vmulq_n_f32(lo, x0[ki]));
+            hi0 = vaddq_f32(hi0, vmulq_n_f32(hi, x0[ki]));
+            lo1 = vaddq_f32(lo1, vmulq_n_f32(lo, x1[ki]));
+            hi1 = vaddq_f32(hi1, vmulq_n_f32(hi, x1[ki]));
         }
-
-        tmp[(size_t)mi * 8u + 0] = acc0;
-        tmp[(size_t)mi * 8u + 1] = acc1;
-        tmp[(size_t)mi * 8u + 2] = acc2;
-        tmp[(size_t)mi * 8u + 3] = acc3;
-        tmp[(size_t)mi * 8u + 4] = acc4;
-        tmp[(size_t)mi * 8u + 5] = acc5;
-        tmp[(size_t)mi * 8u + 6] = acc6;
-        tmp[(size_t)mi * 8u + 7] = acc7;
+        vst1q_f32(tmp + (size_t)mi * 8u, lo0);
+        vst1q_f32(tmp + (size_t)mi * 8u + 4, hi0);
+        vst1q_f32(tmp + (size_t)(mi + 1) * 8u, lo1);
+        vst1q_f32(tmp + (size_t)(mi + 1) * 8u + 4, hi1);
+    }
+    for (; mi < m; ++mi) {
+        const float *x = input + (size_t)mi * k;
+        float32x4_t lo = vdupq_n_f32(0), hi = vdupq_n_f32(0);
+        for (uint32_t ki = 0; ki < k; ++ki) {
+            const float *ar = a + (size_t)ki * 8u;
+            lo = vaddq_f32(lo, vmulq_n_f32(vld1q_f32(ar), x[ki]));
+            hi = vaddq_f32(hi, vmulq_n_f32(vld1q_f32(ar + 4), x[ki]));
+        }
+        vst1q_f32(tmp + (size_t)mi * 8u, lo);
+        vst1q_f32(tmp + (size_t)mi * 8u + 4, hi);
     }
 }
 
@@ -902,180 +884,87 @@ static void fm_xa_rank8(const float *input, const float *a, float *tmp, uint32_t
     fm_xa_rank8_prefill(input, a, tmp, m, k);
 }
 
+/* Four independent output columns, without changing rank reduction order. */
 static void fm_tmpb_rank8_decode(const float *tmp, const float *b, const float *public_out, float alpha,
                                  float *real_out, uint32_t n, uint32_t first_term)
 {
-    const float t0 = alpha * tmp[0];
-    const float t1 = alpha * tmp[1];
-    const float t2 = alpha * tmp[2];
-    const float t3 = alpha * tmp[3];
-    const float t4 = alpha * tmp[4];
-    const float t5 = alpha * tmp[5];
-    const float t6 = alpha * tmp[6];
-    const float t7 = alpha * tmp[7];
-    const float *b0 = b;
-    const float *b1 = b + n;
-    const float *b2 = b + (size_t)2u * n;
-    const float *b3 = b + (size_t)3u * n;
-    const float *b4 = b + (size_t)4u * n;
-    const float *b5 = b + (size_t)5u * n;
-    const float *b6 = b + (size_t)6u * n;
-    const float *b7 = b + (size_t)7u * n;
+    float t[8];
+    for (uint32_t r = 0; r < 8; ++r)
+        t[r] = alpha * tmp[r];
+    const float *base = first_term ? public_out : real_out;
     uint32_t ni = 0;
-
     for (; ni + 3u < n; ni += 4u) {
-        float corr0 = t0 * b0[ni + 0u];
-        float corr1 = t0 * b0[ni + 1u];
-        float corr2 = t0 * b0[ni + 2u];
-        float corr3 = t0 * b0[ni + 3u];
-
-        corr0 += t1 * b1[ni + 0u];
-        corr1 += t1 * b1[ni + 1u];
-        corr2 += t1 * b1[ni + 2u];
-        corr3 += t1 * b1[ni + 3u];
-        corr0 += t2 * b2[ni + 0u];
-        corr1 += t2 * b2[ni + 1u];
-        corr2 += t2 * b2[ni + 2u];
-        corr3 += t2 * b2[ni + 3u];
-        corr0 += t3 * b3[ni + 0u];
-        corr1 += t3 * b3[ni + 1u];
-        corr2 += t3 * b3[ni + 2u];
-        corr3 += t3 * b3[ni + 3u];
-        corr0 += t4 * b4[ni + 0u];
-        corr1 += t4 * b4[ni + 1u];
-        corr2 += t4 * b4[ni + 2u];
-        corr3 += t4 * b4[ni + 3u];
-        corr0 += t5 * b5[ni + 0u];
-        corr1 += t5 * b5[ni + 1u];
-        corr2 += t5 * b5[ni + 2u];
-        corr3 += t5 * b5[ni + 3u];
-        corr0 += t6 * b6[ni + 0u];
-        corr1 += t6 * b6[ni + 1u];
-        corr2 += t6 * b6[ni + 2u];
-        corr3 += t6 * b6[ni + 3u];
-        corr0 += t7 * b7[ni + 0u];
-        corr1 += t7 * b7[ni + 1u];
-        corr2 += t7 * b7[ni + 2u];
-        corr3 += t7 * b7[ni + 3u];
-
-        if (first_term) {
-            real_out[ni + 0u] = public_out[ni + 0u] - corr0;
-            real_out[ni + 1u] = public_out[ni + 1u] - corr1;
-            real_out[ni + 2u] = public_out[ni + 2u] - corr2;
-            real_out[ni + 3u] = public_out[ni + 3u] - corr3;
-        } else {
-            real_out[ni + 0u] -= corr0;
-            real_out[ni + 1u] -= corr1;
-            real_out[ni + 2u] -= corr2;
-            real_out[ni + 3u] -= corr3;
-        }
+        /* Preserve the scalar O3 code's initial fused pair. */
+        float32x4_t corr = vmulq_n_f32(vld1q_f32(b + n + ni), t[1]);
+        corr = vfmaq_n_f32(corr, vld1q_f32(b + ni), t[0]);
+        for (uint32_t r = 2; r < 8; ++r)
+            corr = vfmaq_n_f32(corr, vld1q_f32(b + (size_t)r * n + ni), t[r]);
+        vst1q_f32(real_out + ni, vsubq_f32(vld1q_f32(base + ni), corr));
     }
-
     for (; ni < n; ++ni) {
-        float corr = t0 * b0[ni];
-        corr += t1 * b1[ni];
-        corr += t2 * b2[ni];
-        corr += t3 * b3[ni];
-        corr += t4 * b4[ni];
-        corr += t5 * b5[ni];
-        corr += t6 * b6[ni];
-        corr += t7 * b7[ni];
-        if (first_term) {
-            real_out[ni] = public_out[ni] - corr;
-        } else {
-            real_out[ni] -= corr;
-        }
+        float corr = t[1] * b[n + ni];
+        corr = __builtin_fmaf(t[0], b[ni], corr);
+        for (uint32_t r = 2; r < 8; ++r)
+            corr = __builtin_fmaf(t[r], b[(size_t)r * n + ni], corr);
+        real_out[ni] = base[ni] - corr;
     }
 }
 
-static void __attribute__((optimize("O1")))
+static void __attribute__((optimize("fp-contract=off")))
 fm_tmpb_rank8_prefill(const float *tmp, const float *b, const float *public_out, float alpha,
                       float *real_out, uint32_t m, uint32_t n, uint32_t first_term)
 {
-    for (uint32_t mi = 0; mi < m; ++mi) {
-        const float *t = tmp + (size_t)mi * 8u;
-        const float *pub = public_out + (size_t)mi * n;
-        float *out = real_out + (size_t)mi * n;
-        const float t0 = alpha * t[0];
-        const float t1 = alpha * t[1];
-        const float t2 = alpha * t[2];
-        const float t3 = alpha * t[3];
-        const float t4 = alpha * t[4];
-        const float t5 = alpha * t[5];
-        const float t6 = alpha * t[6];
-        const float t7 = alpha * t[7];
-        const float *b0 = b;
-        const float *b1 = b + n;
-        const float *b2 = b + (size_t)2u * n;
-        const float *b3 = b + (size_t)3u * n;
-        const float *b4 = b + (size_t)4u * n;
-        const float *b5 = b + (size_t)5u * n;
-        const float *b6 = b + (size_t)6u * n;
-        const float *b7 = b + (size_t)7u * n;
-        uint32_t ni = 0;
-
-        for (; ni + 3u < n; ni += 4u) {
-            float corr0 = t0 * b0[ni + 0u];
-            float corr1 = t0 * b0[ni + 1u];
-            float corr2 = t0 * b0[ni + 2u];
-            float corr3 = t0 * b0[ni + 3u];
-
-            corr0 += t1 * b1[ni + 0u];
-            corr1 += t1 * b1[ni + 1u];
-            corr2 += t1 * b1[ni + 2u];
-            corr3 += t1 * b1[ni + 3u];
-            corr0 += t2 * b2[ni + 0u];
-            corr1 += t2 * b2[ni + 1u];
-            corr2 += t2 * b2[ni + 2u];
-            corr3 += t2 * b2[ni + 3u];
-            corr0 += t3 * b3[ni + 0u];
-            corr1 += t3 * b3[ni + 1u];
-            corr2 += t3 * b3[ni + 2u];
-            corr3 += t3 * b3[ni + 3u];
-            corr0 += t4 * b4[ni + 0u];
-            corr1 += t4 * b4[ni + 1u];
-            corr2 += t4 * b4[ni + 2u];
-            corr3 += t4 * b4[ni + 3u];
-            corr0 += t5 * b5[ni + 0u];
-            corr1 += t5 * b5[ni + 1u];
-            corr2 += t5 * b5[ni + 2u];
-            corr3 += t5 * b5[ni + 3u];
-            corr0 += t6 * b6[ni + 0u];
-            corr1 += t6 * b6[ni + 1u];
-            corr2 += t6 * b6[ni + 2u];
-            corr3 += t6 * b6[ni + 3u];
-            corr0 += t7 * b7[ni + 0u];
-            corr1 += t7 * b7[ni + 1u];
-            corr2 += t7 * b7[ni + 2u];
-            corr3 += t7 * b7[ni + 3u];
-
-            if (first_term) {
-                out[ni + 0u] = pub[ni + 0u] - corr0;
-                out[ni + 1u] = pub[ni + 1u] - corr1;
-                out[ni + 2u] = pub[ni + 2u] - corr2;
-                out[ni + 3u] = pub[ni + 3u] - corr3;
-            } else {
-                out[ni + 0u] -= corr0;
-                out[ni + 1u] -= corr1;
-                out[ni + 2u] -= corr2;
-                out[ni + 3u] -= corr3;
-            }
+    uint32_t mi = 0;
+    for (; mi + 1 < m; mi += 2) {
+        float t0[8], t1[8];
+        for (uint32_t r = 0; r < 8; ++r) {
+            t0[r] = alpha * tmp[(size_t)mi * 8u + r];
+            t1[r] = alpha * tmp[(size_t)(mi + 1) * 8u + r];
         }
-
-        for (; ni < n; ++ni) {
-            float corr = t0 * b0[ni];
-            corr += t1 * b1[ni];
-            corr += t2 * b2[ni];
-            corr += t3 * b3[ni];
-            corr += t4 * b4[ni];
-            corr += t5 * b5[ni];
-            corr += t6 * b6[ni];
-            corr += t7 * b7[ni];
-            if (first_term) {
-                out[ni] = pub[ni] - corr;
-            } else {
-                out[ni] -= corr;
+        float *out0 = real_out + (size_t)mi * n, *out1 = out0 + n;
+        const float *base0 = first_term ? public_out + (size_t)mi * n : out0;
+        const float *base1 = first_term ? public_out + (size_t)(mi + 1) * n : out1;
+        uint32_t ni = 0;
+        for (; ni + 3u < n; ni += 4u) {
+            float32x4_t br = vld1q_f32(b + ni);
+            float32x4_t corr0 = vmulq_n_f32(br, t0[0]), corr1 = vmulq_n_f32(br, t1[0]);
+            for (uint32_t r = 1; r < 8; ++r) {
+                br = vld1q_f32(b + (size_t)r * n + ni);
+                corr0 = vaddq_f32(corr0, vmulq_n_f32(br, t0[r]));
+                corr1 = vaddq_f32(corr1, vmulq_n_f32(br, t1[r]));
             }
+            vst1q_f32(out0 + ni, vsubq_f32(vld1q_f32(base0 + ni), corr0));
+            vst1q_f32(out1 + ni, vsubq_f32(vld1q_f32(base1 + ni), corr1));
+        }
+        for (; ni < n; ++ni) {
+            float corr0 = t0[0] * b[ni], corr1 = t1[0] * b[ni];
+            for (uint32_t r = 1; r < 8; ++r) {
+                float br = b[(size_t)r * n + ni];
+                corr0 += t0[r] * br;
+                corr1 += t1[r] * br;
+            }
+            out0[ni] = base0[ni] - corr0;
+            out1[ni] = base1[ni] - corr1;
+        }
+    }
+    for (; mi < m; ++mi) {
+        float t[8];
+        for (uint32_t r = 0; r < 8; ++r)
+            t[r] = alpha * tmp[(size_t)mi * 8u + r];
+        float *out = real_out + (size_t)mi * n;
+        const float *base = first_term ? public_out + (size_t)mi * n : out;
+        uint32_t ni = 0;
+        for (; ni + 3u < n; ni += 4u) {
+            float32x4_t corr = vmulq_n_f32(vld1q_f32(b + ni), t[0]);
+            for (uint32_t r = 1; r < 8; ++r)
+                corr = vaddq_f32(corr, vmulq_n_f32(vld1q_f32(b + (size_t)r * n + ni), t[r]));
+            vst1q_f32(out + ni, vsubq_f32(vld1q_f32(base + ni), corr));
+        }
+        for (; ni < n; ++ni) {
+            float corr = t[0] * b[ni];
+            for (uint32_t r = 1; r < 8; ++r)
+                corr += t[r] * b[(size_t)r * n + ni];
+            out[ni] = base[ni] - corr;
         }
     }
 }
@@ -1230,6 +1119,12 @@ static TEE_Result restore_linear(const struct llm_tz_ffn_tensor_meta *tm,
         public_size != (uint64_t)m * tm->n * sizeof(float) ||
         real_size != (uint64_t)m * tm->n * sizeof(float)) {
         return LLM_TZ_ERR_BAD_SHAPE;
+    }
+
+    if (tm->factor_mode == LLM_TZ_FFN_FACTOR_MODE_ORIGINAL) {
+        if (real_out != public_out)
+            TEE_MemMove(real_out, public_out, real_size);
+        return TEE_SUCCESS;
     }
 
     tmp = TEE_Malloc((size_t)m * tm->rank * sizeof(float), 0);

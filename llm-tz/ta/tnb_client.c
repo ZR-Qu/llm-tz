@@ -84,6 +84,8 @@ TEE_Result llm_tz_tnb_get_caps(struct llm_tz_tnb_client *session, uint32_t types
 	caps.max_templates = 0;
 	caps.max_tensors = core_caps.max_tensors;
 	caps.reserved[0] = core_caps.reserved[0];
+    caps.reserved[1] = PTA_TNB_GEMM_M_MAX;
+    caps.reserved[2] = PTA_TNB_GEMM_A_MAX;
 	TEE_MemMove(params[0].memref.buffer, &caps, sizeof(caps));
 	params[0].memref.size = sizeof(caps);
 	return TEE_SUCCESS;
@@ -142,6 +144,9 @@ TEE_Result llm_tz_tnb_get_profile(struct llm_tz_tnb_client *session, uint32_t ty
     out.close_mmu_ticks = batch.close_mmu_ticks;
     out.close_clear_ticks = batch.close_clear_ticks;
     out.close_restore_ticks = batch.close_restore_ticks;
+    out.config_ticks = batch.config_ticks;
+    out.input_ticks = batch.input_ticks;
+    out.output_ticks = batch.output_ticks;
 
 
 	out.version = TNB_TA_PROFILE_VERSION;
@@ -344,7 +349,7 @@ TEE_Result llm_tz_tnb_begin_registered(struct llm_tz_tnb_client *client,
     TEE_Result res;
 
     params[0].memref.buffer = (void *)batch;
-    params[0].memref.size = sizeof(*batch);
+    params[0].memref.size = sizeof(*batch) + (size_t)batch->count * sizeof(batch->job[0]);
     for (uint32_t i = 0; i < 3; i++)
         params[i + 1].value.a = handles[i];
     res = core_invoke(client, PTA_TNB_CMD_PREPARE_REGISTERED_BATCH,
@@ -368,7 +373,7 @@ TEE_Result llm_tz_tnb_group(struct llm_tz_tnb_client *client, uint32_t first,
     TEE_Param params[4] = { 0 };
     TEE_Result res;
 
-    if (!count || count > PTA_TNB_GEMM_MAX_JOBS || !m || m > PTA_TNB_GEMM_M_MAX ||
+    if (!count || count > PTA_TNB_GEMM_GROUP_MAX_JOBS || !m || m > PTA_TNB_GEMM_M_MAX ||
         !failure || !failed_job)
         return TEE_ERROR_BAD_PARAMETERS;
     *failed_job = first;

@@ -158,6 +158,9 @@ static TEE_Result get_profile(struct tnb_session *session, uint32_t types,
     out.close_mmu_ticks = batch.close_mmu_ticks;
     out.close_clear_ticks = batch.close_clear_ticks;
     out.close_restore_ticks = batch.close_restore_ticks;
+    out.config_ticks = batch.config_ticks;
+    out.input_ticks = batch.input_ticks;
+    out.output_ticks = batch.output_ticks;
 
 
 	out.version = TNB_TA_PROFILE_VERSION;
@@ -283,7 +286,7 @@ static TEE_Result generic_begin(struct tnb_session *session, uint32_t types,
                                TEE_Param params[4])
 {
     struct tnb_ta_batch request = { 0 };
-    struct pta_tnb_gemm_batch descriptor = { 0 };
+    struct { uint32_t count, reserved; struct pta_tnb_gemm_job job[TNB_TA_MAX_JOBS]; } descriptor = { 0 };
     TEE_Param call[4] = { 0 };
     TEE_Result res;
     uint32_t i;
@@ -310,7 +313,8 @@ static TEE_Result generic_begin(struct tnb_session *session, uint32_t types,
         descriptor.job[i].b_offset = request.job[i].b_offset;
     }
     call[0].memref.buffer = &descriptor;
-    call[0].memref.size = sizeof(descriptor);
+    call[0].memref.size = sizeof(struct pta_tnb_gemm_batch) +
+        (size_t)descriptor.count * sizeof(descriptor.job[0]);
     call[1] = params[1]; call[2] = params[2]; call[3] = params[3];
     res = core_invoke(session, PTA_TNB_CMD_PREPARE_REGISTERED_BATCH, types, call);
     if (res)

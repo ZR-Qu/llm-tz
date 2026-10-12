@@ -39,10 +39,6 @@ from obfuscate_protected_linear import q8_0_dequant, q8_0_quant
 TARGET_BLOCKS = (0, 13, 27)
 GROUP_SIZE = 32
 CHANNELS = 2048
-SUPPORTED_WO_PROFILES = {
-    (2048, 2048): (2048, 2048),
-    (4096, 2560): (2560, 4096),
-}
 MODE = "group_orthogonal_mix"
 
 
@@ -110,13 +106,11 @@ def derive_policy_binding(policy_id: str) -> bytes:
 
 
 def orthmix_profile(shape: tuple[int, int]) -> tuple[int, int]:
-    profile = SUPPORTED_WO_PROFILES.get(shape)
-    if profile is None:
-        raise Stage2Error(
-            f"unsupported logical W_O shape {list(shape)}; expected one of "
-            f"{[list(value) for value in SUPPORTED_WO_PROFILES]}"
-        )
-    return profile
+    channels, output = shape
+    if not (0 < channels <= 4096 and channels % GROUP_SIZE == 0 and
+            output > 0 and output % 32 == 0):
+        raise Stage2Error(f"unsupported logical W_O shape {list(shape)}")
+    return output, channels
 
 
 def find_target_tensors(reader: GGUFReader, blocks: tuple[int, ...]) -> dict[int, object]:

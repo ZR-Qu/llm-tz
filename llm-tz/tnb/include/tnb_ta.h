@@ -66,7 +66,7 @@ struct tnb_ta_batch {
 #define TNB_TA_CAP_FFN_WEIGHT_SLOTS (1u << 18)
 #define TNB_TA_CAP_GENERIC_GEMM (1u << 19)
 
-#define TNB_TA_PROFILE_VERSION 9
+#define TNB_TA_PROFILE_VERSION 10
 
 struct tnb_ta_profile {
 	uint32_t version;
@@ -121,6 +121,9 @@ struct tnb_ta_profile {
     uint64_t close_mmu_ticks;
     uint64_t close_clear_ticks;
     uint64_t close_restore_ticks;
+    uint64_t config_ticks;
+    uint64_t input_ticks;
+    uint64_t output_ticks;
 
 
 };
@@ -164,6 +167,7 @@ struct tnb_ta_caps {
 	uint32_t core_abi_version;
 	uint32_t max_templates;
 	uint32_t max_tensors;
+	/* Core build ID, GEMM maximum rows, GEMM input capacity in bytes. */
 	uint32_t reserved[3];
 };
 

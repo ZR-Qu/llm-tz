@@ -565,8 +565,7 @@ static bool llm_tz_tnb_get_linear_weight(
         total_n = 0;
         for (const auto &segment : n_segments) {
             if (!segment.size_n) continue;
-            if (scale_index >= scale_grid->second.size() ||
-                scales.size() >= LLM_TZ_TNB_MAX_SCALE_SEGMENTS) {
+            if (scale_index >= scale_grid->second.size()) {
                 return false;
             }
             scales.push_back({(uint32_t)segment.size_n, scale_grid->second[scale_index++]});
@@ -1083,10 +1082,17 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 return GGML_STATUS_FAILED;
             }
             float * output = (float *) get_tensor_real_ptr(dst);
+            // Align full host batches to Layer's hardware row chunks.
+            const uint32_t batch_rows = llm_tz_client_tnb_batch_rows(
+                (uint32_t)llm_tz_ffn_down_block, llm_tz_ffn.m);
+            if (!batch_rows) {
+                llm_tz_tnb_reset(backend_ctx);
+                return GGML_STATUS_FAILED;
+            }
             for (uint32_t row = 0; row < llm_tz_ffn.m;
-                 row += LLM_TZ_TNB_MAX_BATCH_ROWS) {
+                 row += batch_rows) {
                 const uint32_t rows = std::min<uint32_t>(
-                    LLM_TZ_TNB_MAX_BATCH_ROWS, llm_tz_ffn.m - row);
+                    batch_rows, llm_tz_ffn.m - row);
                 if (llm_tz_tnb_run_chunk(
                         (uint32_t) llm_tz_ffn_down_block, rows,
                         llm_tz_ffn.x.data() + (size_t) row * llm_tz_ffn.input_k,
@@ -1105,10 +1111,9 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
             if (!backend_ctx->llm_tz_tnb_path_logged) {
                 fprintf(stderr,
-                        "LLM-TZ: TNB protected-linear full-model path active block=%d rows=%u chunks=%u\n",
+                        "LLM-TZ: TNB FFN path active block=%d rows=%u chunks=%u\n",
                         llm_tz_ffn_down_block, llm_tz_ffn.m,
-                        (llm_tz_ffn.m + LLM_TZ_TNB_MAX_BATCH_ROWS - 1) /
-                            LLM_TZ_TNB_MAX_BATCH_ROWS);
+                        (llm_tz_ffn.m + batch_rows - 1) / batch_rows);
                 backend_ctx->llm_tz_tnb_path_logged = true;
             }
             llm_tz_tnb_reset(backend_ctx);

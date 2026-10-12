@@ -271,10 +271,10 @@ static int parse_ffn_meta_json(const char *json, struct llm_tz_ffn_meta *meta, u
     if (json_get_string(json, "swiglu_node", meta->swiglu_node, sizeof(meta->swiglu_node)) != 0) {
         return -1;
     }
-    if (json_get_string(json, "secret_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
+    if (meta->rank && json_get_string(json, "secret_bin_sha256", sha_hex, sizeof(sha_hex)) != 0) {
         return -1;
     }
-    if (parse_sha256_hex(sha_hex, meta->data_sha256) != 0) {
+    if (meta->rank && parse_sha256_hex(sha_hex, meta->data_sha256) != 0) {
         return -1;
     }
 
@@ -328,7 +328,7 @@ static int parse_ffn_meta_json(const char *json, struct llm_tz_ffn_meta *meta, u
                 tm->fm_recipe[term].b_index = b_indices[term];
                 tm->fm_recipe[term].alpha = alphas[term];
             }
-        } else {
+        } else if (tm->factor_mode != LLM_TZ_FFN_FACTOR_MODE_ORIGINAL) {
             if (json_get_u64_from(p, "a_offset", &tm->a_offset) != 0 ||
                 json_get_u64_from(p, "a_bytes", &tm->a_bytes) != 0 ||
                 json_get_u64_from(p, "b_offset", &tm->b_offset) != 0 ||
@@ -807,19 +807,19 @@ static int provision_ffn_meta(const struct llm_tz_ffn_meta *meta, const char *bi
     uint32_t offset = 0;
     int rc = -1;
 
-    bin = fopen(bin_path, "rb");
-    if (!bin) {
+    bin = bin_path ? fopen(bin_path, "rb") : NULL;
+    if (bin_path && !bin) {
         perror(bin_path);
         return -1;
     }
     chunk = (uint8_t *)malloc(chunk_size);
     if (!chunk) {
-        fclose(bin);
+        if (bin) fclose(bin);
         return -1;
     }
     if (open_session(&ctx, &sess) != 0) {
         free(chunk);
-        fclose(bin);
+        if (bin) fclose(bin);
         return -1;
     }
 
@@ -863,7 +863,7 @@ static int provision_ffn_meta(const struct llm_tz_ffn_meta *meta, const char *bi
         goto out;
     }
 
-    printf("provisioned protected-linear block %u rank=%u (%llu bytes)\n",
+    printf("provisioned FFN block %u rank=%u (%llu factor bytes)\n",
            meta->block_index, meta->rank, (unsigned long long)meta->data_size_bytes);
     rc = 0;
 
@@ -871,7 +871,7 @@ out:
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
     free(chunk);
-    fclose(bin);
+    if (bin) fclose(bin);
     return rc;
 }
 
@@ -1263,12 +1263,19 @@ static int command_provision_ffn_bundle(const char *bundle_dir, size_t chunk_siz
 
         if (json_get_u64(cursor, "block_index", &block_index) != 0 ||
             block_index >= LLM_TZ_MAX_FFN_BLOCKS ||
-            parse_ffn_meta_json(cursor, &meta, (uint32_t)block_index) != 0 ||
-            json_get_string(cursor, "secret_file", secret_file, sizeof(secret_file)) != 0) {
+            parse_ffn_meta_json(cursor, &meta, (uint32_t)block_index) != 0) {
             fprintf(stderr, "failed to parse block in bundle manifest: %s\n", manifest_path);
             goto out;
         }
-        if (path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
+        if (!meta.rank) {
+            if (provision_ffn_meta(&meta, NULL, chunk_size) != 0)
+                goto out;
+            n_blocks++;
+            cursor++;
+            continue;
+        }
+        if (json_get_string(cursor, "secret_file", secret_file, sizeof(secret_file)) != 0 ||
+            path_join(secret_path, sizeof(secret_path), bundle_dir, secret_file) != 0 ||
             file_size_u64(secret_path, &secret_size) != 0) {
             goto out;
         }
@@ -1302,6 +1309,8 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
     struct llm_tz_runner_auth_key auth_key;
     char mode[64];
     const char *orthmix_section;
+    const char *act_section;
+    int act_disabled;
     char *json;
     int did_any = 0;
     int rc = -1;
@@ -1379,7 +1388,13 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
         goto out;
     }
 
-    if (verify_policy_file_hash(json, policy_dir, "act_group_perm_manifest", "act_group_perm_manifest_sha256") != 0) {
+    act_section = find_json_key(json, "activation_group_permutation");
+    act_disabled = act_section &&
+        json_get_string(act_section, "scheme", mode, sizeof(mode)) == 0 &&
+        strcmp(mode, "disabled") == 0 &&
+        json_get_empty_array(act_section, "blocks") == 0;
+    if (!act_disabled &&
+        verify_policy_file_hash(json, policy_dir, "act_group_perm_manifest", "act_group_perm_manifest_sha256") != 0) {
         goto out;
     }
     if (parse_policy_binding_json(json, &binding) != 0 ||
@@ -1403,7 +1418,7 @@ static int command_provision_policy(const char *policy_path, size_t chunk_size)
         }
         did_any = 1;
     }
-    if (path_exists(act_group_manifest_path)) {
+    if (!act_disabled && path_exists(act_group_manifest_path)) {
         if (command_provision_act_group_perm_bundle(
                 secret_dir, chunk_size,
                 policy_declares_null_activation_group_permutation(json)) != 0) {
@@ -2013,8 +2028,7 @@ static int orthmix_profile_supported(uint64_t channels, uint64_t group_size,
                                      uint64_t n_groups)
 {
     return group_size == LLM_TZ_ACT_ORTHMIX_GROUP_SIZE &&
-           (channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B ||
-            channels == LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B) &&
+           llm_tz_orthmix_channels(channels) &&
            n_groups == channels / group_size;
 }
 
