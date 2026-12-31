@@ -24,7 +24,7 @@ git submodule update --init --recursive
 
 ## 更新子模块
 
-日常同步使用主仓库记录的版本。升级平台源码时，加上 --remote 获取两个子模块各自 develop 分支的最新提交
+日常同步使用主仓库记录的版本。升级平台源码时，加上 --remote 获取两个子模块各自 llm-tz-tnb 分支的最新提交
 
 ```bash
 git submodule update --remote -- platform/optee_os platform/driver-npu
