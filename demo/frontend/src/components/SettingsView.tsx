@@ -90,7 +90,7 @@ export function SettingsView({
             </div>
             <div className="space-y-2 text-sm">
               <SettingRow label="Policy Binding" value={status?.policy_binding || "Configured"} />
-              <SettingRow label="RKNPU Measurement" value={status?.rknpu_measurement || "Configured"} />
+              <SettingRow label="RKNPU Session" value={status?.rknpu_measurement || "Configured"} />
               <SettingRow label="TA Restore" value={status?.ta_secret_restore || "Configured"} />
               <SettingRow label="Protected FFN Blocks" value={String(status?.protected_ffn_blocks ?? "-")} />
               <SettingRow label="Activation Group Blocks" value={String(status?.activation_group_blocks ?? "-")} />

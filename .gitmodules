@@ -1,8 +1,8 @@
 [submodule "platform/optee_os"]
 	path = platform/optee_os
 	url = https://github.com/ZR-Qu/optee_os.git
-	branch = llm-tz-tnb
+	branch = develop
 [submodule "platform/driver-npu"]
 	path = platform/driver-npu
 	url = https://github.com/ZR-Qu/driver-npu.git
-	branch = llm-tz-tnb
+	branch = develop

@@ -1,21 +1,15 @@
-# RKNPU驱动部署文档
+# RKNPU 驱动部署文档
 
-本文说明如何为LLM-TZ编译和部署REE-side RKNPU driver
+LLM-TZ 在 REE 侧使用外置 RKNPU 驱动模块。为避免运行中替换驱动导致系统崩溃，安装模块后须重启开发板
 
-采用外置模块冷部署
+编译前检查内核和设备树
 
-注意：热替换驱动将导致板端崩溃
-
-TNB还要求目标kernel和DTB包含平台前置修改：
-1. 导出`iommu_get_dma_cookie()`
-
-2. 在`0x30000000`预留32MiB OP-TEE内存
-
-只替换`rknpu.ko`不足以补齐这两项修改
+1. 目标内核导出 iommu_get_dma_cookie 符号
+2. 设备树文件 DTB 为 OP-TEE 预留完整的安全内存，地址范围与固件配置一致
 
 ## 1. 准备驱动源码
 
-设置目录和目标kernel版本：
+设置仓库目录和目标内核版本
 
 ```bash
 export RK_LLAMA_DIR="<rk-llama.cpp-dir>"
@@ -25,19 +19,18 @@ export KBUILD="/lib/modules/$KREL/build"
 export MODDIR="/lib/modules/$KREL/kernel/drivers/rknpu"
 ```
 
-在主仓库中获取子模块，并检查驱动源码：
+在主仓库中获取子模块，并检查驱动源码
 
 ```bash
 git -C "$RK_LLAMA_DIR" submodule update --init --recursive -- platform/driver-npu
 test -f "$KERNEL_DIR/drivers/rknpu/Makefile"
 ```
 
-内核子模块包含平台修改和RKNPU驱动。需要使用其他内核源码时，可将`KERNEL_DIR`设为对应目录。
-子模块版本管理见[`platform/README.md`](../platform/README.md)。
+使用其他内核源码时，将 KERNEL_DIR 设为对应目录。子模块同步方式见[平台源码说明](../platform/README.md)
 
-## 2. 确认目标kernel
+## 2. 确认目标内核
 
-目标kernel image、Headers和DTB应已安装，`KBUILD`必须指向`$KREL`对应的构建目录：
+目标内核镜像、头文件和 DTB 应已安装。KBUILD 必须指向 KREL 对应的构建目录
 
 ```bash
 uname -r
@@ -46,21 +39,24 @@ readlink -f "$KBUILD"
 grep '^CONFIG_ROCKCHIP_RKNPU=' "$KBUILD/.config"
 ```
 
-应使用`CONFIG_ROCKCHIP_RKNPU=m`。目标kernel须导出`iommu_get_dma_cookie()`，对应DTB须从`0x30000000`开始预留32MiB OP-TEE内存。相关修改位于子模块的`drivers/iommu/dma-iommu.c`和`arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dts`。
+确认内核已启用 CONFIG_ROCKCHIP_RKNPU=m
 
-完整kernel和DTB的构建、安装方式取决于目标系统镜像
+ROCK 5B 设备树预留的安全内存小于 OP-TEE 的 RK3588 默认配置
 
-## 3. 编译RKNPU模块
+| 配置来源 | 安全内存起始地址 | 容量 / MiB |
+| --- | --- | ---: |
+| OP-TEE 的 RK3588 平台配置 | 0x30000000 | 64 |
+| 内核设备树 rk3588-rock-5b.dts | 0x30000000 | 32 |
 
-清理旧kernel的构建产物：
+部署到 ROCK 5B Plus 时，核对该板实际加载的 DTB 与 OP-TEE 构建输出 conf.mk 中的安全内存、共享内存范围。核对步骤见 [TNB 部署文档第 3 节](./TNB部署文档.md#3-确认目标固件区域)
+
+## 3. 编译 RKNPU 模块
 
 ```bash
 make -C "$KBUILD" \
   M="$KERNEL_DIR/drivers/rknpu" \
   clean
 ```
-
-使用目标kernel Headers编译：
 
 ```bash
 make -C "$KBUILD" \
@@ -70,9 +66,7 @@ make -C "$KBUILD" \
   -j"$(nproc)"
 ```
 
-`EXTRA_CFLAGS`用于解析完整kernel tree中的私有header。缺少该参数时将找不到`drivers/devfreq/governor.h`
-
-检查模块版本：
+检查模块版本
 
 ```bash
 export RKNPU_MODULE="$KERNEL_DIR/drivers/rknpu/rknpu.ko"
@@ -81,11 +75,11 @@ test -f "$RKNPU_MODULE"
 /sbin/modinfo "$RKNPU_MODULE" | grep -E 'version|srcversion|vermagic'
 ```
 
-`vermagic`必须与`$KREL`一致，不一致时不能部署
+确认模块的 vermagic 与目标内核版本 KREL 一致后再部署
 
 ## 4. 冷部署模块
 
-当前测试环境使用压缩模块`rknpu.ko.xz`。先保存目标kernel自带模块：
+测试板使用压缩模块 rknpu.ko.xz。首次安装前先备份原模块，后续更新时保留这份备份
 
 ```bash
 export INSTALLED_MODULE="$MODDIR/rknpu.ko.xz"
@@ -97,7 +91,7 @@ if [ ! -e "$STOCK_BACKUP" ]; then
 fi
 ```
 
-压缩并安装新模块：
+压缩并安装新模块
 
 ```bash
 xz -c "$RKNPU_MODULE" > /tmp/rknpu.ko.xz
@@ -105,14 +99,14 @@ sudo install -m 0644 /tmp/rknpu.ko.xz "$INSTALLED_MODULE"
 sudo depmod -a "$KREL"
 ```
 
-检查磁盘上的模块：
+检查磁盘上的模块
 
 ```bash
 /sbin/modinfo "$INSTALLED_MODULE" | grep -E 'version|srcversion|vermagic'
 /sbin/modinfo -k "$KREL" -n rknpu
 ```
 
-不要在旧kernel中加载为新kernel编译的模块。确认启动配置后重启：
+确认启动配置将选择目标内核后重启，避免在旧内核中加载新模块
 
 ```bash
 sudo sed -n '1,240p' /boot/extlinux/extlinux.conf
@@ -121,7 +115,7 @@ sudo reboot
 
 ## 5. 验证驱动加载
 
-重启后确认运行kernel和模块：
+重启后确认运行中的内核和模块
 
 ```bash
 uname -r
@@ -130,13 +124,13 @@ uname -r
 lsmod | grep rknpu
 ```
 
-模块未自动加载时执行：
+模块未自动加载时，手动加载驱动
 
 ```bash
 sudo modprobe rknpu
 ```
 
-检查日志：
+检查日志
 
 ```bash
 sudo dmesg | \
@@ -144,24 +138,22 @@ sudo dmesg | \
   tail -100
 ```
 
-不能出现`Invalid module format`、`Unknown symbol iommu_get_dma_cookie`或`probe failed`
+日志中不应出现 Invalid module format、Unknown symbol iommu_get_dma_cookie 或 probe failed
 
-## 6. 验证普通NPU计算
+## 6. 验证普通 NPU 计算
 
-先验证不依赖LLM-TZ policy的REE侧矩阵乘：
+先验证不依赖 LLM-TZ 策略的 REE 侧矩阵乘
 
 ```bash
 make -C "$RK_LLAMA_DIR/tools/tnb" matmul
 "$RK_LLAMA_DIR"/tools/tnb/matmul
 ```
 
-预期输出以`PASS: INT8`开头。普通NPU计算失败时不要继续provision驱动测量基线
+预期输出以 PASS: INT8 开头。普通 NPU 计算失败时，先检查并修复 RKNPU 驱动部署
 
-## 7. Provision驱动测量基线
+## 7. 诊断 RKNPU 受保护会话
 
-每次重新编译驱动或更换kernel后，都要对实际加载的REE-side RKNPU driver重新测量并写入TA secure storage。同一kernel和同一模块未变化时不需要重复执行
-
-构建session测试程序：
+诊断程序检查会话状态转换是否正常，以及会话激活后驱动能否拒绝其他进程提交的 NPU 任务
 
 ```bash
 mkdir -p "$KERNEL_DIR/build-tools"
@@ -170,30 +162,21 @@ gcc -Wall -Wextra -O2 \
   "$KERNEL_DIR/tools/rknpu_llmtz_prepare_test.c"
 ```
 
-完成LLM-TZ runtime部署并确认没有其他NPU任务后执行：
+运行诊断程序
 
 ```bash
-TESTER="$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test" \
-HOST="/opt/llm-tz/bin/llm_tz_host" \
-TEEC_LIB_DIR="/opt/llm-tz/lib" \
-bash "$KERNEL_DIR/tools/llmtz-provision-rknpu.sh"
+"$KERNEL_DIR/build-tools/rknpu_llmtz_prepare_test"
 ```
 
-该脚本验证`PREPARE_SESSION→GET_MEASUREMENT→ACTIVATE_SESSION→CLOSE_SESSION`状态机、非owner提交拦截和重复测量一致性，然后将本次模块的代码段SHA-256写入TA secure storage
-
-成功输出应包含：
+预期输出
 
 ```text
 PREPARE_SESSION test passed
-provisioning RKNPU measurement baseline:
-provisioned RKNPU measurement baseline
 ```
 
-不能复制其他kernel或其他模块的measurement值
+## 8. 验证 TNB 推理
 
-## 8. 验证TNB推理
-
-当前TNB推理只适配Qwen3-1.7B：
+部署固件、Layer TA 和策略包后，填入 Qwen3-1.7B、4B 或 8B 对应的策略 ID
 
 ```bash
 "$RK_LLAMA_DIR"/tools/llm_tz_run.sh \
@@ -205,11 +188,11 @@ provisioned RKNPU measurement baseline
   -n 16
 ```
 
-日志应包含RKNPU measurement验证成功、LLM-TZ protection active和TNB direct registered-weight path
+日志应包含 RKNPU protected session active、LLM-TZ: protection active 和 TNB FFN path active
 
 ## 9. 回退模块
 
-新模块无法工作时，从可启动系统恢复与目标kernel匹配的原始模块：
+新模块无法工作时，进入可启动的系统，恢复与目标内核匹配的原始模块
 
 ```bash
 sudo cp -a "$STOCK_BACKUP" "$INSTALLED_MODULE"
@@ -217,26 +200,24 @@ sudo depmod -a "$KREL"
 sudo reboot
 ```
 
-不能使用其他kernel版本的`rknpu.ko`回退
-
 ## 10. 常见问题
 
-### `vermagic`不匹配
+### vermagic 不匹配
 
-确认`KBUILD`指向目标kernel Headers，清理旧产物后重新编译
+确认 KBUILD 指向目标内核的头文件和构建目录，清理旧产物后重新编译
 
-### 缺少`drivers/devfreq/governor.h`
+### 缺少 drivers/devfreq/governor.h
 
-编译命令必须包含`EXTRA_CFLAGS="-I$KERNEL_DIR/include"`
+编译命令必须包含 EXTRA_CFLAGS="-I$KERNEL_DIR/include"
 
-### `Unknown symbol iommu_get_dma_cookie`
+### Unknown symbol iommu_get_dma_cookie
 
-目标kernel未导出所需符号，需要重新构建并安装包含平台修改的kernel，不能通过强制加载模块解决
+目标内核未导出所需符号。重新构建并安装包含平台修改的内核后再部署模块
 
-### RKNPU measurement验证失败
+### RKNPU 受保护会话建立失败
 
-确认实际加载的新模块路径，然后重新执行第7节的measurement provisioning
+确认运行中的 RKNPU 驱动支持 PREPARE_SESSION 和 ACTIVATE_SESSION，并查看主机程序报告的 ioctl 错误
 
 ### 驱动正在使用
 
-停止所有NPU任务，采用冷部署并重启，不在运行中的kernel上热替换模块
+停止所有 NPU 任务，按冷部署步骤安装模块并重启。不要在运行中的内核上热替换模块

@@ -145,7 +145,7 @@ export default function App() {
         prev
           ? {
               ...prev,
-              rknpu_measurement: "Verified",
+              rknpu_measurement: "Active",
               ta_secret_restore: "Enabled",
               protected_inference: "On",
             }

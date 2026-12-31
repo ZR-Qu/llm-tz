@@ -40,7 +40,7 @@ export function StatusCard({ collapsed, status, trust, onToggle }: Props) {
         <div className="space-y-2 text-sm">
           <StatusRow label="TEE Session" value={status?.tee_session || "Configured"} />
           <StatusRow label="Policy Binding" value={status?.policy_binding || "Configured"} />
-          <StatusRow label="RKNPU Measurement" value={trust?.rknpu_measurement || status?.rknpu_measurement || "Configured"} />
+          <StatusRow label="RKNPU Session" value={trust?.rknpu_measurement || status?.rknpu_measurement || "Configured"} />
           <StatusRow label="TA Secret Restore" value={trust?.ta_secret_restore || status?.ta_secret_restore || "Configured"} />
           <StatusRow label="Protected Inference" value={trust?.protected_inference || status?.protected_inference || "Configured"} />
         </div>

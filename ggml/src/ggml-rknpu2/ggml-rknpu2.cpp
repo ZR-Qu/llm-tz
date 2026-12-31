@@ -38,6 +38,26 @@
 #ifdef GGML_RKNPU2_LLM_TZ
 static constexpr uint32_t LLM_TZ_TNB_MAX_FULL_MODEL_ROWS = 64;
 
+// SDK-reported buffer addresses; correlation metadata, not MMIO observations.
+struct tnb_ree_sample {
+    uint64_t sequence = 0, a = 0, b = 0, c = 0;
+    uint32_t a_size = 0, b_size = 0, c_size = 0;
+    int m = 0, k = 0, n = 0;
+    char node[96] = {};
+};
+static std::mutex tnb_ree_mutex;
+static tnb_ree_sample tnb_ree_last;
+
+static void tnb_ree_dump() {
+    std::lock_guard<std::mutex> lock(tnb_ree_mutex);
+    const auto &s = tnb_ree_last;
+    fprintf(stderr, "LLM-TZ: last successful REE core0: sequence=%llu node=%s M=%d K=%d N=%d SDK_A/B/C=0x%llx/0x%llx/0x%llx sizes=%u/%u/%u (SDK metadata, not execution proof)\n",
+            (unsigned long long)s.sequence, s.node, s.m, s.k, s.n,
+            (unsigned long long)s.a, (unsigned long long)s.b,
+            (unsigned long long)s.c, s.a_size, s.b_size, s.c_size);
+}
+
+
 static uint64_t llm_tz_backend_profile_get_x_ns;
 static uint64_t llm_tz_backend_profile_get_gate_ns;
 static uint64_t llm_tz_backend_profile_get_up_ns;
@@ -415,6 +435,27 @@ static std::vector<MatrixSegmentK> compute_k_segments(int K_op, int k_limit, int
     return segments;
 }
 
+#ifdef GGML_RKNPU2_LLM_TZ
+static bool tnb_weight_layout(const ggml_tensor *tensor) {
+    const char *enabled = std::getenv("LLM_TZ_TNB_REAL");
+    return enabled && std::strcmp(enabled, "1") == 0 &&
+        (std::strstr(tensor->name, ".ffn_gate.weight") ||
+         std::strstr(tensor->name, ".ffn_up.weight") ||
+         std::strstr(tensor->name, ".ffn_down.weight"));
+}
+
+static std::vector<MatrixSegmentK> tnb_k_segments(uint32_t k) {
+    std::vector<MatrixSegmentK> segments;
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < llm_tz_tnb_k_count(k); i++) {
+        uint32_t size = llm_tz_tnb_k_size(k, i);
+        segments.push_back({(int)offset, (int)size});
+        offset += size;
+    }
+    return segments;
+}
+#endif
+
 // --- Structs ---
 
 // RKNN buffer context
@@ -498,8 +539,12 @@ static bool llm_tz_tnb_get_linear_weight(
     if (pipeline->effective_k > 0) {
         k_limit = k_limit > 0 ? std::min(k_limit, pipeline->effective_k) : pipeline->effective_k;
     }
-    if (compute_k_segments(K, k_limit, pipeline->k_align).size() != 1) {
-        return false;
+    const auto k_segments = tnb_k_segments(K);
+    for (const auto &segment : k_segments) {
+        if (segment.size_k % pipeline->k_align ||
+            (k_limit > 0 && segment.size_k > k_limit)) {
+            return false;
+        }
     }
 
     const auto n_segments = compute_n_segments(N, config.active_cores, pipeline->n_align);
@@ -516,20 +561,19 @@ static bool llm_tz_tnb_get_linear_weight(
     scales.clear();
     size_t scale_index = 0;
     uint32_t total_n = 0;
-    for (const auto & segment : n_segments) {
-        if (segment.size_n == 0) {
-            continue;
+    for (size_t part = 0; part < k_segments.size(); part++) {
+        total_n = 0;
+        for (const auto &segment : n_segments) {
+            if (!segment.size_n) continue;
+            if (scale_index >= scale_grid->second.size()) {
+                return false;
+            }
+            scales.push_back({(uint32_t)segment.size_n, scale_grid->second[scale_index++]});
+            total_n += (uint32_t)segment.size_n;
         }
-        if (scale_index >= scale_grid->second.size() ||
-            scales.size() >= LLM_TZ_TNB_MAX_SCALE_SEGMENTS) {
-            return false;
-        }
-        scales.push_back({(uint32_t) segment.size_n, scale_grid->second[scale_index++]});
-        total_n += (uint32_t) segment.size_n;
+        if (total_n != (uint32_t)N) return false;
     }
-    if (scale_index != scale_grid->second.size() || total_n != (uint32_t) N) {
-        return false;
-    }
+    if (scale_index != scale_grid->second.size()) return false;
 
     *weight = allocation->second.mem->virt_addr;
     *weight_size = allocation->second.size;
@@ -659,17 +703,6 @@ static void llm_tz_tnb_reset(ggml_backend_rknpu_context * backend_ctx) {
     state.have_up = false;
 }
 
-static int llm_tz_tnb_fused_ffn_mode() {
-    const char * value = getenv("LLM_TZ_TNB_FUSED_FFN");
-    if (value && strcmp(value, "0") == 0) {
-        return 0;
-    }
-    if (value && strcmp(value, "2") == 0) {
-        return 2;
-    }
-    return 1;
-}
-
 static int llm_tz_tnb_run_chunk(
         uint32_t block_index, uint32_t rows, const float * input,
         const void * gate_weight, size_t gate_weight_size,
@@ -678,90 +711,16 @@ static int llm_tz_tnb_run_chunk(
         const std::vector<llm_tz_tnb_scale_segment> & up_scales,
         const void * down_weight, size_t down_weight_size,
         const std::vector<llm_tz_tnb_scale_segment> & down_scales,
-        float * output) {
-    llm_tz_tensor_handle x = 0;
-    llm_tz_tensor_handle gate = 0;
-    llm_tz_tensor_handle up = 0;
-    llm_tz_tensor_handle hidden = 0;
-    llm_tz_tensor_handle down = 0;
-    uint32_t x_generation = 0;
-    uint32_t gate_generation = 0;
-    uint32_t up_generation = 0;
-    uint32_t hidden_generation = 0;
-    uint32_t down_generation = 0;
-    const int fused_ffn_mode = llm_tz_tnb_fused_ffn_mode();
-    int rc = -1;
-
-    if (fused_ffn_mode) {
-        if (llm_tz_client_tnb_ffn_io(
-                (uint32_t) fused_ffn_mode, block_index, rows,
-                input,
-                gate_weight, gate_weight_size,
-                gate_scales.data(), (uint32_t) gate_scales.size(),
-                up_weight, up_weight_size,
-                up_scales.data(), (uint32_t) up_scales.size(),
-                down_weight, down_weight_size,
-                down_scales.data(), (uint32_t) down_scales.size(),
-                output, sizeof(float) * (size_t) rows * 2048) != 0) {
-            goto out;
-        }
-        rc = 0;
-        goto out;
-    }
-    if (llm_tz_client_tnb_import_f32(input, rows * 2048,
-                                     &x, &x_generation) != 0) {
-        goto out;
-    }
-    if (
-        llm_tz_client_tnb_matmul(x, x_generation,
-                                 gate_weight, gate_weight_size,
-                                 TNB_TA_TEMPLATE_LINEAR_2048X6144,
-                                 TNB_TA_MATMUL_FLAG_CHAIN_BEGIN,
-                                 &gate, &gate_generation) != 0 ||
-        llm_tz_client_tnb_matmul(x, x_generation,
-                                 up_weight, up_weight_size,
-                                 TNB_TA_TEMPLATE_LINEAR_2048X6144,
-                                 TNB_TA_MATMUL_FLAG_CHAIN_CONTINUE,
-                                 &up, &up_generation) != 0 ||
-        llm_tz_client_tnb_recover_swiglu(
-            block_index, rows, 2048, 6144,
-            x, x_generation, gate, gate_generation, up, up_generation,
-            gate_scales.data(), (uint32_t) gate_scales.size(),
-            up_scales.data(), (uint32_t) up_scales.size(),
-            &hidden, &hidden_generation) != 0 ||
-        llm_tz_client_tnb_matmul(hidden, hidden_generation,
-                                 down_weight, down_weight_size,
-                                 TNB_TA_TEMPLATE_LINEAR_6144X2048,
-                                 TNB_TA_MATMUL_FLAG_CHAIN_END,
-                                 &down, &down_generation) != 0 ||
-        llm_tz_client_tnb_recover_down(
-            block_index, rows, 6144, 2048,
-            hidden, hidden_generation, down, down_generation,
-            down_scales.data(), (uint32_t) down_scales.size(), 1,
-            output, sizeof(float) * (size_t) rows * 2048) != 0) {
-        goto out;
-    }
-    rc = 0;
-out:
-    if (rc != 0) {
-        (void) llm_tz_client_tnb_abort();
-    }
-    if (down && down_generation) {
-        (void) llm_tz_client_tnb_destroy(down, down_generation);
-    }
-    if (hidden && hidden_generation) {
-        (void) llm_tz_client_tnb_destroy(hidden, hidden_generation);
-    }
-    if (up && up_generation) {
-        (void) llm_tz_client_tnb_destroy(up, up_generation);
-    }
-    if (gate && gate_generation) {
-        (void) llm_tz_client_tnb_destroy(gate, gate_generation);
-    }
-    if (x && x_generation) {
-        (void) llm_tz_client_tnb_destroy(x, x_generation);
-    }
-    return rc;
+        float * output, uint32_t input_k) {
+    return llm_tz_client_tnb_ffn_io(
+        1, block_index, rows, input,
+        gate_weight, gate_weight_size,
+        gate_scales.data(), (uint32_t) gate_scales.size(),
+        up_weight, up_weight_size,
+        up_scales.data(), (uint32_t) up_scales.size(),
+        down_weight, down_weight_size,
+        down_scales.data(), (uint32_t) down_scales.size(),
+        output, sizeof(float) * (size_t) rows * input_k);
 }
 #endif
 
@@ -866,8 +825,8 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             if (ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU ||
                 !gate || !up || gate->type != GGML_TYPE_F32 ||
                 up->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) ||
-                !ggml_is_contiguous(up) || gate->ne[0] != 6144 ||
-                up->ne[0] != 6144 || gate->ne[1] <= 0 ||
+                !ggml_is_contiguous(up) || gate->ne[0] != llm_tz_ffn.hidden_n ||
+                up->ne[0] != llm_tz_ffn.hidden_n || gate->ne[1] <= 0 ||
                 gate->ne[1] > LLM_TZ_TNB_MAX_FULL_MODEL_ROWS ||
                 gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] ||
                 !llm_tz_ffn.have_gate || !llm_tz_ffn.have_up ||
@@ -1050,9 +1009,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 ggml_is_contiguous(src1) && pipeline->npu_type_a == rknpu2_configuration::NPU_TYPE_INT8 &&
                 pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8 &&
                 !pipeline->use_hadamard;
-            if (!valid_common || (llm_tz_ffn_gate_block >= 0 && (K != 2048 || N != 6144)) ||
-                (llm_tz_ffn_up_block >= 0 && (K != 2048 || N != 6144)) ||
-                (llm_tz_ffn_down_block >= 0 && (K != 6144 || N != 2048)) ||
+            if (!valid_common ||
                 (llm_tz_ffn.block_index >= 0 &&
                  llm_tz_ffn.block_index != (llm_tz_ffn_gate_block >= 0 ? llm_tz_ffn_gate_block :
                                              llm_tz_ffn_up_block >= 0 ? llm_tz_ffn_up_block :
@@ -1116,22 +1073,29 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
             if (!llm_tz_ffn.have_gate || !llm_tz_ffn.have_up ||
                 !llm_tz_ffn.tnb_gate_weight || !llm_tz_ffn.tnb_up_weight ||
-                llm_tz_ffn.input_k != 2048 || llm_tz_ffn.hidden_n != 6144 ||
+                llm_tz_ffn.input_k != (uint32_t) N || llm_tz_ffn.hidden_n != (uint32_t) K ||
                 llm_tz_ffn.m != (uint32_t) M ||
-                llm_tz_ffn.x.size() != (size_t) M * 2048 ||
+                llm_tz_ffn.x.size() != (size_t) M * llm_tz_ffn.input_k ||
                 dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
                 fprintf(stderr, "LLM-TZ: incomplete TNB linear state before %s\n", src0->name);
                 llm_tz_tnb_reset(backend_ctx);
                 return GGML_STATUS_FAILED;
             }
             float * output = (float *) get_tensor_real_ptr(dst);
+            // Align full host batches to Layer's hardware row chunks.
+            const uint32_t batch_rows = llm_tz_client_tnb_batch_rows(
+                (uint32_t)llm_tz_ffn_down_block, llm_tz_ffn.m);
+            if (!batch_rows) {
+                llm_tz_tnb_reset(backend_ctx);
+                return GGML_STATUS_FAILED;
+            }
             for (uint32_t row = 0; row < llm_tz_ffn.m;
-                 row += LLM_TZ_TNB_MAX_BATCH_ROWS) {
+                 row += batch_rows) {
                 const uint32_t rows = std::min<uint32_t>(
-                    LLM_TZ_TNB_MAX_BATCH_ROWS, llm_tz_ffn.m - row);
+                    batch_rows, llm_tz_ffn.m - row);
                 if (llm_tz_tnb_run_chunk(
                         (uint32_t) llm_tz_ffn_down_block, rows,
-                        llm_tz_ffn.x.data() + (size_t) row * 2048,
+                        llm_tz_ffn.x.data() + (size_t) row * llm_tz_ffn.input_k,
                         llm_tz_ffn.tnb_gate_weight,
                         llm_tz_ffn.tnb_gate_weight_size,
                         llm_tz_ffn.gate_scales,
@@ -1139,17 +1103,17 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                         llm_tz_ffn.tnb_up_weight_size,
                         llm_tz_ffn.up_scales,
                         weight, weight_size, scales,
-                        output + (size_t) row * 2048) != 0) {
+                        output + (size_t) row * llm_tz_ffn.input_k, llm_tz_ffn.input_k) != 0) {
+                    tnb_ree_dump();
                     llm_tz_tnb_reset(backend_ctx);
                     return GGML_STATUS_FAILED;
                 }
             }
             if (!backend_ctx->llm_tz_tnb_path_logged) {
                 fprintf(stderr,
-                        "LLM-TZ: TNB protected-linear full-model path active block=%d rows=%u chunks=%u\n",
+                        "LLM-TZ: TNB FFN path active block=%d rows=%u chunks=%u\n",
                         llm_tz_ffn_down_block, llm_tz_ffn.m,
-                        (llm_tz_ffn.m + LLM_TZ_TNB_MAX_BATCH_ROWS - 1) /
-                            LLM_TZ_TNB_MAX_BATCH_ROWS);
+                        (llm_tz_ffn.m + batch_rows - 1) / batch_rows);
                 backend_ctx->llm_tz_tnb_path_logged = true;
             }
             llm_tz_tnb_reset(backend_ctx);
@@ -1218,6 +1182,11 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             k_limit = (k_limit > 0) ? std::min(k_limit, pipeline->effective_k) : pipeline->effective_k;
         }
         auto all_k_segments = compute_k_segments(K_op, k_limit, pipeline->k_align);
+#ifdef GGML_RKNPU2_LLM_TZ
+        if (tnb_weight_layout(src0)) {
+            all_k_segments = tnb_k_segments(K_op);
+        }
+#endif
         auto all_n_segments = compute_n_segments(N, config.active_cores, alignment);
 
         std::vector<MatrixSegmentN> active_n_segments;
@@ -1418,13 +1387,36 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             // ========== 4. Running operation ==========
             // ==========================================
             {
+                std::vector<int> results(num_active_segments, RKNN_SUCC);
                 #pragma omp parallel for num_threads(num_active_segments)
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    int ret = rknn_matmul_run(matmul_ctxs[idx]->ctx);
-                    if (ret != RKNN_SUCC) {
-                        // Handle error
+                    results[idx] = rknn_matmul_run(matmul_ctxs[idx]->ctx);
+                }
+                // The implicit barrier joins every call before checking errors.
+                for (size_t idx = 0; idx < num_active_segments; idx++) {
+                    if (results[idx] != RKNN_SUCC) {
+                        fprintf(stderr, "RKNPU: matmul failed: node=%s core=%d M=%d K=%d N=%d ret=%d\n",
+                                node->name, active_n_segments[idx].core_id,
+                                M_op, K_seg_op, active_n_segments[idx].size_n, results[idx]);
+                        return GGML_STATUS_FAILED;
                     }
                 }
+#ifdef GGML_RKNPU2_LLM_TZ
+                // All rknn_matmul_run calls have joined and succeeded.
+                for (size_t idx = 0; idx < num_active_segments; idx++) {
+                    if (active_n_segments[idx].core_id != 0) continue;
+                    std::lock_guard<std::mutex> lock(tnb_ree_mutex);
+                    auto &s = tnb_ree_last;
+                    ++s.sequence;
+                    snprintf(s.node, sizeof(s.node), "%s", node->name);
+                    s.m = M_op; s.k = K_seg_op; s.n = active_n_segments[idx].size_n;
+                    s.a = mem_A_shared->phys_addr; s.a_size = mem_A_shared->size;
+                    s.b = matmul_ctxs[idx]->mem_B->phys_addr;
+                    s.b_size = matmul_ctxs[idx]->mem_B->size;
+                    s.c = mem_C_segments[idx]->phys_addr;
+                    s.c_size = mem_C_segments[idx]->size;
+                }
+#endif
             }
 
             // ===========================================
@@ -1931,6 +1923,16 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
 
         // Computing specific hardware segments
         auto k_segments = compute_k_segments(K_op, k_limit, pipeline->k_align);
+#ifdef GGML_RKNPU2_LLM_TZ
+        if (tnb_weight_layout(tensor)) {
+            GGML_ASSERT(!pipeline->use_hadamard && pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8);
+            k_segments = tnb_k_segments(K_op);
+            for (const auto &segment : k_segments) {
+                GGML_ASSERT(segment.size_k % pipeline->k_align == 0 &&
+                            (k_limit <= 0 || segment.size_k <= k_limit));
+            }
+        }
+#endif
         auto n_segments = compute_n_segments(N, config.active_cores, pipeline->n_align);
 
         std::vector<float> seg_fp32;
@@ -2159,7 +2161,7 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
                 ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU && src0 && src1 &&
                 src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
-                src0->ne[0] == 6144 && src1->ne[0] == 6144 &&
+                src0->ne[0] > 0 &&
                 src0->ne[1] > 0 &&
                 src0->ne[1] <= LLM_TZ_TNB_MAX_FULL_MODEL_ROWS &&
                 src0->ne[0] == src1->ne[0] && src0->ne[1] == src1->ne[1];

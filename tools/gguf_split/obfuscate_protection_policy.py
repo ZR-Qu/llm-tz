@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +32,6 @@ def read_gguf_attn_output_channels(model_path):
 
 
 def run_step(argv):
-    print("+ " + " ".join(str(x) for x in argv), flush=True)
     subprocess.run([str(x) for x in argv], check=True)
 
 
@@ -181,7 +181,7 @@ def main():
     parser.add_argument("--fm-terms", type=int, default=2)
     parser.add_argument("--channels", type=int, default=0, help="activation embedding channels; auto-detected from model if 0 (default)")
     parser.add_argument("--group-size", type=int, default=32, help="activation group permutation group size")
-    parser.add_argument("--protected-linear-seed", type=int, default=20260526)
+    parser.add_argument("--protected-linear-seed", type=int)
     parser.add_argument("--activation-seed", type=int, default=20260601)
     parser.add_argument("--keep-intermediate", action="store_true", help="keep the intermediate protected-linear GGUF")
     args = parser.parse_args()
@@ -201,6 +201,8 @@ def main():
 
     if args.model is None:
         raise SystemExit("model is required unless --policy-only is used")
+    if args.protected_linear_seed is None:
+        args.protected_linear_seed = secrets.randbits(64)
 
     skip_act = not args.act_blocks.strip()
     channels = None

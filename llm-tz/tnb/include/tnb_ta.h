@@ -9,82 +9,40 @@
 	{ 0x96d83ee6, 0x5ca4, 0x427e, \
 	  { 0xb3, 0xea, 0x90, 0xa7, 0x85, 0xd2, 0xe8, 0xa3 } }
 
-#define TNB_TA_ABI_VERSION 22
+#define TNB_TA_ABI_VERSION 28
 
 #define TNB_TA_CMD_GET_CAPS 0
-#define TNB_TA_CMD_SELFTEST 1
-#define TNB_TA_CMD_MATMUL 2
-#define TNB_TA_CMD_ABORT 3
-#define TNB_TA_CMD_DIAG_SINGLE_LINEAR 4
 #define TNB_TA_CMD_GET_PROFILE 5
-#define TNB_TA_CMD_BEGIN_FFN_SLOT 6
-#define TNB_TA_CMD_MATMUL_SLOT 7
+#define TNB_TA_CMD_GEMM_END 12
+#define TNB_TA_CMD_REGISTER_WEIGHT 13
+#define TNB_TA_CMD_REGISTERED_BEGIN 14
+#define TNB_TA_CMD_GEMM_GROUP 15
 
-#define TNB_TA_DIAG_SINGLE_INPUT_SIZE 2048u
-#define TNB_TA_DIAG_SINGLE_WEIGHT_SIZE 4194304u
-#define TNB_TA_DIAG_SINGLE_OUTPUT_SIZE 8192u
-
-#define TNB_TA_SELFTEST_FLAG_SECURE_PTE (1u << 0)
-#define TNB_TA_SELFTEST_FLAG_FULL_SECURITY (1u << 1)
-#define TNB_TA_SELFTEST_FLAG_DIRECT_PHYS (1u << 2)
-#define TNB_TA_SELFTEST_FLAG_TRACE_STEPS (1u << 3)
-#define TNB_TA_SELFTEST_FLAG_UNCACHED_COMMAND (1u << 4)
-#define TNB_TA_SELFTEST_FLAG_PREPARE_ONLY (1u << 5)
-#define TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT (1u << 6)
-#define TNB_TA_SELFTEST_FLAGS_MASK \
-	(TNB_TA_SELFTEST_FLAG_SECURE_PTE | \
-	 TNB_TA_SELFTEST_FLAG_FULL_SECURITY | \
-	 TNB_TA_SELFTEST_FLAG_DIRECT_PHYS | \
-	 TNB_TA_SELFTEST_FLAG_TRACE_STEPS | \
-	 TNB_TA_SELFTEST_FLAG_UNCACHED_COMMAND | \
-	 TNB_TA_SELFTEST_FLAG_PREPARE_ONLY | \
-	 TNB_TA_SELFTEST_FLAG_NONSECURE_WEIGHT)
-#define TNB_TA_TEMPLATE_LINEAR_2048X6144 2
-#define TNB_TA_TEMPLATE_LINEAR_6144X2048 3
-#define TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT (1u << 0)
-#define TNB_TA_MATMUL_FLAG_CHAIN_BEGIN (1u << 1)
-#define TNB_TA_MATMUL_FLAG_CHAIN_CONTINUE (1u << 2)
-#define TNB_TA_MATMUL_FLAG_CHAIN_END (1u << 3)
-#define TNB_TA_MATMUL_CHAIN_FLAGS \
-	(TNB_TA_MATMUL_FLAG_CHAIN_BEGIN | \
-	 TNB_TA_MATMUL_FLAG_CHAIN_CONTINUE | \
-	 TNB_TA_MATMUL_FLAG_CHAIN_END)
-#define TNB_TA_MATMUL_FLAGS_MASK \
-	(TNB_TA_MATMUL_FLAG_EXPORT_OUTPUT | TNB_TA_MATMUL_CHAIN_FLAGS)
-
-struct tnb_ta_matmul_request {
+#define TNB_TA_GEMM_W8A8 1u
+struct tnb_ta_gemm_request {
 	uint32_t version;
-	uint32_t template_id;
-	uint32_t flags;
-	uint32_t weight_cookie;
-	uint32_t reserved[4];
-};
-
-#define TNB_TA_FFN_WEIGHT_SLOT_COUNT 3
-#define TNB_TA_FFN_WEIGHT_SLOT_GATE 0
-#define TNB_TA_FFN_WEIGHT_SLOT_UP 1
-#define TNB_TA_FFN_WEIGHT_SLOT_DOWN 2
-
-struct tnb_ta_ffn_slot_request {
-	uint32_t version;
-	uint32_t weight_slot;
-	uint32_t weight_cookie;
-	uint32_t reserved[5];
-};
-
-struct tnb_ta_matmul_slot_request {
-	uint32_t version;
-	uint32_t template_id;
-	uint32_t flags;
-	uint32_t weight_slot;
-	uint32_t weight_cookie;
+	uint32_t mode;
+	uint32_t m;
+	uint32_t k;
+	uint32_t n;
 	uint32_t reserved[3];
 };
-#define TNB_TA_DEBUG_WORDS 76
 
-struct tnb_ta_selftest_request {
-	uint32_t flags;
-	uint32_t reserved[3];
+#define TNB_TA_MAX_JOBS 16u
+#define TNB_TA_GEMM_M_MAX 4u
+#define TNB_TA_GEMM_N_MIN 672u
+#define TNB_TA_GEMM_N_MAX 2048u
+#define TNB_TA_GEMM_N_ALIGN 32u
+#define TNB_TA_GEMM_B_MAX 4545536u
+struct tnb_ta_job {
+	struct tnb_ta_gemm_request gemm;
+	uint32_t b_index;
+	uint32_t b_offset;
+};
+struct tnb_ta_batch {
+	uint32_t count;
+	uint32_t reserved;
+	struct tnb_ta_job job[TNB_TA_MAX_JOBS];
 };
 
 #define TNB_TA_CAP_CALLER_BOUND (1u << 0)
@@ -106,8 +64,9 @@ struct tnb_ta_selftest_request {
 #define TNB_TA_CAP_DIAG_SINGLE_LINEAR (1u << 16)
 #define TNB_TA_CAP_PROFILE (1u << 17)
 #define TNB_TA_CAP_FFN_WEIGHT_SLOTS (1u << 18)
+#define TNB_TA_CAP_GENERIC_GEMM (1u << 19)
 
-#define TNB_TA_PROFILE_VERSION 4
+#define TNB_TA_PROFILE_VERSION 10
 
 struct tnb_ta_profile {
 	uint32_t version;
@@ -142,9 +101,34 @@ struct tnb_ta_profile {
 	uint64_t chain_ticks;
 	uint64_t chain_jobs;
 	uint64_t chain_rows;
+	uint64_t batch_calls;
+	uint64_t batch_ticks;
+	uint64_t batch_setup_ticks;
+	uint64_t batch_map_ticks;
+	uint64_t batch_cache_ticks;
+	uint64_t batch_cache_bytes;
+	uint64_t batch_map_pages;
+	uint64_t batch_register_calls;
+	uint64_t batch_register_ticks;
+	uint64_t batch_register_pages;
+	uint64_t batch_register_cache_bytes;
+    uint64_t group_calls;
+    uint64_t group_jobs;
+    uint64_t core_group_calls;
+    uint64_t core_group_jobs;
+    uint64_t begin_clear_ticks;
+    uint64_t begin_clean_ticks;
+    uint64_t close_mmu_ticks;
+    uint64_t close_clear_ticks;
+    uint64_t close_restore_ticks;
+    uint64_t config_ticks;
+    uint64_t input_ticks;
+    uint64_t output_ticks;
+
+
 };
 
-#define TNB_TA_FAILURE_VERSION 2
+#define TNB_TA_FAILURE_VERSION 6
 #define TNB_TA_FAILURE_CORE_COUNT 3
 
 enum tnb_ta_failure_phase {
@@ -173,6 +157,8 @@ struct tnb_ta_failure {
 	uint32_t core_data_addr[TNB_TA_FAILURE_CORE_COUNT];
 	struct tnb_trace last_success;
 	struct tnb_trace failure;
+	struct tnb_run_debug debug;
+    struct tnb_completed_step previous;
 };
 
 struct tnb_ta_caps {
@@ -181,25 +167,8 @@ struct tnb_ta_caps {
 	uint32_t core_abi_version;
 	uint32_t max_templates;
 	uint32_t max_tensors;
+	/* Core build ID, GEMM maximum rows, GEMM input capacity in bytes. */
 	uint32_t reserved[3];
-};
-
-struct tnb_ta_selftest {
-	uint32_t passed;
-	uint32_t core_state;
-	uint32_t stage;
-	uint32_t fault;
-	uint32_t npu_status;
-	uint32_t npu_raw_status;
-	uint32_t iommu_status[4];
-	uint32_t reserved[4];
-	uint32_t debug[TNB_TA_DEBUG_WORDS];
-	uint32_t mismatch_first;
-	uint32_t mismatch_last;
-	uint32_t mismatch_count;
-	uint32_t mismatch_sample_offset;
-	uint32_t mismatch_actual[4];
-	uint32_t mismatch_expected[4];
 };
 
 #endif

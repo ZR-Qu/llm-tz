@@ -1,57 +1,39 @@
-# TNB工具说明
-
-`tools/tnb/`包含TNB固件构建、链路诊断、NPU复位和command template采集工具
-
-TNB完整部署流程见[`docs-llmtz/TNB部署文档.md`](../../docs-llmtz/TNB部署文档.md)
+# TNB 工具说明
 
 ## 1. 工具分类
 
-| 文件 | 用途 | 使用场景 |
-|---|---|---|
-| `build.sh` | 构建包含TNB PTA的OP-TEE Core | TNB固件构建 |
-| `matmul.c` | 运行确定性REE侧RKNN矩阵乘并校验CPU结果 | NPU基础验证、测试数据生成 |
-| `chain.c` | 验证Gate/Up、SwiGLU、Down和输出恢复链 | TNB链路诊断 |
-| `reset.c` | 通过RKNPU ioctl复位NPU | TNB超时后的诊断恢复 |
-| `capture.sh` | 采集多NPU core的真实RKNPU任务 | command template重新采集 |
-| `inspect.py` | 解析capture、识别地址字段并生成模板 | command template审计 |
-| `test-chain.sh` | 固定开发环境的链路回归 | 开发回归 |
-| `test-full-model.sh` | 固定Qwen3-1.7B环境的完整模型回归 | 开发回归 |
+| 文件 | 用途 |
+| --- | --- |
+| build.sh | 构建包含 TNB PTA 的 OP-TEE Core |
+| matmul.c | 验证 NPU 矩阵乘法结果 |
+| reset.c | 复位 NPU |
+| capture.sh | 采集 RKNPU 命令 |
+| inspect.py | 解析并比较采集的命令 |
 
-
-## 2. 构建TNB OP-TEE
-
-`build.sh`默认使用`platform/optee_os`子模块，按当前RK3588 TNB内存参数构建OP-TEE Core。需要使用其他源码或输出目录时，可设置`OPTEE_ROOT`和`OPTEE_OUT`。
+## 2. 构建 TNB OP-TEE
 
 ```bash
 git submodule update --init --recursive -- platform/optee_os
 bash tools/tnb/build.sh
 ```
 
-默认输出位于`platform/optee_os/out/arm-plat-rockchip-v22-pgt40-dynshm/`下，包括`core/tee.bin`和`export-ta_arm64/`。设置`OPTEE_OUT`可更改输出目录。
+编译 Layer TA 和核对内存布局的步骤见 [TNB 部署文档](../../docs-llmtz/TNB部署文档.md)
 
 ## 3. 构建诊断工具
-
-构建REE侧矩阵乘和NPU复位工具：
 
 ```bash
 make -C tools/tnb matmul reset
 ```
 
-`chain`依赖已经构建的`build-llmtz/bin/libggml-rknpu2.so`：
-
-```bash
-make -C tools/tnb chain
-```
-
-清理生成文件：
+清理生成文件
 
 ```bash
 make -C tools/tnb clean
 ```
 
-## 4. 验证普通NPU矩阵乘
+## 4. 验证普通 NPU 矩阵乘法
 
-`matmul`通过REE侧RKNN接口执行INT8矩阵乘，并将NPU输出与CPU结果比较。它不经过Layer TA或TNB PTA，不能证明受保护推理链可用
+比较 NPU 与 CPU 的 INT8 矩阵乘法结果，验证驱动和 NPU 能否正常工作
 
 ```bash
 ./tools/tnb/matmul
@@ -59,100 +41,51 @@ make -C tools/tnb clean
 ./tools/tnb/matmul --small
 ```
 
-生成`chain`需要的测试输入和weight：
+## 5. TNB 模型推理
+
+部署固件、Layer TA 和驱动后，将 POLICY_ID 设为已导入的策略 ID
 
 ```bash
-mkdir -p /tmp/tnb-linear /tmp/tnb-linear-down
-./tools/tnb/matmul --dump /tmp/tnb-linear
-./tools/tnb/matmul --down --dump /tmp/tnb-linear-down
+tools/llm_tz_run.sh --policy-id "$POLICY_ID" --mode tee-tnb --prompt "Hello" -n 64
 ```
 
-## 5. 验证TNB FFN链
+日志出现 TNB FFN path active 表示 FFN 已进入 TNB 路径。模型维度须满足通用 W8A8 的分块和对齐要求
 
-`chain`通过`matmul_client`进入Layer TA，再由`tnb_core_client`调用TNB PTA。它使用诊断weight验证secure tensor权限、形状、生命周期和输出有效性，不验证模型精度
+## 6. 复位 NPU
 
-```bash
-sudo env \
-  LLM_TZ_POLICY="<policy.json>" \
-  LLM_TZ_META="<runtime_public.meta.json>" \
-  ./tools/tnb/chain --rows 2
-```
-
-重复完整FFN链：
-
-```bash
-sudo env \
-  LLM_TZ_POLICY="<policy.json>" \
-  LLM_TZ_META="<runtime_public.meta.json>" \
-  ./tools/tnb/chain --rows 1 --iterations 100
-```
-
-仅测试Gate/Up连续执行：
-
-```bash
-sudo env \
-  LLM_TZ_POLICY="<policy.json>" \
-  LLM_TZ_META="<runtime_public.meta.json>" \
-  ./tools/tnb/chain --forward-only --rows 1 --iterations 100
-```
-
-`--standalone-forward`会为每次forward执行独立的prepare、activate、run和close，用于区分连续chain状态与NPU所有权切换问题
-
-## 6. 复位NPU
-
-TNB硬件超时后，可在没有其他NPU client运行时执行：
+TNB 硬件超时后，先确认其他 NPU 客户端已退出，再运行复位工具
 
 ```bash
 sudo ./tools/tnb/reset
 ```
 
-该工具扫描`/dev/dri/renderD*`，找到RKNPU设备后调用`RKNPU_ACT_RESET`。TNB已经进入`LOCKED`状态时仍可能需要重启系统
+TNB 已进入 LOCKED 状态时，仍可能需要重启系统
 
-## 7. 采集command template
+## 7. 命令捕获
 
-`capture.sh`和`inspect.py`只用于重新生成或审计command template，不属于正常部署和推理流程
+capture.sh 和 inspect.py 用于采集和比较普通 RKNPU 命令，捕获和模板文件供离线分析
 
-前置条件：
+运行前须满足以下条件
 
-- REE-side RKNPU driver暴露`capture_id`模块参数和`task_capture`debugfs节点
-- 没有其他NPU任务运行
-- 已构建`tools/tnb/matmul`
+- REE 侧 RKNPU 驱动提供 capture_id 模块参数和 task_capture debugfs 节点
+- 没有其他 NPU 任务运行
+- 已构建 tools/tnb/matmul
 
-采集decode模板：
+采集普通 RKNPU 命令
 
 ```bash
 sudo ./tools/tnb/capture.sh "<output-dir>"
 ```
 
-采集其他batch行数：
+通过 TNB_CAPTURE_M 设置每批的行数，取值范围为 1 到 32
 
 ```bash
 sudo env TNB_CAPTURE_M="<rows>" \
   ./tools/tnb/capture.sh "<output-dir>"
 ```
 
-脚本会为不同NPU core采集任务，通过额外GEM移动IOVA，调用`inspect.py`识别input、weight和output地址字段，并输出模板header和`SHA256SUMS`
-
-单独比较capture：
+比较两次采集的命令
 
 ```bash
 python3 tools/tnb/inspect.py "<capture-a.bin>" "<capture-b.bin>"
-```
-
-command template发生变化时，必须重新审计允许变化的字段，不能直接把新capture作为可信模板
-
-## 8. 回归脚本
-
-`test-chain.sh`和`test-full-model.sh`包含固定文件hash、policy路径和实验参数，只用于复现当前开发环境，不作为通用部署入口
-
-普通用户验证TNB时应使用：
-
-```bash
-tools/llm_tz_run.sh \
-  --policy-id "<policy-id>" \
-  --mode tee-tnb \
-  --prompt hello \
-  --fit off \
-  --no-kv-offload \
-  -n 16
 ```

@@ -8,7 +8,7 @@ if [[ ! -f "$optee/Makefile" ]]; then
     printf '请运行 git -C "%s" submodule update --init --recursive -- platform/optee_os，或设置 OPTEE_ROOT。\n' "$repo" >&2
     exit 1
 fi
-out=${OPTEE_OUT:-$optee/out/arm-plat-rockchip-v22-pgt40-dynshm}
+out=${OPTEE_OUT:-"$optee/out/p3"}
 
 make -C "$optee" \
     O="$out" \
@@ -19,9 +19,9 @@ make -C "$optee" \
     CFG_CORE_ARM64_PA_BITS=48 \
     CFG_CORE_DYN_SHM=y \
     CFG_CORE_RESERVED_SHM=y \
-    CFG_TEE_RAM_VA_SIZE=8388608 \
-    CFG_CORE_HEAP_SIZE=4194304 \
-    CFG_PGT_CACHE_ENTRIES=40 \
+    CFG_TEE_RAM_VA_SIZE=33554432 \
+    CFG_CORE_HEAP_SIZE=16777216 \
+    CFG_PGT_CACHE_ENTRIES=128 \
     CFG_DRAM_BASE=0x00200000 \
     CFG_DRAM_SIZE=0xefe00000 \
     CFG_NSEC_DDR_1_BASE=0x100000000 \

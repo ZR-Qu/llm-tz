@@ -61,7 +61,7 @@ def extract_output(stdout: str) -> str:
 def parse_evidence(text: str) -> list[str]:
     evidence = []
     patterns = [
-        "RKNPU measurement verified",
+        "RKNPU protected session active",
         "TA secret restore gate",
         "enabled protected-linear",
         "enabled activation group",
@@ -78,11 +78,11 @@ def parse_evidence(text: str) -> list[str]:
 
 
 def parse_trust(text: str, protected_ffn_blocks: int, activation_group_blocks: int) -> TrustState:
-    verified = "Verified" if "RKNPU measurement verified" in text else "Configured"
+    session = "Active" if "RKNPU protected session active" in text else "Configured"
     restore = "Enabled" if "TA secret restore gate" in text else "Configured"
     protected = "On" if "protection active" in text else "Configured"
     return TrustState(
-        rknpu_measurement=verified,
+        rknpu_measurement=session,
         ta_secret_restore=restore,
         protected_inference=protected,
         protected_ffn_blocks=protected_ffn_blocks,

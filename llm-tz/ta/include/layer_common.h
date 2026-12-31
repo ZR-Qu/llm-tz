@@ -37,10 +37,9 @@
 #define LLM_TZ_CMD_OPEN_POLICY_SESSION_FINISH       28
 #define LLM_TZ_CMD_CLOSE_POLICY_SESSION             29
 #define LLM_TZ_CMD_PROVISION_RUNNER_AUTH_KEY        30
-#define LLM_TZ_CMD_PROVISION_RKNPU_MEASUREMENT      31
-#define LLM_TZ_CMD_VERIFY_RKNPU_MEASUREMENT         32
+/* Command IDs 31 and 32 are reserved. */
 #define LLM_TZ_CMD_GET_FFN_PROFILE                  33
-#define LLM_TZ_CMD_SEAL_PROVISIONING                34
+/* Command ID 34 is reserved. */
 #define LLM_TZ_CMD_PRELOAD_FFN_FM_SHAPES            35
 #define LLM_TZ_CMD_TNB_GET_CAPS                      36
 #define LLM_TZ_CMD_TNB_SELFTEST                      37
@@ -64,6 +63,9 @@
 #define LLM_TZ_CMD_ACT_FORWARD_ORTHMIX                55
 #define LLM_TZ_CMD_PROVISION_ACT_ORTHMIX_RUNTIME_META 56
 #define LLM_TZ_CMD_PREPARE_ACT_ORTHMIX_SESSION        57
+#define LLM_TZ_CMD_TNB_GENERIC_CHECK                 63
+#define LLM_TZ_CMD_TNB_GENERIC_PAIR_CHECK            64
+
 #define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_BEGIN          60
 #define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_CHECK         61
 #define LLM_TZ_CMD_TNB_SECURE_RAM_TEST_END           62
@@ -103,7 +105,7 @@ struct llm_tz_secure_ram_test_check {
 #define LLM_TZ_RUNNER_AUTH_DOMAIN_SIZE 16
 #define LLM_TZ_RUNNER_AUTH_VERSION 1
 #define LLM_TZ_RUNNER_AUTH_KEY_ID 1
-#define LLM_TZ_RKNPU_MEASUREMENT_VERSION 1
+#define LLM_TZ_RKNPU_UAPI_VERSION 1
 #define LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE 32
 #define LLM_TZ_FFN_TENSOR_COUNT 3
 #define LLM_TZ_MAX_FFN_BLOCKS 48
@@ -121,6 +123,10 @@ struct llm_tz_secure_ram_test_check {
 #define LLM_TZ_ACT_ORTHMIX_GROUP_SIZE 32u
 #define LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_1_7B 2048u
 #define LLM_TZ_ACT_ORTHMIX_CHANNELS_QWEN3_4B 4096u
+static inline int llm_tz_orthmix_channels(uint64_t channels)
+{
+    return channels && channels <= 4096u && channels % 32u == 0;
+}
 
 struct llm_tz_act_orthmix_runtime_meta {
     uint32_t version;
@@ -143,6 +149,7 @@ _Static_assert(sizeof(struct llm_tz_act_orthmix_runtime_meta) == 220,
 
 #define LLM_TZ_FFN_FACTOR_MODE_LOW_RANK 0
 #define LLM_TZ_FFN_FACTOR_MODE_FM       1
+#define LLM_TZ_FFN_FACTOR_MODE_ORIGINAL 2
 #define LLM_TZ_FFN_FM_MAX_SHAPES        4
 #define LLM_TZ_FFN_FM_MAX_TERMS         4
 
@@ -200,7 +207,7 @@ struct llm_tz_tnb_matmul_request {
 	uint32_t reserved;
 };
 
-#define LLM_TZ_TNB_FAILURE_VERSION 2
+#define LLM_TZ_TNB_FAILURE_VERSION 6
 #define LLM_TZ_TNB_FAILURE_CORE_COUNT 3
 
 struct llm_tz_tnb_failure {
@@ -220,13 +227,55 @@ struct llm_tz_tnb_failure {
     uint32_t core_data_addr[LLM_TZ_TNB_FAILURE_CORE_COUNT];
     struct tnb_trace last_success;
     struct tnb_trace failure;
+    struct tnb_run_debug debug;
+    struct tnb_completed_step previous;
 };
 
 #define LLM_TZ_TNB_MAX_SCALE_SEGMENTS 8
-#define LLM_TZ_TNB_MAX_BATCH_ROWS 10
+#define LLM_TZ_TNB_MAX_BATCH_ROWS 32
+/* K-major native weights. Segment starts align B to a page for N % 32 == 0. */
+#define LLM_TZ_TNB_K_TILE_MAX 6144u
+static inline uint32_t llm_tz_tnb_k_count(uint32_t k)
+{
+    return (k + LLM_TZ_TNB_K_TILE_MAX - 1) / LLM_TZ_TNB_K_TILE_MAX;
+}
+static inline uint32_t llm_tz_tnb_k_size(uint32_t k, uint32_t index)
+{
+    uint32_t count = llm_tz_tnb_k_count(k);
+    uint32_t base = k / count / 128 * 128;
+    uint32_t extra = k / 128 - base / 128 * count;
+    return base + (index < extra ? 128 : 0) + (index + 1 == count ? k % 128 : 0);
+}
+/* Common row bound for Gate/Up and all packed Down K partitions. */
+static inline uint32_t llm_tz_tnb_row_limit(uint32_t input_k, uint32_t hidden_n,
+                                          uint32_t max_rows, uint32_t input_capacity)
+{
+    uint32_t dims[2] = { input_k, hidden_n };
+    for (uint32_t i = 0; i < 2; i++)
+        for (uint32_t part = 0; part < llm_tz_tnb_k_count(dims[i]); part++) {
+            uint32_t limit = input_capacity / llm_tz_tnb_k_size(dims[i], part);
+            if (max_rows > limit)
+                max_rows = limit;
+        }
+    return max_rows;
+}
 struct llm_tz_tnb_scale_segment {
     uint32_t n;
     float scale;
+};
+
+#define LLM_TZ_CMD_TNB_GENERIC_FFN 65
+#define LLM_TZ_CMD_TNB_GENERIC_WEIGHTS 66
+#define LLM_TZ_CMD_TNB_REGISTERED_FFN 67
+/* F32 payload follows this header; public B supplied in three memrefs. */
+struct llm_tz_tnb_ffn_call {
+    uint32_t block_index, rows;
+    uint32_t gate_count, up_count, down_count;
+    uint32_t fail_step, fail_chunk;
+    uint32_t fail_job, cleanup_result;
+    uint32_t fail_m, fail_k, fail_n, fail_b, fail_offset;
+    struct llm_tz_tnb_failure fault;
+    /* This header is followed by Gate, Up, Down scales and the F32 payload. */
 };
 
 #define LLM_TZ_TNB_FFN_STAGE_GATE 1
@@ -386,6 +435,23 @@ struct llm_tz_ffn_profile {
     uint64_t tnb_direct_down_prep_us;
     uint64_t tnb_direct_down_us;
     uint64_t tnb_direct_restore_down_us;
+    uint64_t generic_calls;
+    uint64_t generic_total_us;
+    uint64_t generic_meta_us;
+    uint64_t generic_begin_us;
+    uint64_t generic_step_us;
+    uint64_t generic_quant_us;
+    uint64_t generic_swiglu_us;
+    uint64_t generic_down_us;
+    uint64_t generic_end_us;
+    uint64_t generic_xy_alloc_us;
+    uint64_t generic_chunk_alloc_us;
+    uint64_t generic_xy_wipe_us;
+    uint64_t generic_chunk_wipe_us;
+    uint64_t generic_dequant_us;
+    uint64_t generic_chunk_calls;
+    uint64_t generic_xy_bytes;
+    uint64_t generic_chunk_bytes;
 };
 
 struct llm_tz_act_perm_meta {
@@ -487,28 +553,6 @@ struct llm_tz_policy_auth_message {
     uint8_t runtime_meta_sha256[LLM_TZ_SHA256_SIZE];
     uint8_t session_instance_id[LLM_TZ_POLICY_SESSION_INSTANCE_SIZE];
     uint8_t nonce[LLM_TZ_POLICY_SESSION_NONCE_SIZE];
-};
-
-struct llm_tz_rknpu_measurement {
-    uint32_t version;
-    uint32_t flags;
-    uint8_t driver_session_id[LLM_TZ_RKNPU_DRIVER_SESSION_ID_SIZE];
-    uint32_t driver_version_code;
-    uint32_t reserved0;
-    uint64_t text_start;
-    uint64_t text_size;
-    uint8_t text_sha256[LLM_TZ_SHA256_SIZE];
-    uint32_t reserved[8];
-};
-
-struct llm_tz_rknpu_measurement_baseline {
-    uint32_t version;
-    uint32_t flags;
-    uint32_t driver_version_code;
-    uint32_t reserved0;
-    uint64_t text_size;
-    uint8_t text_sha256[LLM_TZ_SHA256_SIZE];
-    uint32_t reserved[8];
 };
 
 #endif

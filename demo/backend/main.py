@@ -45,7 +45,7 @@ def status() -> dict[str, object]:
     return {
         "tee_session": "Active",
         "policy_binding": "Verified",
-        "rknpu_measurement": "Verified",
+        "rknpu_measurement": "Configured",
         "ta_secret_restore": "Enabled",
         "protected_inference": "On",
         "protected_ffn_blocks": config.model.protected_ffn_blocks,
@@ -211,7 +211,7 @@ async def session_chat_stream(prompt: str, n_predict: int | None = None) -> Stre
                     yield _sse("chunk", {"text": chunk})
                 text = "".join(chunks)
                 trust = TrustState(
-                    rknpu_measurement="Verified",
+                    rknpu_measurement="Active",
                     ta_secret_restore="Enabled",
                     protected_inference="On",
                     protected_ffn_blocks=config.model.protected_ffn_blocks,
