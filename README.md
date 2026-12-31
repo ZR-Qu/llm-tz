@@ -121,7 +121,7 @@ TNB 复用已注册的 FFN 权重和矩阵乘法计划，批量提交分块任�
 首次克隆
 
 ```bash
-git clone --branch llm-tz-tnb-compact --recurse-submodules https://github.com/ZR-Qu/llm-tz.git
+git clone --branch llm-tz-tnb --recurse-submodules https://github.com/ZR-Qu/llm-tz.git
 cd llm-tz
 ```
 

@@ -13,7 +13,7 @@
 首次克隆
 
 ```bash
-git clone --branch llm-tz-tnb-compact --recurse-submodules https://github.com/ZR-Qu/llm-tz.git
+git clone --branch llm-tz-tnb --recurse-submodules https://github.com/ZR-Qu/llm-tz.git
 ```
 
 已有本地仓库时，在仓库根目录初始化子模块。拉取主仓库更新后，用同一条命令同步子模块
