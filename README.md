@@ -108,7 +108,7 @@ TNB PTA校验命令模板，将安全命令、安全输入、公开扰动权重�
 
 ### 5.REE侧RKNPU驱动可信接入
 
-`platform/patches/rknpu/`提供REE侧RKNPU驱动补丁，引入`PREPARE_SESSION`、`GET_MEASUREMENT`、`ACTIVATE_SESSION`和`CLOSE_SESSION`等ioctl流程
+`platform/driver-npu/`提供包含REE侧RKNPU驱动的Linux内核源码，引入`PREPARE_SESSION`、`GET_MEASUREMENT`、`ACTIVATE_SESSION`和`CLOSE_SESSION`等ioctl流程
 
 驱动提供模块代码段完整性度量，并在Layer TA验证后进入ACTIVE状态，对非会话所有者进程的任务提交进行拦截
 
@@ -122,9 +122,9 @@ REE侧RKNPU驱动负责RKNPU保护会话和REE任务提交约束，TNB负责可�
 
 ## 目录结构
 
-以下目录只展示当前`rk-llama.cpp`仓库。
+以下目录展示主仓库和平台子模块。
 
-TNB PTA和REE侧RKNPU驱动通过`platform/patches/`中的补丁集交付
+TNB PTA和REE侧RKNPU驱动通过Git子模块获取。
 
 ```text
 .
@@ -136,8 +136,8 @@ TNB PTA和REE侧RKNPU驱动通过`platform/patches/`中的补丁集交付
 ├── ggml/src/ggml-rknpu2/
 │   └── llm-tz/                 # RKNPU2后端到Layer TA的客户端桥接
 ├── platform/
-│   ├── patches/optee-os/       # TNB PTA和RK3588平台补丁
-│   ├── patches/rknpu/          # REE侧RKNPU驱动补丁
+│   ├── optee_os/               # 包含TNB PTA的OP-TEE源码子模块
+│   ├── driver-npu/             # 包含RKNPU驱动的Linux内核子模块
 │   └── tnb-firmware/           # TNB OP-TEE FIT打包输入
 ├── tools/
 │   ├── gguf_split/             # 公开扰动模型和策略包生成工具
@@ -160,10 +160,10 @@ tools/llm_tz_eval_ppl.sh                     PPL恢复质量测试
 tools/gguf_split/obfuscate_protection_policy.py 生成受保护线性层保护包
 tools/gguf_split/compose_ffn_orthmix.py       组合OrthMix保护
 tools/tnb/README.md                           TNB构建与诊断工具说明
-platform/patches/rknpu/                      REE侧RKNPU驱动补丁
-platform/patches/optee-os/                   TNB PTA补丁
+platform/driver-npu/                        Linux内核和REE侧RKNPU驱动
+platform/optee_os/                          TNB PTA和OP-TEE源码
 platform/tnb-firmware/pack.sh                TNB OP-TEE FIT打包
-platform/README.md                           平台源码与补丁基线
+platform/README.md                           平台子模块使用和更新说明
 llm-tz/ta/layer_ta.c                        Layer TA命令分发和受保护线性层编排
 llm-tz/ta/tnb_core_client.c                  Layer TA到TNB PTA的调用
 llm-tz/ta/ffn_store.c                        受保护线性层的保护秘密和可信校正
@@ -182,16 +182,24 @@ docs-llmtz/安全性验证文档.md                 完整安全性验证
 
 ## 完整部署流程
 
-### 1.部署REE侧RKNPU驱动
-
-REE侧RKNPU驱动以`platform/patches/rknpu/`补丁集交付，需要应用到匹配的完整Radxa kernel tree
+先获取平台子模块。新克隆时执行：
 
 ```bash
-git -C <radxa-kernel-dir> am \
-  <rk-llama.cpp-dir>/platform/patches/rknpu/*.patch
+git clone --recurse-submodules https://github.com/ZR-Qu/llm-tz.git
 ```
 
-编译、冷部署和回退方式见[RKNPU驱动部署文档](./docs-llmtz/RKNPU驱动部署文档.md)，源码基线见[platform说明](./platform/README.md)
+已克隆主仓库时，在仓库根目录执行`git submodule update --init --recursive`。
+普通`git clone`可以跳过平台源码。完整内核包含仅大小写不同的文件，请在区分大小写的Linux文件系统中检出。
+
+### 1.部署REE侧RKNPU驱动
+
+REE侧RKNPU驱动源码位于`platform/driver-npu/drivers/rknpu/`。目标kernel和DTB还需包含平台前置修改。
+
+```bash
+KERNEL_DIR="$PWD/platform/driver-npu"
+```
+
+编译、冷部署和回退方式见[RKNPU驱动部署文档](./docs-llmtz/RKNPU驱动部署文档.md)，子模块版本管理见[platform说明](./platform/README.md)
 
 ### 2.部署TNB OP-TEE固件
 
@@ -307,7 +315,7 @@ tools/llm_tz_deploy.sh \
 部署runtime并重启到目标kernel后，构建session测试程序:
 
 ```bash
-KERNEL_DIR="<radxa-kernel-dir>"
+KERNEL_DIR="$PWD/platform/driver-npu"
 
 mkdir -p "$KERNEL_DIR/build-tools"
 gcc -Wall -Wextra -O2 \

@@ -20,16 +20,14 @@ TNB完整部署流程见[`docs-llmtz/TNB部署文档.md`](../../docs-llmtz/TNB�
 
 ## 2. 构建TNB OP-TEE
 
-`build.sh`使用当前RK3588 TNB内存参数构建OP-TEE Core：
+`build.sh`默认使用`platform/optee_os`子模块，按当前RK3588 TNB内存参数构建OP-TEE Core。需要使用其他源码或输出目录时，可设置`OPTEE_ROOT`和`OPTEE_OUT`。
 
 ```bash
-export OPTEE_ROOT="<optee-os-dir>"
-export OPTEE_OUT="<optee-output-dir>"
-
-./tools/tnb/build.sh
+git submodule update --init --recursive -- platform/optee_os
+bash tools/tnb/build.sh
 ```
 
-主要输出为`$OPTEE_OUT/core/tee.bin`和`$OPTEE_OUT/export-ta_arm64`
+默认输出位于`platform/optee_os/out/arm-plat-rockchip-v22-pgt40-dynshm/`下，包括`core/tee.bin`和`export-ta_arm64/`。设置`OPTEE_OUT`可更改输出目录。
 
 ## 3. 构建诊断工具
 

@@ -24,7 +24,7 @@ TNB User TA仅用于兼容和诊断，不是TNB推理必需组件
 
 ```bash
 export RK_LLAMA_DIR="<rk-llama.cpp-dir>"
-export OPTEE_DIR="<optee-os-dir>"
+export OPTEE_DIR="$RK_LLAMA_DIR/platform/optee_os"
 export WORK_DIR="<tnb-build-work-dir>"
 export OPTEE_OUT="$OPTEE_DIR/out/arm-plat-rockchip-v22-pgt40-dynshm"
 
@@ -37,15 +37,14 @@ mkdir -p "$WORK_DIR"
 sudo apt-get install build-essential gcc-aarch64-linux-gnu device-tree-compiler u-boot-tools
 ```
 
-从上游基线获取OP-TEE并应用TNB补丁：
+在主仓库中获取子模块，并检查OP-TEE源码：
 
 ```bash
-git clone https://github.com/OP-TEE/optee_os.git "$OPTEE_DIR"
-git -C "$OPTEE_DIR" checkout 336dabcbd5a730227c584d4e7c1eb8eb34c49763
-git -C "$OPTEE_DIR" am "$RK_LLAMA_DIR"/platform/patches/optee-os/*.patch
+git -C "$RK_LLAMA_DIR" submodule update --init --recursive -- platform/optee_os
+test -f "$OPTEE_DIR/Makefile"
 ```
 
-补丁基线和目录用途见[`platform/README.md`](../platform/README.md)
+如使用其他OP-TEE源码，可将`OPTEE_DIR`设为对应目录。子模块版本管理见[`platform/README.md`](../platform/README.md)。
 
 ## 2. 构建TNB OP-TEE和Layer TA
 
@@ -54,7 +53,7 @@ git -C "$OPTEE_DIR" am "$RK_LLAMA_DIR"/platform/patches/optee-os/*.patch
 ```bash
 OPTEE_ROOT="$OPTEE_DIR" \
 OPTEE_OUT="$OPTEE_OUT" \
-"$RK_LLAMA_DIR"/tools/tnb/build.sh
+bash "$RK_LLAMA_DIR/tools/tnb/build.sh"
 ```
 
 检查输出：

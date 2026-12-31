@@ -2,7 +2,12 @@
 set -euo pipefail
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-optee=${OPTEE_ROOT:-/home/radxa/file/tnb-host-optee}
+optee=${OPTEE_ROOT:-"$repo/platform/optee_os"}
+if [[ ! -f "$optee/Makefile" ]]; then
+    printf 'OP-TEE源码不存在或未初始化：%s\n' "$optee" >&2
+    printf '请运行 git -C "%s" submodule update --init --recursive -- platform/optee_os，或设置 OPTEE_ROOT。\n' "$repo" >&2
+    exit 1
+fi
 out=${OPTEE_OUT:-$optee/out/arm-plat-rockchip-v22-pgt40-dynshm}
 
 make -C "$optee" \

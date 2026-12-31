@@ -19,26 +19,21 @@ TNB还要求目标kernel和DTB包含平台前置修改：
 
 ```bash
 export RK_LLAMA_DIR="<rk-llama.cpp-dir>"
-export KERNEL_DIR="<radxa-kernel-dir>"
+export KERNEL_DIR="$RK_LLAMA_DIR/platform/driver-npu"
 export KREL="<target-kernel-release>"
 export KBUILD="/lib/modules/$KREL/build"
 export MODDIR="/lib/modules/$KREL/kernel/drivers/rknpu"
 ```
 
-从Radxa kernel上游基线获取源码并应用LLM-TZ补丁：
+在主仓库中获取子模块，并检查驱动源码：
 
 ```bash
-git clone --branch linux-6.1-stan-rkr4.1 \
-  https://github.com/radxa/kernel.git \
-  "$KERNEL_DIR"
-
-git -C "$KERNEL_DIR" checkout 480d06fa8e28977528f3be242cf63021b5e4661b
-git -C "$KERNEL_DIR" am "$RK_LLAMA_DIR"/platform/patches/rknpu/*.patch
+git -C "$RK_LLAMA_DIR" submodule update --init --recursive -- platform/driver-npu
+test -f "$KERNEL_DIR/drivers/rknpu/Makefile"
 ```
 
-如果已经使用完整的`driver-npu`源码仓库，不需要再次应用补丁
-
-补丁基线见[`platform/README.md`](../platform/README.md)
+内核子模块包含平台修改和RKNPU驱动。需要使用其他内核源码时，可将`KERNEL_DIR`设为对应目录。
+子模块版本管理见[`platform/README.md`](../platform/README.md)。
 
 ## 2. 确认目标kernel
 
@@ -51,7 +46,7 @@ readlink -f "$KBUILD"
 grep '^CONFIG_ROCKCHIP_RKNPU=' "$KBUILD/.config"
 ```
 
-应使用`CONFIG_ROCKCHIP_RKNPU=m`。目标kernel还必须包含`platform/patches/rknpu/0001-rk3588-platform-prerequisites.patch`中的kernel和DTB修改
+应使用`CONFIG_ROCKCHIP_RKNPU=m`。目标kernel须导出`iommu_get_dma_cookie()`，对应DTB须从`0x30000000`开始预留32MiB OP-TEE内存。相关修改位于子模块的`drivers/iommu/dma-iommu.c`和`arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dts`。
 
 完整kernel和DTB的构建、安装方式取决于目标系统镜像
 
@@ -236,7 +231,7 @@ sudo reboot
 
 ### `Unknown symbol iommu_get_dma_cookie`
 
-目标kernel未包含平台前置补丁，需要重新构建并安装kernel，不能通过强制加载模块解决
+目标kernel未导出所需符号，需要重新构建并安装包含平台修改的kernel，不能通过强制加载模块解决
 
 ### RKNPU measurement验证失败
 

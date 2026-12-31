@@ -11,7 +11,7 @@
 - 重启后先按[RKNPU驱动部署文档](../docs-llmtz/RKNPU驱动部署文档.md)完成measurement provisioning
 - 从`rk-llama.cpp`仓库根目录运行命令
 
-默认驱动目录为相邻的`../driver-npu`，使用其他目录时执行：
+脚本默认查找主仓库相邻的`../driver-npu`。子模块布局中的驱动目录为`platform/driver-npu`，使用子模块或其他目录时执行：
 
 ```bash
 AttackValidation/llm_tz_attack_demo.sh recommended \
